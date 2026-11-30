@@ -70,6 +70,46 @@ def joint_source(tmp_path):
         yield run, model
 
 
+def test_clean_photo_supervision_reaches_only_semantic_decoder(tmp_path, joint_source):
+    run, model = joint_source
+    plan = torch.load(run/'checkpoints/final.pt', weights_only=True)['plan']
+    spec = plan['selected_scenes'][0]
+    inputs = json.loads((run/'training.json').read_text())
+    scene = joint.make_scene(spec, *joint.read_ply(spec['ply']), model, Namespace(**inputs['settings']),
+                             tmp_path, old=plan['scene_records'][spec['name']])
+    joint.set_rotation_layout(model, 1)
+    gradients = []
+    losses = []
+    for enabled in (False, True):
+        torch.manual_seed(42)
+        model.zero_grad(set_to_none=True)
+        loss, terms = joint.update(model, scene, 1, 1, scene.cameras[:2], Namespace(**plan['settings']),
+                                   clean_photo=enabled)
+        losses.append(loss)
+        gradients.append({k: p.grad.clone() for k, p in model.named_parameters() if p.grad is not None})
+    assert losses[1] - losses[0] == pytest.approx(terms['clean_photo_mse'], abs=1e-6)
+    assert gradients[0].keys() == gradients[1].keys()
+    changed = {k for k in gradients[0] if not torch.equal(gradients[0][k], gradients[1][k])}
+    assert changed and all(k.startswith('semantic.semantic_decoder.') for k in changed)
+
+
+def test_snr_check_pairs_conditions_and_reuses_archived_endpoint(tmp_path, joint_source):
+    from gaussian_jscc.progressive_attribute_snr_check import main
+    run, _ = joint_source
+    out = tmp_path/'snr'
+    main(run, out, 'cpu')
+    scene = out/'truck'
+    report = json.loads((scene/'matrix.json').read_text())
+    assert set(report['conditions']) == {'10_at_10', '10_at_5', '5_at_5', '10_at_15', '15_at_15'}
+    assert not (scene/'10_at_10').exists()
+    def trial(label):
+        return json.loads((scene/label/'1/awgn/0/result.json').read_text())
+    fixed, matched = trial('10_at_5'), trial('5_at_5')
+    assert fixed['seed'] == matched['seed'] and fixed['snr_db'] == matched['snr_db'] == 5
+    assert (fixed['condition_snr_db'], matched['condition_snr_db']) == (10, 5)
+    assert 'actual_delivery' not in fixed and matched['actual_delivery']['status'] == 'success'
+
+
 def test_tier_semantic_adaptation_freezes_other_layers_and_resumes(tmp_path, joint_source):
     run, model = joint_source
 

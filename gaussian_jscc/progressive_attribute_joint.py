@@ -26,6 +26,7 @@ from .progressive_attribute_evaluation import assess, layout_for
 from .progressive_attribute_experiment import cache_scene, clean_response_loss, save, write_review
 from .refinement_views import RefinementViewCycle
 from .render_objective import MultiViewRenderTask
+from .rendering import RenderReference
 from .render_validation import append_json
 from .semantic_attribute_codec import PRIVATE_ONLY, SemanticAttributeCodec, attribute_objective
 from .semantic_attribute_metrics import directions_for
@@ -84,6 +85,8 @@ def parser():
                    help='weight of equally averaged source PLY attribute errors in rotation or refinement')
     p.add_argument('--semantic-anchor-weight', type=float,
                    help='weight of matching the starting clean semantic attributes on finite noiseless updates')
+    p.add_argument('--clean-photo-supervision', action='store_true',
+                   help='add unit-weight clean semantic photo MSE on every joint rotation update')
     p.add_argument('--lr', type=float, default=1e-5)
     p.add_argument('--validate-every', type=int, default=250, help='updates per training scene')
     p.add_argument('--save-every', type=int, default=100, help='global updates')
@@ -97,6 +100,8 @@ def parser():
 def prepare(args):
     run, out = args.run.resolve(), args.out.resolve()
     rotating = args.rotate_tiers or args.alternate_tiers
+    if args.clean_photo_supervision and not rotating:
+        raise ValueError('clean photo supervision requires a rotating semantic decoder')
     if args.finite_noiseless_every is None:
         args.finite_noiseless_every = 5 if args.alternate_tiers else 0
     if args.semantic_anchor_weight is None:
@@ -246,11 +251,15 @@ def prepare(args):
                     trainable='joint: semantic decoder and active tiers; q1/q2/q3: active increment; mixed finish: neighbor only',
                     optimizer='persistent separate Adam states for joint, q1, q2, q3 and mixed',
                     sampling='continue joint and sequential refinement camera, AWGN, layout and response streams by reference step')
+    if args.clean_photo_supervision:
+        plan['clean_photo_supervision'] = dict(target='original training photo', weight=1.,
+            views='same cameras as the channel reconstruction', phases='every joint update')
+        plan['objective'] += ' + clean semantic RGB photo MSE on joint updates'
     return model, json.loads(json.dumps(plan)), evaluation
 
 
 def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervision=None, teacher=None,
-           render_weights=None, response_weight=0., response_seed=None):
+           render_weights=None, response_weight=0., response_seed=None, clean_photo=False):
     model.set_scene_geometry(scene.geometry)
     if teacher is not None:
         teacher.set_scene_geometry(scene.geometry)
@@ -299,6 +308,21 @@ def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervi
 
     loss, metrics = full_scene_step(model, list(zip(scene.groups, layouts)), scene.geometry, settings.snr,
         path, task, attr_weight=1., mode='replay', profile=True, batch_forward=forward)
+    if clean_photo:
+        def clean_forward(features, q):
+            active = q > 0
+            with torch.no_grad():
+                y = model.semantic.encode(features, active)
+            xyz = delivered_positions(features[..., :3], q, model.cfg)
+            pred = model.semantic.decode(y, active, xyz)
+            return to_raw(pred[active], scene.geometry, model), pred.new_zeros(()), {}
+
+        reference = RenderReference(scene.raw, scene.degree, scene.white_background, target='images')
+        photo_task = MultiViewRenderTask(cameras, reference, scene.degree, scene.white_background)
+        photo_loss, _ = full_scene_step(model, list(zip(scene.groups, layouts)), scene.geometry, settings.snr,
+            'clean', photo_task, attr_weight=0., batch_forward=clean_forward)
+        metrics['clean_photo_mse'] = float(photo_loss)
+        loss = loss + photo_loss
     if render_weights:
         metrics.update({key: task.stats[key] for key in ('image_mse', 'image_ssim_loss', 'image_aux_weighted')})
     metrics['latent_target_power'] = metrics.pop('target_power_loss')
@@ -495,6 +519,8 @@ def main(args):
             seed_visit += args.steps_per_scene
         layout_visit = seed_visit*len(train)+index+1 if layout == 'mixed' else seed_visit+1
         update_options = {}
+        if args.clean_photo_supervision and (args.rotate_tiers or lane == 'joint'):
+            update_options['clean_photo'] = True
         if path is not None:
             phase_fields.update(path=path, path_scene_step=path_visit+1)
             update_options.update(path=path, supervision=supervision, teacher=teacher if noiseless else None)

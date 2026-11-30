@@ -42,7 +42,7 @@ def read_scale_frame(data, q, *, magic=b'SCE8'):
 
 
 @torch.no_grad()
-def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=False):
+def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=False, condition_snr=None):
     """Layouts and cached rows use scene Morton order, including original padding."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False)
@@ -54,11 +54,12 @@ def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=Fa
     units = torch.cat([f[..., :3][ids >= 0] for f, ids in zip(cached, scene.group_ids)]).to(device)
     cfg = model.layer_config
     magic = f'SCE{cfg.layer_count}'.encode('ascii')
+    condition = snr if condition_snr is None else condition_snr
     header = dict(packet_protocol=cfg.family, model_id=model.identity(),
         config=dict(rates=list(model.layer_config.rates)),
         semantic_config=model.cfg.to_dict(), channel_config=model.layer_config.to_dict(),
         arm=model.semantic.arm, count=int((qs > 0).sum()), source_count=len(qs),
-        geometry=scene.geometry.to_dict(), snr_db=float(snr),
+        geometry=scene.geometry.to_dict(), snr_db=float(condition),
         neighbor=bool(model.neighbor_enabled), block_size=model.cfg.block_size,
         blocks_per_batch=cached[0].shape[0])
     (out/'metadata.bin').write_bytes(encode_metadata(header, qs.numpy()))
@@ -67,7 +68,7 @@ def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=Fa
     frames, payload = [], []
     for data, q in zip(cached, layouts):
         data, q = data.to(device), q.to(device)
-        z, gains = model.encode(data[..., 59:], q, snr)
+        z, gains = model.encode(data[..., 59:], q, condition)
         r = model.transmit(z, snr, noiseless=noiseless, generator=generator)
         mask = model.symbol_mask(q, r.shape[-1])
         payload.append(r[mask].reshape(-1, 2).cpu())

@@ -34,7 +34,7 @@ def layout_for(scene, layer, seed, *, layers=8):
 
 @torch.no_grad()
 def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, clean=False, neighbor=True,
-                  record_symbols=False):
+                  record_symbols=False, condition_snr=None):
     if record_symbols and (clean or not noiseless):
         raise ValueError('symbol statistics require a uniform finite noiseless prefix')
     device = next(model.parameters()).device
@@ -51,7 +51,7 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
             pred = model.semantic.decode(y, active, delivered_positions(f[..., :3], q, model.cfg))
         else:
             pred, yh, wire = model.forward_cached(f, y, q, snr, noiseless=noiseless,
-                                                  generator=generator, neighbor=neighbor)
+                                                  generator=generator, neighbor=neighbor, condition_snr=condition_snr)
             n = int(rates[q].sum())
             energy += float(wire['transmitted_power'])*n; symbols += n
             if record_symbols:
@@ -108,7 +108,8 @@ def render_metrics(raw, model, scene, cameras, perceptual, image_dir=None):
 
 
 def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
-           actual=False, core_comparison=False, detailed_attributes=False):
+           actual=False, core_comparison=False, detailed_attributes=False, condition_snr=None,
+           paths=('finite_noiseless', 'awgn')):
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
     cameras = scene.val_cameras if scope == 'validation' else scene.test_cameras
     rows = []
@@ -136,7 +137,7 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
     for layer in layers:
         layouts = layout_for(scene, layer, args.seed+700001, layers=model.layer_config.layer_count)
         symbols = layer if layer == 'mixed' else model.layer_config.rates[layer]
-        for path in ('finite_noiseless', 'awgn'):
+        for path in paths:
             trials = 1 if path == 'finite_noiseless' else args.trials
             for trial in range(trials):
                 folder = out/str(layer)/path/str(trial)
@@ -146,14 +147,17 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                 if result.exists():
                     import json
                     row = json.loads(result.read_text(encoding='utf8'))
-                    if row['codec_id'] != identity:
-                        raise ValueError('evaluation resume weights changed')
+                    condition = args.snr if condition_snr is None else condition_snr
+                    if (row['codec_id'] != identity or row['snr_db'] != args.snr or
+                            row.get('condition_snr_db', row['snr_db']) != condition or
+                            actual and path == 'awgn' and 'actual_delivery' not in row):
+                        raise ValueError('evaluation resume model, SNR or delivery mode changed')
                     if detailed_attributes and 'details' not in row.get('attribute_errors', {}):
                         # Old checkpoints may have completed this trial before detailed logging was added.
                         with tempfile.TemporaryDirectory(prefix='attribute-', dir=folder) as tmp:
                             packet = Path(tmp)/'sender'
                             export_packet(model, scene, cached, layouts, args.snr, seed, packet,
-                                          noiseless=path == 'finite_noiseless')
+                                          noiseless=path == 'finite_noiseless', condition_snr=condition_snr)
                             raw = receive_packet(model, packet)
                         measured_attrs = assess_attributes(raw, scene.raw, cameras, device, detailed=True)
                         if 'attribute_errors' in row:
@@ -164,12 +168,12 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                         del raw
                     rows.append(row); continue
                 raw, diagnostics = decode_cached(model, scene, cached, layouts, args.snr,
-                    seed, noiseless=path == 'finite_noiseless',
+                    seed, noiseless=path == 'finite_noiseless', condition_snr=condition_snr,
                     record_symbols=record_symbols and path == 'finite_noiseless' and layer != 'mixed')
                 with tempfile.TemporaryDirectory(prefix='packet-', dir=folder) as tmp:
                     sender, receiver = Path(tmp)/'sender', Path(tmp)/'receiver'
                     measured, cost = export_packet(model, scene, cached, layouts, args.snr, seed, sender,
-                                                  noiseless=path == 'finite_noiseless')
+                                                  noiseless=path == 'finite_noiseless', condition_snr=condition_snr)
                     packet_raw = receive_packet(model, sender)
                     torch.testing.assert_close(packet_raw, raw, atol=2e-5, rtol=1e-5)
                     row = dict(scene=scene.name, scope=scope, layer=layer, path=path, trial=trial,
@@ -181,6 +185,8 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                     if record_attributes:
                         row['attribute_errors'] = assess_attributes(packet_raw, scene.raw, cameras, device,
                                                                     detailed=detailed_attributes)
+                    if condition_snr is not None:
+                        row['condition_snr_db'] = condition_snr
                     if actual and path == 'awgn':
                         config = LinkConfig(device=args.digital_device)
                         def runner(src, dst, report, link_seed):
@@ -207,7 +213,7 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                         row['actual_delivery'] = delivered
                     if core_comparison and bool(model.neighbor_enabled):
                         core, _ = decode_cached(model, scene, cached, layouts, args.snr, seed,
-                            noiseless=path == 'finite_noiseless', neighbor=False)
+                            noiseless=path == 'finite_noiseless', neighbor=False, condition_snr=condition_snr)
                         row['core_metrics'] = render_metrics(core, model, scene, cameras, perceptual)
                 json_write(result, row); rows.append(row)
                 print(f'{scope} {scene.name} k={symbols} '

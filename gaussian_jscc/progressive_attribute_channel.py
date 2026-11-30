@@ -214,11 +214,13 @@ class LayeredAttributeCodec(nn.Module):
                         'awgn', generator).flatten(-2)
         return z + noise[..., :z.shape[-1]]
 
-    def forward_cached(self, features, y, q, snr, *, noiseless=False, generator=None, neighbor=True):
-        z, scales = self.encode(y, q, snr)
+    def forward_cached(self, features, y, q, snr, *, noiseless=False, generator=None, neighbor=True,
+                       condition_snr=None):
+        condition = snr if condition_snr is None else condition_snr
+        z, scales = self.encode(y, q, condition)
         received = self.transmit(z, snr, noiseless=noiseless, generator=generator)
         side = delivered_positions(features[..., :3], q, self.cfg)
-        yh, core = self.receive(received, scales, q, side, snr, neighbor=neighbor)
+        yh, core = self.receive(received, scales, q, side, condition, neighbor=neighbor)
         pred = self.semantic.decode(yh, q > 0, side)
         mask = self.symbol_mask(q, z.shape[-1])
         power = z.square().masked_fill(~mask, 0).sum() / (mask.sum()/2).clamp_min(1)
