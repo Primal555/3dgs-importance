@@ -37,10 +37,7 @@ def summarize(rows):
     return summary
 
 
-def main(run, out, device_name):
-    run, out = run.resolve(), out.resolve()
-    if out.is_relative_to(run) or run.is_relative_to(out):
-        raise ValueError('SNR diagnostic output must be separate from the source run')
+def load_endpoint(run):
     saved = torch.load(run/'checkpoints/final.pt', map_location='cpu', weights_only=True)
     plan, slot = saved['plan'], saved['plan']['semantic_slot']
     settings = argparse.Namespace(**(plan.get('evaluation') or plan['settings']))
@@ -53,6 +50,22 @@ def main(run, out, device_name):
     if (complete['status'] != 'complete' or identity != complete['codec_id'] or base != 10
             or tuple(model.layer_config.rates) != (0, 8, 24, 48)):
         raise ValueError('expected a completed 10 dB three-tier endpoint')
+    return model, plan, settings, identity
+
+
+def endpoint_scene(scene_spec, plan, model, out):
+    old = plan['scene_records'][scene_spec['name']]
+    scene_args = argparse.Namespace(**old, validation_views=len(old['validation_view_names']),
+                                    test_views=len(old['test_view_names']), net_bits_per_use=2.)
+    return make_scene(scene_spec, *read_ply(scene_spec['ply']), model, scene_args, out, old=old)
+
+
+def main(run, out, device_name):
+    run, out = run.resolve(), out.resolve()
+    if out.is_relative_to(run) or run.is_relative_to(out):
+        raise ValueError('SNR diagnostic output must be separate from the source run')
+    model, plan, settings, identity = load_endpoint(run)
+    base = settings.snr
     spec = dict(source_run=str(run), codec_id=identity, physical_snr=[5, 10, 15], seed=settings.seed,
                 trials=settings.trials, reference_condition_db=base, archived_endpoint='evaluation/final')
     if out.exists() and json.loads((out/'plan.json').read_text(encoding='utf8')) != spec:
@@ -71,9 +84,7 @@ def main(run, out, device_name):
         settings.snr = base
         clean, archive = read_endpoint(run, name, identity, settings, old)
         result = dict(clean_photo_psnr=clean['photo_psnr'], conditions={'10_at_10': summarize(archive.values())})
-        scene_args = argparse.Namespace(**old, validation_views=len(old['validation_view_names']),
-                                        test_views=len(old['test_view_names']), net_bits_per_use=2.)
-        scene = make_scene(scene_spec, *read_ply(scene_spec['ply']), model, scene_args, out, old=old)
+        scene = endpoint_scene(scene_spec, plan, model, out)
         cached = cache_scene(model, scene)['batches']
         for physical in (5, 15):
             settings.snr = physical

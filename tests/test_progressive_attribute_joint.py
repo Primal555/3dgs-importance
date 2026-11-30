@@ -110,6 +110,57 @@ def test_snr_check_pairs_conditions_and_reuses_archived_endpoint(tmp_path, joint
     assert 'actual_delivery' not in fixed and matched['actual_delivery']['status'] == 'success'
 
 
+def test_crossed_snr_schedule():
+    from collections import Counter
+    from gaussian_jscc.progressive_multisnr_training import scene_schedule, TRAIN_SNR
+    truck = scene_schedule('truck', 42)
+    assert truck != scene_schedule('playroom', 42) and truck == scene_schedule('truck', 42)
+    layouts = list(joint.LAYOUTS)
+    finite = [entry for entry in truck if entry[2] == 'finite_noiseless']
+    assert finite == [(q, 10, 'finite_noiseless') for q in layouts]*15
+    assert truck[5::6] == finite
+    awgn = [entry[:2] for entry in truck if entry[2] == 'awgn']
+    grid = Counter((q, snr) for q in layouts for snr in TRAIN_SNR)
+    for start in range(0, 300, 12):
+        assert Counter(awgn[start:start+12]) == grid
+    assert len(awgn) == 300 and len(truck) == 360
+
+
+def test_crossed_snr_training_and_resume(tmp_path, response_source, monkeypatch):
+    from gaussian_jscc import progressive_multisnr_training as multi
+    from gaussian_jscc import progressive_attribute_snr_check as check
+    run, _ = response_source
+    alternating, baseline = tmp_path/'ao', tmp_path/'matrix'
+    joint.main(joint.parser().parse_args(['--run', str(run), '--out', str(alternating), '--alternate-tiers',
+               '--steps-per-scene', '8', '--finite-noiseless-every', '1', '--device', 'cpu']))
+    check.main(alternating, baseline, 'cpu')
+    monkeypatch.setattr(multi, 'ROUNDS', 1)
+    monkeypatch.setattr(multi, 'MONITORS', (12,))
+    monkeypatch.setattr(multi, 'TEST_SNR', (5, 7.5, 10))
+    full, part = tmp_path/'multi', tmp_path/'part'
+    multi.main(alternating, baseline, full, 'cpu')
+    update = multi.update
+
+    def interrupt(model, scene, layout, visit, *args, **kwargs):
+        if visit == 15:
+            raise InterruptedError
+        prefixes = ('neighbor.',) if layout == 'mixed' else (f'encoders.{layout-1}.', f'decoders.{layout-1}.')
+        assert all(p.requires_grad == name.startswith(prefixes) for name,p in model.named_parameters())
+        return update(model, scene, layout, visit, *args, **kwargs)
+
+    with patch.object(multi, 'update', side_effect=interrupt), pytest.raises(InterruptedError):
+        multi.main(alternating, baseline, part, 'cpu')
+    multi.main(alternating, baseline, part, 'cpu', resume=True)
+    assert multi.read(full/'complete.json') == multi.read(part/'complete.json')
+    assert multi.read(full/'complete.json')['step'] == 28
+    for scene in ('truck','playroom','drjohnson'):
+        matrix = multi.read(part/'evaluation/final'/scene/'matrix.json')
+        assert matrix == multi.read(full/'evaluation/final'/scene/'matrix.json')
+        assert all(v['vs_trained_fixed10_db'] == 0 for v in matrix['photo_gain_10'].values())
+        assert len(matrix['photo_gain_7.5']) == 4
+    assert not (part/'validation/12/drjohnson').exists()
+
+
 def test_tier_semantic_adaptation_freezes_other_layers_and_resumes(tmp_path, joint_source):
     run, model = joint_source
 
