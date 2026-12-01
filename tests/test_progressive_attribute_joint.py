@@ -126,6 +126,49 @@ def test_crossed_snr_schedule():
     assert len(awgn) == 300 and len(truck) == 360
 
 
+def test_sequential_multisnr_schedule():
+    from gaussian_jscc import progressive_multisnr_stages as stages
+    for scene in ('truck', 'playroom'):
+        schedule = stages.staged_schedule(scene, 42)
+        assert schedule == stages.staged_schedule(scene, 42)
+        assert len(schedule) == 4000
+        for index, layout in enumerate(joint.LAYOUTS):
+            expected = {(layout, snr, path) for snr, path in stages.CONDITIONS}
+            for start in range(index*1000, (index+1)*1000, 4):
+                assert set(schedule[start:start+4]) == expected
+            assert stages.stage_layers(index*2000) == joint.LAYOUTS
+            for offset in (500, 1000, 1500):
+                assert stages.stage_layers(index*2000+offset) == (layout,)
+        assert stages.stage_layers(8000) == joint.LAYOUTS
+
+
+def test_sequential_multisnr_updates_and_final(tmp_path, response_source, monkeypatch):
+    from gaussian_jscc import progressive_multisnr_training as multi
+    from gaussian_jscc import progressive_multisnr_stages as stages
+    run, _ = response_source
+    base, out = tmp_path/'photo', tmp_path/'staged'
+    joint.main(joint.parser().parse_args(['--run', str(run), '--out', str(base), '--alternate-tiers',
+               '--steps-per-scene', '8', '--finite-noiseless-every', '1', '--clean-photo-supervision', '--device', 'cpu']))
+    monkeypatch.setattr(stages, 'ROUNDS_PER_LAYOUT', 1)
+    monkeypatch.setattr(stages, 'GLOBAL_STEPS_PER_LAYOUT', 8)
+    monkeypatch.setattr(stages, 'MONITOR_INTERVAL', 8)
+    multi.main(base, None, out, 'cpu', staged=True, source_stage='q3_pass_1')
+    previous = torch.load(base/'checkpoints/q3_pass_1_end.pt', weights_only=True)['state']
+    for layout in joint.LAYOUTS:
+        state = torch.load(out/f'checkpoints/layout_{layout}_end.pt', weights_only=True)['state']
+        prefixes = ('neighbor.',) if layout == 'mixed' else (f'encoders.{layout-1}.', f'decoders.{layout-1}.')
+        assert state['neighbor_enabled'].item() == (layout == 'mixed')
+        changed = [k for k in state if k != 'neighbor_enabled' and not torch.equal(previous[k], state[k])]
+        assert changed and all(k.startswith(prefixes) for k in changed)
+        previous = state
+    assert multi.read(out/'complete.json')['step'] == 32
+    for folder in ('validation/0/truck', 'validation/32/playroom', 'evaluation/final/drjohnson'):
+        d = multi.read(out/folder/'matrix.json')
+        assert set(d['photo_gain_5']) == {'1', '2', '3', 'mixed'}
+        assert len(d['10_at_10']) == 8
+        assert len(d['10_at_15']) == 4
+
+
 def test_crossed_snr_training_and_resume(tmp_path, response_source, monkeypatch):
     from gaussian_jscc import progressive_multisnr_training as multi
     from gaussian_jscc import progressive_attribute_snr_check as check

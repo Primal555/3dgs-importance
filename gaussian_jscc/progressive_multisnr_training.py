@@ -1,4 +1,4 @@
-"""Channel-only SNR adaptation of the completed private128 alternating endpoint."""
+"""Channel-only SNR adaptation of private128 alternating checkpoints."""
 import argparse
 from copy import copy, deepcopy
 import json
@@ -16,6 +16,7 @@ from .progressive_attribute_evaluation import assess, decode_cached, layout_for,
 from .progressive_attribute_experiment import cache_scene, save
 from .progressive_attribute_joint import LAYOUTS, update
 from .progressive_attribute_snr_check import endpoint_scene, load_endpoint, summarize
+from . import progressive_multisnr_stages as stages
 from .refinement_views import RefinementViewCycle
 from .render_validation import append_json
 
@@ -55,8 +56,8 @@ def activate(model, layout):
 
 
 @torch.no_grad()
-def check_start(model, scene, settings, run, identity):
-    archived = read(run/'evaluation/mixed_end'/scene.name/'summary.json')
+def check_start(model, scene, settings, run, identity, milestone='mixed_end'):
+    archived = read(run/'evaluation'/milestone/scene.name/'summary.json')
     cached = cache_scene(model, scene)['batches']
     errors = {}
     for layout in LAYOUTS:
@@ -113,19 +114,37 @@ def evaluate(model, original, scene, settings, baseline, dest, final):
         json_write(dest/'matrix.json', result)
 
 
-def main(run, baseline, out, device_name='cuda', resume=False):
-    run, baseline, out = (p.resolve() for p in (run, baseline, out))
-    if any(out.is_relative_to(p) or p.is_relative_to(out) for p in (run, baseline)):
+def main(run, baseline, out, device_name='cuda', resume=False, *, staged=False, source_stage=None):
+    run, out = run.resolve(), out.resolve()
+    if staged != (baseline is None) or (source_stage and not staged):
+        raise ValueError('use --baseline for the 720-step run or --staged for sequential refinement')
+    if baseline is not None:
+        baseline = baseline.resolve()
+    if any(out.is_relative_to(p) or p.is_relative_to(out) for p in (run, baseline) if p is not None):
         raise ValueError('adaptation output must be separate from both inputs')
-    model, parent, settings, identity = load_endpoint(run)
-    if (parent['version'] != 'progressive_attribute_alternating_v1' or not model.neighbor_enabled.item()
+    milestone = 'mixed_end'
+    if source_stage:
+        from .progressive_photo_transfer import stage
+        model, parent, source_step = stage(run, source_stage)
+        settings = argparse.Namespace(**parent['evaluation'])
+        identity = model.identity()
+        milestone = source_stage+'_end'
+    else:
+        model, parent, settings, identity = load_endpoint(run)
+        source_step = parent['total_updates']
+    if (parent['version'] != 'progressive_attribute_alternating_v1'
+            or (not source_stage and not model.neighbor_enabled.item())
             or not model.layer_config.neighbor_mixed_only):
-        raise ValueError('expected the alternating endpoint with its trained mixed receiver')
-    archive = read(baseline/'plan.json')
-    if (read(baseline/'complete.json') != dict(status='complete', codec_id=identity)
-            or archive['seed'] != settings.seed or archive['trials'] != settings.trials
-            or archive['reference_condition_db'] != 10):
-        raise ValueError('paired SNR baseline mismatch')
+        raise ValueError('expected the three-tier alternating model with mixed-only neighbor')
+    if staged:
+        if not parent.get('clean_photo_supervision') or settings.snr != 10:
+            raise ValueError('staged training requires the 10 dB clean-photo alternating weights')
+    else:
+        archive = read(baseline/'plan.json')
+        if (read(baseline/'complete.json') != dict(status='complete', codec_id=identity)
+                or archive['seed'] != settings.seed or archive['trials'] != settings.trials
+                or archive['reference_condition_db'] != 10):
+            raise ValueError('paired SNR baseline mismatch')
     settings.record_symbol_diagnostics = False
     settings.lpips = False
     torch.set_num_threads(settings.cpu_threads)
@@ -135,7 +154,8 @@ def main(run, baseline, out, device_name='cuda', resume=False):
     supervision = dict(parent['attribute_supervision'], semantic_anchor_weight=0.)
     specs = parent['selected_scenes']
     train_specs = [s for s in specs if s['role'] == 'train']
-    schedules = [scene_schedule(s['name'], settings.seed) for s in train_specs]
+    schedule = stages.staged_schedule if staged else scene_schedule
+    schedules = [schedule(s['name'], settings.seed) for s in train_specs]
     total = sum(map(len, schedules))
     plan = dict(version='progressive_attribute_multisnr_v1', source_run=str(run), source_codec_id=identity,
                 paired_baseline=str(baseline), train_snr=list(TRAIN_SNR), test_snr=list(TEST_SNR),
@@ -146,6 +166,13 @@ def main(run, baseline, out, device_name='cuda', resume=False):
                 attribute_supervision=supervision, evaluation=vars(settings).copy(),
                 **{k: parent[k] for k in ('channel','semantic_slot','selected_scenes','scene_records',
                                           'cost_protocol','local_response','render_weights')})
+    if staged:
+        for key in ('paired_baseline', 'rounds_per_scene', 'finite_every'):
+            del plan[key]
+        plan.update(version='progressive_attribute_multisnr_staged_v1', source_milestone=milestone,
+                    source_step=source_step, layouts=list(LAYOUTS), steps_per_layout=stages.GLOBAL_STEPS_PER_LAYOUT,
+                    rounds_per_scene_per_layout=stages.ROUNDS_PER_LAYOUT, finite_condition_db=10,
+                    test_snr=list(TRAIN_SNR), monitors=list(range(0, total+1, stages.MONITOR_INTERVAL)))
     if resume:
         if read(out/'plan.json') != plan:
             raise ValueError('resume plan mismatch')
@@ -155,7 +182,7 @@ def main(run, baseline, out, device_name='cuda', resume=False):
         out.mkdir(parents=True, exist_ok=False)
         json_write(out/'plan.json', plan)
     model.to(device)
-    original = deepcopy(model).eval().requires_grad_(False)
+    original = None if staged else deepcopy(model).eval().requires_grad_(False)
     teacher, _ = load_semantic_slot(parent['semantic_slot']['checkpoint'])
     if state_digest(teacher.state_dict()) != response['teacher_state_sha256']:
         raise ValueError('local response teacher mismatch')
@@ -196,18 +223,27 @@ def main(run, baseline, out, device_name='cuda', resume=False):
     for step in range(progress['step'], plan['total_updates']):
         if step == 0:
             with preserved_rng(device):
-                errors = {s.name: check_start(model, s, settings, run, identity) for s in train}
+                errors = {s.name: check_start(model, s, settings, run, identity, milestone) for s in train}
             json_write(out/'initial_10db.json', errors)
             print(f'Initial 10 dB max per-view photo errors: {errors}', flush=True)
-        if step in MONITORS:
+        if step in plan['monitors']:
             with preserved_rng(device):
                 for scene in train:
-                    evaluate(model, original, scene, settings, baseline, out/'validation'/str(step)/scene.name, False)
+                    dest = out/'validation'/str(step)/scene.name
+                    if staged:
+                        stages.stage_evaluation(model, scene, settings, dest, stages.stage_layers(step))
+                    else:
+                        evaluate(model, original, scene, settings, baseline, dest, False)
         visit, idx = divmod(step, len(train))
         scene = train[idx]
         layout, snr, path = schedules[idx][visit]
+        if staged and layout == 'mixed':
+            model.neighbor_enabled.fill_(True)
         cams = [scene.cameras[i] for i in cycles[scene.name].next(settings.views_per_step)]
         activate(model, layout)
+        if staged and step % stages.GLOBAL_STEPS_PER_LAYOUT == 0:
+            progress['frozen_stage_weights'] = state_digest({
+                name: p for name, p in model.named_parameters() if not p.requires_grad})
         optimizer.zero_grad(set_to_none=True)
         cfg = copy(settings)
         cfg.snr = snr
@@ -222,15 +258,27 @@ def main(run, baseline, out, device_name='cuda', resume=False):
                               views=[str(c.image_name) for c in cams], **metrics))
         if step == 0 or (step+1) % 10 == 0:
             print(f'{step+1}/{total} {scene.name} layout={layout} {path} {snr} dB loss={loss:.7g}', flush=True)
-        if (step+1) % 12 == 0 or step+1 in MONITORS or step+1 == total:
+        if staged and (step+1) % stages.GLOBAL_STEPS_PER_LAYOUT == 0:
+            frozen = state_digest({name: p for name, p in model.named_parameters() if not p.requires_grad})
+            if frozen != progress['frozen_stage_weights']:
+                raise RuntimeError(f'frozen weights changed while refining layout {layout}')
+            checkpoint(f'layout_{layout}_end')
+        if (step+1) % 12 == 0 or step+1 in plan['monitors'] or step+1 == total:
             checkpoint('latest')
     checkpoint('final')
+    if staged:
+        for scene in train:
+            stages.stage_evaluation(model, scene, settings, out/'validation'/str(total)/scene.name, LAYOUTS)
     by_name = {s.name:s for s in train}
     for spec in specs:
         scene = by_name.get(spec['name'])
         if scene is None:
             scene = endpoint_scene(spec, parent, model, out)
-        evaluate(model, original, scene, settings, baseline, out/'evaluation/final'/scene.name, True)
+        dest = out/'evaluation/final'/scene.name
+        if staged:
+            stages.stage_evaluation(model, scene, settings, dest, LAYOUTS, final=True)
+        else:
+            evaluate(model, original, scene, settings, baseline, dest, True)
     json_write(out/'complete.json', dict(status='complete', step=progress['step'], codec_id=model.identity(),
                                          rates=list(model.layer_config.rates)))
 
@@ -238,9 +286,13 @@ def main(run, baseline, out, device_name='cuda', resume=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', required=True, type=Path)
-    parser.add_argument('--baseline', required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--baseline', type=Path)
+    mode.add_argument('--staged', action='store_true')
+    parser.add_argument('--source-stage', choices=['q3_pass_1'])
     parser.add_argument('--out', required=True, type=Path)
     parser.add_argument('--device', default='cuda')
     parser.add_argument('--resume', action='store_true')
     args = parser.parse_args()
-    main(args.run, args.baseline, args.out, args.device, args.resume)
+    main(args.run, args.baseline, args.out, args.device, args.resume,
+         staged=args.staged, source_stage=args.source_stage)
