@@ -1,0 +1,254 @@
+"""Paired refinement trials around the private128 alternating codec."""
+import argparse
+import gc
+import hashlib
+import json
+import time
+from pathlib import Path
+from statistics import fmean
+
+import torch
+
+from .budgeted_allocation_kernel import rng_state, set_rng
+from .cli import device_for, seed_all
+from .modular_checkpoint import restore_rng
+from .modular_experiment import json_write
+from .perceptual_metrics import LPIPSEvaluator
+from .progressive_attribute_channel import configure_stage, frozen_digest, load_semantic_slot, state_digest
+from .progressive_attribute_evaluation import assess
+from .progressive_attribute_experiment import save
+from .progressive_attribute_joint import cache_frozen_inputs, update, validation_batches
+from .progressive_attribute_snr_check import endpoint_scene
+from .progressive_photo_transfer import read, stage
+from .progressive_q2_proxy import archived_updates, receiver_offsets
+from .render_objective import image_distortion
+from .render_validation import append_json
+
+
+def checkpoint(run, label):
+    return torch.load(run/'checkpoints'/f'{label}.pt', map_location='cpu', weights_only=True)
+
+
+def prepare(run, arm):
+    if arm != 'q3_photo':
+        raise ValueError(f'unknown trial {arm}')
+    model, parent, final_step = stage(run, 'mixed')
+    final = read(run/'complete.json')
+    if final['step'] != final_step or final['codec_id'] != model.identity() or not parent.get('clean_photo_supervision'):
+        raise ValueError('expected a completed clean-photo alternating endpoint')
+    tier = 3
+    phase = next(p for p in parent['alternating_schedule'] if p['name'] == f'q{tier}_pass_2')
+    start_phase = next(p for p in parent['alternating_schedule'] if p['end_step'] == phase['start_step'])
+    start = checkpoint(run, start_phase['name']+'_end')
+    end = checkpoint(run, phase['name']+'_end')
+    if start['plan'] != parent or end['plan'] != parent:
+        raise ValueError('archived refinement plans differ')
+    if start['progress']['step'] != phase['start_step'] or end['progress']['step'] != phase['end_step']:
+        raise ValueError('archived refinement phase boundaries differ')
+    # Frozen mixed-only adaptation comes after q3. Uniform q3 must still be the archived control.
+    if not model.layer_config.neighbor_mixed_only or any(
+        not torch.equal(value, end['state'][key]) for key, value in model.state_dict().items()
+        if key != 'neighbor_enabled' and not key.startswith('neighbor.')
+    ):
+        raise ValueError('final uniform q3 differs from its archived refinement endpoint')
+    model.load_state_dict(start['state'])
+    source_id = model.identity()
+    configure_stage(model, tier, parent['lr'])
+    adam_state = start['progress']['paused_adam'][phase['lane']]
+    settings = argparse.Namespace(**parent['evaluation'])
+    specs = [s for s in parent['selected_scenes'] if s['role'] == 'train']
+    history = archived_updates(run, phase, settings, specs, tier=tier)
+    schedule = [(r['reference_update'], r['scene'], r['views']) for r in history]
+    plan = dict(version='progressive_receiver_trials_v1', arm=arm, tier=tier, source_run=str(run),
+                source_stage=start_phase['name']+'_end', source_step=phase['start_step'], source_codec_id=source_id,
+                control_codec_id=final['codec_id'], control_stage='final', channel=model.layer_config.to_dict(),
+                training_phase=phase, total_updates=len(history), photo_rgb_weight=0.1,
+                trainable='q3 channel encoder and decoder', lr=parent['lr'], frozen_sha256=frozen_digest(model),
+                schedule_sha256=hashlib.sha256(json.dumps(schedule).encode()).hexdigest(),
+                receiver_rng='archived '+phase['lane']+' stream', **{k: parent[k] for k in (
+                    'semantic_slot', 'selected_scenes', 'scene_records', 'evaluation', 'render_weights',
+                    'attribute_supervision', 'local_response', 'cost_protocol')})
+    return (model, adam_state, parent, json.loads(json.dumps(plan)), history, start['progress']['noise_states'][phase['lane']],
+            end['rng'])
+
+
+def paired_results(rows, archive, plan, scene):
+    """Keep delivered quality, the reliable-side comparison and billed attempts distinguishable."""
+    tier = plan['tier']
+    new = {(r['path'], r['trial']): r for r in rows if r['layer'] == tier}
+    old = {(r['path'], r['trial']): r for r in archive['rows'] if r['layer'] == tier}
+    expected = {('finite_noiseless', 0)} | {('awgn', i) for i in range(plan['evaluation']['trials'])}
+    if new.keys() != expected or old.keys() != expected:
+        raise ValueError('incomplete paired test')
+    names = scene.record['test_view_names']
+    matched = {}
+    for path in ('finite_noiseless', 'awgn'):
+        pairs = [(old[k], new[k]) for k in sorted(expected) if k[0] == path]
+        for a, b in pairs:
+            if a['codec_id'] != plan['control_codec_id'] or (a['seed'], a['snr_db']) != (b['seed'], b['snr_db']):
+                raise ValueError('test control identity or noise mismatch')
+            for row in (a, b):
+                if row['scene'] != scene.name or row['scope'] != 'test' or [v['view'] for v in row['views']] != names:
+                    raise ValueError('test scene or cameras differ')
+        item = {}
+        for metric in ('photo_psnr', 'photo_mse', 'source_psnr', 'source_mse'):
+            a, b = [fmean(pair[i][metric] for pair in pairs) for i in (0, 1)]
+            item[metric] = dict(control=a, trial=b, change=b-a)
+        item['channel_uses_per_attempt'] = [[r['accounting']['total_channel_uses'] for r in pair] for pair in pairs]
+        if path == 'awgn':
+            delivered = [[r['actual_delivery'] for r in pair] for pair in pairs]
+            successful = [pair for pair in delivered if all(link['status'] == 'success' for link in pair)]
+            item['attempts'] = len(pairs)
+            item['control_successes'], item['trial_successes'] = [
+                sum(pair[i]['status'] == 'success' for pair in delivered) for i in (0, 1)]
+            item['paired_delivered_photo_changes_db'] = [
+                b['metrics']['photo_psnr']-a['metrics']['photo_psnr'] for a, b in successful]
+        matched[path] = item
+    matched['noise_gap_change_db'] = matched['finite_noiseless']['photo_psnr']['change']-matched['awgn']['photo_psnr']['change']
+    return matched
+
+
+@torch.no_grad()
+def evaluate(run, out, model, parent, plan, settings, device):
+    model.eval().requires_grad_(False)
+    perceptual = LPIPSEvaluator(device) if settings.lpips else None
+    for spec in parent['selected_scenes']:
+        name = spec['name']
+        scene = endpoint_scene(spec, parent, model, out)
+        archive = read(run/'evaluation/final'/name/'summary.json')
+        # Both semantic endpoints are frozen, so their archived clean render is reusable.
+        scene._progressive_clean_metrics = {'test': archive['clean']}
+        cached = validation_batches(model, scene, cache_frozen_inputs(model, scene, None))
+        rows = assess(model, scene, cached, settings, out/'evaluation/test'/name, scope='test',
+                      layers=(plan['tier'],), actual=True, perceptual=perceptual)
+        result = paired_results(rows, archive, plan, scene)
+        psnrs = []
+        for camera in scene.test_cameras:
+            mse = image_distortion(scene.reference.get(camera, device), camera.original_image[:3].to(device))
+            psnrs.append(float(-10*mse.clamp_min(1e-12).log10()))
+        result.update(original_scene_photo_psnr=fmean(psnrs), pure_semantic_photo_psnr=archive['clean']['photo_psnr'])
+        json_write(out/'evaluation/test'/name/'paired.json', result)
+        del cached, scene, rows
+        gc.collect()
+        if device.type == 'cuda':
+            torch.cuda.empty_cache()
+
+
+def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng, settings, device, resume):
+    model.to(device)
+    optimizer = configure_stage(model, plan['tier'], plan['lr'])
+    optimizer.load_state_dict(adam_state)
+    latest = out/'checkpoints/latest.pt'
+    saved = checkpoint(out, 'latest') if resume and latest.is_file() else None
+    step = 0
+    if saved is not None:
+        if saved['plan'] != plan:
+            raise ValueError('checkpoint belongs to a different experiment')
+        model.load_state_dict(saved['state'])
+        optimizer.load_state_dict(saved['optimizer'])
+        step = saved['progress']['step']
+    if not 0 <= step <= len(history) or frozen_digest(model) != plan['frozen_sha256']:
+        raise ValueError('invalid step or frozen model state')
+    teacher, _ = load_semantic_slot(parent['semantic_slot']['checkpoint'])
+    if state_digest(teacher.state_dict()) != plan['local_response']['teacher_state_sha256']:
+        raise ValueError('local response teacher differs from the control')
+    teacher.to(device)
+    train_scenes, inputs, cameras = {}, {}, {}
+    for spec in parent['selected_scenes']:
+        if spec['role'] == 'train':
+            scene = endpoint_scene(spec, parent, model, out)
+            train_scenes[scene.name] = scene
+            cameras[scene.name] = {str(c.image_name): c for c in scene.cameras}
+            inputs[scene.name] = cache_frozen_inputs(model, scene, teacher)
+    log = out/'metrics/loss.jsonl'
+    log.parent.mkdir(exist_ok=True)
+    if resume:
+        lines = log.read_bytes().splitlines(keepends=True) if log.is_file() else []
+        if len(lines) < step:
+            raise ValueError('training log ends before the checkpoint')
+        tmp = log.with_suffix('.tmp')
+        tmp.write_bytes(b''.join(lines[:step]))
+        tmp.replace(log)
+    expected = end_rng['torch']
+    offsets = None
+    if device.type == 'cuda':
+        index = torch.cuda.current_device() if device.index is None else device.index
+        expected = end_rng['cuda'][index]
+        offsets = receiver_offsets(device, initial_noise, expected, train_scenes, history)
+    if saved is None:
+        set_rng(initial_noise, device)
+    else:
+        restore_rng(saved['rng'])
+    del saved
+    for i in range(step, len(history)):
+        started = time.monotonic()
+        row = history[i]
+        name, reference = row['scene'], row['reference_update']
+        if offsets is not None and torch.cuda.default_generators[index].get_offset() != offsets[i]:
+            raise RuntimeError(f'receiver noise differs at update {i+1}')
+        window = [cameras[name][key] for key in row['views']]
+        model.train()
+        optimizer.zero_grad(set_to_none=True)
+        loss, metrics = update(model, train_scenes[name], plan['tier'], (reference-1)//len(train_scenes)+1,
+            window, settings, supervision=plan['attribute_supervision'], teacher=teacher,
+            render_weights=plan['render_weights'], response_weight=plan['local_response']['weight'],
+            response_seed=settings.seed+900001*reference, frozen_inputs=inputs[name], photo_rgb_weight=plan['photo_rgb_weight'])
+        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float('inf'), error_if_nonfinite=True)
+        optimizer.step()
+        secs = time.monotonic()-started
+        append_json(log, dict(step=i+1, scene=name, reference_update=reference, views=row['views'],
+                              loss=loss, grad_norm=float(norm), seconds=secs, **metrics))
+        if i == 0 or (i+1) % 10 == 0:
+            print(f"{plan['arm']} {i+1}/{len(history)} {name} loss={loss:.7g} sec={secs:.1f}", flush=True)
+        if i == 0 or (i+1) % 25 == 0 or i+1 == len(history):
+            if frozen_digest(model) != plan['frozen_sha256']:
+                raise RuntimeError('frozen model weights changed')
+            save(latest, model, optimizer, dict(step=i+1), plan, plan['attribute_supervision']['scales'])
+    if not torch.equal(rng_state(device), expected):
+        raise RuntimeError('final receiver noise state differs from the matched control')
+    save(out/'checkpoints/final.pt', model, optimizer, dict(step=len(history)), plan, plan['attribute_supervision']['scales'])
+    json_write(out/'training_verified.json', dict(step=len(history), receiver_rng_matches_archive=True,
+               frozen_sha256=plan['frozen_sha256'], schedule_sha256=plan['schedule_sha256']))
+
+
+def main(run, out, arm, *, resume=False, device_name='cuda'):
+    run, out = run.resolve(), out.resolve()
+    if run.is_relative_to(out) or out.is_relative_to(run):
+        raise ValueError('experiment and source directories must be separate')
+    model, adam_state, parent, plan, history, initial_noise, end_rng = prepare(run, arm)
+    if resume:
+        if read(out/'plan.json') != plan:
+            raise ValueError('resume plan mismatch')
+        if (out/'complete.json').exists():
+            return
+    else:
+        out.mkdir(parents=True, exist_ok=False)
+        json_write(out/'plan.json', plan)
+    device = device_for(device_name)
+    settings = argparse.Namespace(**plan['evaluation'])
+    torch.set_num_threads(settings.cpu_threads)
+    seed_all(settings.seed)
+    if not (out/'training_verified.json').exists():
+        train(out, model, adam_state, parent, plan, history, initial_noise, end_rng, settings, device, resume)
+    else:
+        saved = checkpoint(out, 'final')
+        if saved['plan'] != plan or saved['progress']['step'] != len(history):
+            raise ValueError('completed training checkpoint does not match the plan')
+        model.load_state_dict(saved['state'])
+        del saved
+    del adam_state
+    gc.collect()
+    if device.type == 'cuda':
+        torch.cuda.empty_cache()
+    evaluate(run, out, model.to(device), parent, plan, settings, device)
+    json_write(out/'complete.json', dict(status='complete', arm=arm, step=len(history), codec_id=model.identity()))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--run', type=Path, required=True)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--arm', choices=('q3_photo',), required=True)
+    parser.add_argument('--resume', action='store_true')
+    args = parser.parse_args()
+    main(args.run, args.out, args.arm, resume=args.resume)

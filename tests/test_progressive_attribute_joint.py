@@ -683,6 +683,30 @@ def test_fixed_semantic_refinement_from_rotation_preserves_completed_layouts(tmp
     assert evaluated('q3_end')['rows'][-1]['photo_mse'] != after_mixed['rows'][-1]['photo_mse']
 
 
+def test_paired_q3_photo_replays_archived_updates_and_actual_test_views(tmp_path, response_source):
+    from gaussian_jscc import progressive_receiver_trials as trial
+    run, _ = response_source
+    source = tmp_path/'alternating_photo'
+    args = joint.parser().parse_args(['--run', str(run), '--out', str(source), '--alternate-tiers',
+        '--clean-photo-supervision', '--finite-noiseless-every', '1', '--steps-per-scene', '8', '--device', 'cpu'])
+    joint.main(args)
+    out = tmp_path/'q3_photo'
+    with patch.object(trial, 'update', side_effect=InterruptedError), pytest.raises(InterruptedError):
+        trial.main(source, out, 'q3_photo', device_name='cpu')
+    trial.main(source, out, 'q3_photo', device_name='cpu', resume=True)
+    records = [json.loads(line) for line in (out/'metrics/loss.jsonl').read_text().splitlines()]
+    for row in records:
+        assert row['image_mse'] == pytest.approx(.9*row['image_source_mse']+.1*row['image_photo_mse'])
+        assert row['render_loss'] == pytest.approx(row['image_mse']+row['image_ssim_loss']/3, abs=1e-6)
+    plan = json.loads((out/'plan.json').read_text())
+    assert len(records) == plan['total_updates']
+    assert json.loads((out/'training_verified.json').read_text())['receiver_rng_matches_archive']
+    for spec in plan['selected_scenes']:
+        paired = json.loads((out/'evaluation/test'/spec['name']/'paired.json').read_text())
+        assert paired['awgn']['paired_delivered_photo_changes_db']
+        assert paired['awgn']['channel_uses_per_attempt'][0][0] == paired['awgn']['channel_uses_per_attempt'][0][1]
+
+
 def test_photo_gain_pairs_successful_trials_and_preserves_clean_change():
     def endpoint(clean, values):
         rows = {}

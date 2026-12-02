@@ -84,8 +84,11 @@ class PerceptualImageObjective(torch.nn.Module):
 
 class PerceptualMultiViewRenderTask(MultiViewRenderTask):
     """Retain the existing streamed replay VJP, including one view at a time."""
-    def __init__(self, cameras, reference, degree, white_background, objective):
+    def __init__(self, cameras, reference, degree, white_background, objective, *, photo_rgb_weight=0.):
         super().__init__(cameras, reference, degree, white_background)
+        if not 0 <= photo_rgb_weight <= 1:
+            raise ValueError('photo RGB weight must be in [0,1]')
+        self.photo_rgb_weight = photo_rgb_weight
         self.objective = objective
         self.components = []
 
@@ -95,6 +98,15 @@ class PerceptualMultiViewRenderTask(MultiViewRenderTask):
         for camera in self.cameras:
             image = render(scene, camera, self.degree, self.white_background)
             loss, terms = self.objective(image, self.reference.get(camera, scene.device))
+            if self.photo_rgb_weight:
+                photo = camera.original_image[:3].to(image)
+                if photo.shape != image.shape:
+                    raise ValueError('photo and source render must share a camera and image size')
+                photo_mse = image_distortion(image, photo)
+                source_mse = terms['image_mse']
+                rgb = (1-self.photo_rgb_weight)*source_mse + self.photo_rgb_weight*photo_mse
+                loss = rgb + terms['image_aux_weighted']
+                terms.update(image_mse=rgb, image_source_mse=source_mse, image_photo_mse=photo_mse)
             self.components.append({key:float(value.detach()) for key,value in terms.items()})
             yield loss
 

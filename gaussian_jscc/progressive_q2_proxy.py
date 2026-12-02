@@ -26,7 +26,7 @@ START = 'q1_pass_2_end'
 CONTROL = 'q2_pass_2'
 
 
-def archived_updates(run, phase, settings, train_specs):
+def archived_updates(run, phase, settings, train_specs, *, tier=2):
     rows = []
     with (run/'metrics/loss.jsonl').open(encoding='utf8') as stream:
         for line in stream:
@@ -34,17 +34,17 @@ def archived_updates(run, phase, settings, train_specs):
             if row['step'] <= phase['start_step']:
                 continue
             i = len(rows)
-            if (row['step'] != phase['start_step'] + i + 1 or row['phase'] != CONTROL or
+            if (row['step'] != phase['start_step'] + i + 1 or row['phase'] != phase['name'] or
                     row['reference_update'] != phase['reference_step'] + i + 1 or
                     row['scene'] != train_specs[i % len(train_specs)]['name'] or
-                    (row['layout'], row['path']) != (2, 'awgn') or
+                    (row['layout'], row['path']) != (tier, 'awgn') or
                     len(set(row['views'])) != settings.views_per_step or len(row['views']) != settings.views_per_step):
-                raise ValueError('archived q2 update, camera window or noise schedule mismatch')
+                raise ValueError('archived refinement update, camera window or noise schedule mismatch')
             rows.append(row)
             if row['step'] == phase['end_step']:
                 break
     if len(rows) != phase['end_step'] - phase['start_step']:
-        raise ValueError('incomplete archived q2 training phase')
+        raise ValueError('incomplete archived refinement phase')
     return rows
 
 
