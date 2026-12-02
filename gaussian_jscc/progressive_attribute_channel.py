@@ -20,6 +20,7 @@ EIGHT_RATES = tuple(range(0, 65, 8))
 THREE_RATES = (0, 8, 24, 48)
 EIGHT_FAMILY = 'progressive_attribute_eight_v1'
 THREE_FAMILY = 'progressive_attribute_three_v1'
+Q2_PROXY_SEED = 0x512A0000
 
 
 @dataclass(frozen=True)
@@ -30,13 +31,15 @@ class LayerConfig:
     neighbor_hidden: int = 64
     neighbors: int = 16
     neighbor_mixed_only: bool = False
+    q2_proxy_samples: int = 0
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
         if (self.rates not in (EIGHT_RATES, THREE_RATES) or
                 any(type(x) is not int or x < 1 for x in (self.hidden, self.neighbor_hidden, self.neighbors)) or
                 not math.isfinite(self.power_floor) or self.power_floor <= 0 or
-                type(self.neighbor_mixed_only) is not bool):
+                type(self.neighbor_mixed_only) is not bool or
+                type(self.q2_proxy_samples) is not int or self.q2_proxy_samples < 0):
             raise ValueError('supported progressive rate table and positive channel dimensions required')
 
     def to_dict(self):
@@ -44,6 +47,13 @@ class LayerConfig:
         # Preserve the identity of packets and checkpoints created before this option.
         if not self.neighbor_mixed_only:
             del config['neighbor_mixed_only']
+        if not self.q2_proxy_samples:
+            del config['q2_proxy_samples']
+        return config
+
+    def receiver_config(self):
+        config = self.to_dict()
+        config.pop('q2_proxy_samples', None)
         return config
 
     @property
@@ -58,6 +68,16 @@ class LayerConfig:
 def validate_tiers(q, layers=8):
     if q.ndim != 2 or q.dtype != torch.long or ((q < 0) | (q > layers)).any():
         raise ValueError(f'expected padded int64 tiers in q0..q{layers}')
+
+
+def sender_batches(batches, layouts, q2_proxies=None):
+    """Keep local Monte Carlo draws indexed by original Morton block across batching."""
+    if len(batches) != len(layouts) or (q2_proxies is not None and len(q2_proxies) != len(layouts)):
+        raise ValueError('sender batch, layout and cached proxy counts must match')
+    first_block = 0
+    for i, (batch, q) in enumerate(zip(batches, layouts)):
+        yield batch, q, first_block, None if q2_proxies is None else q2_proxies[i]
+        first_block += len(q)
 
 
 def state_digest(state):
@@ -139,7 +159,26 @@ class LayeredAttributeCodec(nn.Module):
         delta = self.decoders[layer-1](torch.cat(inputs, -1), snr)
         return previous + delta.masked_fill(~active[..., None], 0)
 
-    def encode(self, y, q, snr):
+    @torch.no_grad()
+    def mean_q1_recovery(self, signal, scales, active, snr, first_block):
+        """Integrate the frozen q1 decoder over local AWGN, independent of delivery RNG."""
+        samples = self.layer_config.q2_proxy_samples
+        if samples < 1:
+            raise ValueError('positive q2 proxy sample count required')
+        generator = torch.Generator(device=signal.device)
+        draws = []
+        for index in range(len(signal)):
+            generator.manual_seed(Q2_PROXY_SEED + first_block + index)
+            zeros = signal.new_zeros(samples, *signal.shape[1:])
+            draws.append(channel(zeros, snr, 'awgn', generator))
+        noise = torch.stack(draws, dim=1)
+        previous = signal.new_zeros(*active.shape, self.cfg.latent_dim)
+        total = torch.zeros_like(previous)
+        for sample in noise.unbind():
+            total.add_(self.advance(1, signal + sample, scales, previous, active, snr))
+        return total / samples
+
+    def encode(self, y, q, snr, *, first_block=0, q2_proxy=None):
         """Encode a fixed delivery plan; each layer uses its actual donors.
 
         Progressive reception caps this plan at a layer boundary. It preserves
@@ -154,17 +193,28 @@ class LayeredAttributeCodec(nn.Module):
         if highest == 0:
             raise ValueError('channel batch must contain a retained point')
         y = y.masked_fill(~active[..., None], 0)
+        if q2_proxy is not None:
+            if not self.layer_config.q2_proxy_samples or q2_proxy.shape != y.shape:
+                raise ValueError('cached q1 estimate does not match the sender')
+            q2_proxy = q2_proxy.to(y)
         proxy = torch.zeros_like(y)
         segments, scales = [], []
         for j in range(1, highest+1):
             donors = q >= j
-            inputs = y if j == 1 else torch.cat((y, (y-proxy).detach()), -1)
+            estimate = q2_proxy if j == 2 and q2_proxy is not None else proxy
+            inputs = y if j == 1 else torch.cat((y, (y-estimate).detach()), -1)
             signal, gain = normalize_segment(self.encoders[j-1](inputs, snr), donors,
                                              self.layer_config.power_floor)
             segments.append(signal)
             scales.append(gain)
             if j < highest:
                 with torch.no_grad():
+                    if j == 1 and self.layer_config.q2_proxy_samples:
+                        if q2_proxy is None:
+                            q2_proxy = self.mean_q1_recovery(signal, gain[:, None], donors, snr, first_block)
+                        if highest == 2:
+                            continue
+                    # Higher enhancement layers still simulate their noiseless decoder prefix.
                     proxy = self.advance(j, torch.cat(segments, -1), torch.stack(scales, 1), proxy, donors, snr)
         signal = torch.cat(segments, -1)
         gains = torch.stack(scales, 1)
@@ -215,9 +265,9 @@ class LayeredAttributeCodec(nn.Module):
         return z + noise[..., :z.shape[-1]]
 
     def forward_cached(self, features, y, q, snr, *, noiseless=False, generator=None, neighbor=True,
-                       condition_snr=None):
+                       condition_snr=None, first_block=0, q2_proxy=None):
         condition = snr if condition_snr is None else condition_snr
-        z, scales = self.encode(y, q, condition)
+        z, scales = self.encode(y, q, condition, first_block=first_block, q2_proxy=q2_proxy)
         received = self.transmit(z, snr, noiseless=noiseless, generator=generator)
         side = delivered_positions(features[..., :3], q, self.cfg)
         yh, core = self.receive(received, scales, q, side, condition, neighbor=neighbor)

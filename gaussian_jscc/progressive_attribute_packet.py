@@ -10,6 +10,7 @@ from comparison_baselines.side_information_accounting import side_information_co
 from .codec import unpack
 from .data import Geometry, to_raw
 from .position_delivery import encode_positions, decode_positions
+from .progressive_attribute_channel import sender_batches
 from .successive_delivery_packet import batch_layout, pad_rows
 from .transport import encode_metadata, decode_metadata
 
@@ -45,7 +46,7 @@ def packet_metadata(model, scene, qs, condition, blocks_per_batch, identity):
     cfg = model.layer_config
     header = dict(packet_protocol=cfg.family, model_id=identity,
         config=dict(rates=list(model.layer_config.rates)),
-        semantic_config=model.cfg.to_dict(), channel_config=model.layer_config.to_dict(),
+        semantic_config=model.cfg.to_dict(), channel_config=model.layer_config.receiver_config(),
         arm=model.semantic.arm, count=int((qs > 0).sum()), source_count=len(qs),
         geometry=scene.geometry.to_dict(), snr_db=float(condition),
         neighbor=bool(model.neighbor_enabled), block_size=model.cfg.block_size,
@@ -54,7 +55,8 @@ def packet_metadata(model, scene, qs, condition, blocks_per_batch, identity):
 
 
 @torch.no_grad()
-def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=False, condition_snr=None):
+def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=False, condition_snr=None,
+                  q2_proxies=None):
     """Layouts and cached rows use scene Morton order, including original padding."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False)
@@ -71,9 +73,9 @@ def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=Fa
     (out/'xyz.bin').write_bytes(encode_positions(units, qs.to(device), model.cfg))
     generator = torch.Generator(device=device).manual_seed(seed)
     frames, payload = [], []
-    for data, q in zip(cached, layouts):
+    for data, q, first_block, proxy in sender_batches(cached, layouts, q2_proxies):
         data, q = data.to(device), q.to(device)
-        z, gains = model.encode(data[..., 59:], q, condition)
+        z, gains = model.encode(data[..., 59:], q, condition, first_block=first_block, q2_proxy=proxy)
         r = model.transmit(z, snr, noiseless=noiseless, generator=generator)
         mask = model.symbol_mask(q, r.shape[-1])
         payload.append(r[mask].reshape(-1, 2).cpu())
@@ -92,7 +94,7 @@ def receive_packet(model, packet):
     packet = Path(packet)
     h, q = decode_metadata((packet/'metadata.bin').read_bytes())
     cfg = model.layer_config
-    expected = json.loads(json.dumps(cfg.to_dict()))
+    expected = json.loads(json.dumps(cfg.receiver_config()))
     if (h.get('packet_protocol') != cfg.family or h['model_id'] != model.identity() or
             h['channel_config'] != expected or h['semantic_config'] != json.loads(json.dumps(model.cfg.to_dict())) or
             h['config']['rates'] != list(cfg.rates) or

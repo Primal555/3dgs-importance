@@ -21,7 +21,7 @@ from .perceptual_objective import PerceptualImageObjective, PerceptualMultiViewR
 from .position_delivery import delivered_positions
 from .progressive_attribute_alternation import alternating_schedule, refinement_noise_states, validation_response
 from .progressive_attribute_channel import (THREE_FAMILY, LayerConfig, LayeredAttributeCodec,
-                                           configure_stage, frozen_digest, load_semantic_slot, state_digest)
+                                           configure_stage, frozen_digest, load_semantic_slot, sender_batches, state_digest)
 from .progressive_attribute_evaluation import assess, layout_for
 from .progressive_attribute_experiment import cache_scene, clean_response_loss, save, write_review
 from .refinement_views import RefinementViewCycle
@@ -296,7 +296,8 @@ def validation_batches(model, scene, frozen_inputs=None):
 
 
 def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervision=None, teacher=None,
-           render_weights=None, response_weight=0., response_seed=None, clean_photo=False, frozen_inputs=None):
+           render_weights=None, response_weight=0., response_seed=None, clean_photo=False, frozen_inputs=None,
+           q2_proxies=None):
     model.set_scene_geometry(scene.geometry)
     if teacher is not None:
         teacher.set_scene_geometry(scene.geometry)
@@ -309,11 +310,12 @@ def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervi
     else:
         task = MultiViewRenderTask(cameras, scene.reference, scene.degree, scene.white_background)
 
-    def forward(features, q, cached=None):
+    def forward(features, q, cached=None, first_block=0, proxy=None):
         active = q > 0
         y = model.semantic.encode(features, active) if cached is None else cached[0].to(features.device)
         pred, recovered, _ = model.forward_cached(features, y, q, settings.snr,
-                                                  noiseless=path == 'finite_noiseless')
+                                                  noiseless=path == 'finite_noiseless', first_block=first_block,
+                                                  q2_proxy=proxy)
         target = y[active].detach()
         mse = (recovered[active]-target).square().mean()
         aux = render_weights['latent_weight']*mse if render_weights else mse
@@ -348,9 +350,17 @@ def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervi
                 metrics['semantic_anchor'] = anchor
         return to_raw(pred[active], scene.geometry, model), aux, metrics
 
+    batch_forward, contexts = forward, frozen_inputs
+    if model.layer_config.q2_proxy_samples:
+        inputs = frozen_inputs if frozen_inputs is not None else [None] * len(layouts)
+        contexts = [(cached, first, proxy) for cached, _, first, proxy in sender_batches(inputs, layouts, q2_proxies)]
+
+        def batch_forward(features, q, context):
+            return forward(features, q, *context)
+
     loss, metrics = full_scene_step(model, list(zip(scene.groups, layouts)), scene.geometry, settings.snr,
         path, task, attr_weight=1., mode='replay', profile=True,
-        **render_geometry_batches(model.semantic, scene, forward, frozen_inputs))
+        **render_geometry_batches(model.semantic, scene, batch_forward, contexts))
     if clean_photo:
         def clean_forward(features, q, cached=None):
             active = q > 0

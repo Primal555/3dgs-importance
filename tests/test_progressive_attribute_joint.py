@@ -583,6 +583,22 @@ def test_alternation_resumes_second_joint_pass_with_separate_optimizers_and_samp
     phases = joint.alternating_schedule(1000, 200, 2)
     assert [p['end_step'] for p in phases] == [1200,1450,1700,1950,3150,3400,3650,3900,4400]
 
+    from gaussian_jscc import progressive_q2_proxy as proxy
+    probe = tmp_path/'q2_proxy'
+    original_update = proxy.update
+    with patch.object(proxy, 'update', side_effect=[InterruptedError]):
+        with pytest.raises(InterruptedError):
+            proxy.main(full.out, probe, device_name='cpu')
+    with patch.object(proxy, 'update', wraps=original_update) as updates:
+        proxy.main(full.out, probe, device_name='cpu', resume=True)
+    expected = [r for r in rows if r['phase'] == 'q2_pass_2']
+    assert updates.call_count == len(expected)
+    observed = [json.loads(line) for line in (probe/'metrics/loss.jsonl').read_text().splitlines()]
+    assert [(r['archive_step'], r['views']) for r in observed] == [(r['step'], r['views']) for r in expected]
+    assert json.loads((probe/'training_verified.json').read_bytes())['receiver_rng_matches_archive']
+    report = json.loads((probe/'paired_validation.json').read_bytes())
+    assert report['truck']['awgn']['total_channel_uses']['change'] == 0
+
 
 @pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if torch.cuda.is_available() else []))
 def test_alternating_noise_offsets_match_sequential_full_slot_draws(device):

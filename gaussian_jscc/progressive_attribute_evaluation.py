@@ -13,6 +13,7 @@ from .data import to_raw
 from .digital_side_delivery import transmit_sides
 from .modular_experiment import json_write
 from .position_delivery import delivered_positions
+from .progressive_attribute_channel import sender_batches
 from .progressive_attribute_packet import export_packet, packet_metadata, receive_packet
 from .progressive_attribute_supervision import assess_attributes, summarize_attribute_recovery
 from .render_objective import image_metrics
@@ -35,7 +36,7 @@ def layout_for(scene, layer, seed, *, layers=8):
 
 @torch.no_grad()
 def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, clean=False, neighbor=True,
-                  record_symbols=False, condition_snr=None):
+                  record_symbols=False, condition_snr=None, q2_proxies=None):
     if record_symbols and (clean or not noiseless):
         raise ValueError('symbol statistics require a uniform finite noiseless prefix')
     device = next(model.parameters()).device
@@ -44,7 +45,7 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
     rows, squared, count, energy, symbols = [], 0., 0, 0., 0
     symbol_sum, symbol_products, symbol_points = 0., 0., 0
     rates = torch.as_tensor(model.layer_config.rates, device=device)
-    for data, q in zip(cached, layouts):
+    for data, q, first_block, proxy in sender_batches(cached, layouts, q2_proxies):
         data, q = data.to(device), q.to(device)
         f, y, active = data[..., :59], data[..., 59:], q > 0
         if clean:
@@ -52,7 +53,8 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
             pred = model.semantic.decode(y, active, delivered_positions(f[..., :3], q, model.cfg))
         else:
             pred, yh, wire = model.forward_cached(f, y, q, snr, noiseless=noiseless,
-                                                  generator=generator, neighbor=neighbor, condition_snr=condition_snr)
+                                                  generator=generator, neighbor=neighbor, condition_snr=condition_snr,
+                                                  first_block=first_block, q2_proxy=proxy)
             n = int(rates[q].sum())
             energy += float(wire['transmitted_power'])*n; symbols += n
             if record_symbols:
@@ -110,7 +112,7 @@ def render_metrics(raw, model, scene, cameras, perceptual, image_dir=None):
 
 def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
            actual=False, core_comparison=False, detailed_attributes=False, condition_snr=None,
-           paths=('finite_noiseless', 'awgn'), frozen_rows=None):
+           paths=('finite_noiseless', 'awgn'), frozen_rows=None, q2_proxies=None):
     if frozen_rows and (scope != 'validation' or actual or core_comparison or detailed_attributes):
         raise ValueError('frozen-prefix reuse is only supported for staged validation')
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
@@ -165,7 +167,8 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                         with tempfile.TemporaryDirectory(prefix='attribute-', dir=folder) as tmp:
                             packet = Path(tmp)/'sender'
                             export_packet(model, scene, cached, layouts, args.snr, seed, packet,
-                                          noiseless=path == 'finite_noiseless', condition_snr=condition_snr)
+                                          noiseless=path == 'finite_noiseless', condition_snr=condition_snr,
+                                          q2_proxies=q2_proxies)
                             raw = receive_packet(model, packet)
                         measured_attrs = assess_attributes(raw, scene.raw, cameras, device, detailed=True)
                         if 'attribute_errors' in row:
@@ -185,11 +188,13 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                     continue
                 raw, diagnostics = decode_cached(model, scene, cached, layouts, args.snr,
                     seed, noiseless=path == 'finite_noiseless', condition_snr=condition_snr,
-                    record_symbols=record_symbols and path == 'finite_noiseless' and layer != 'mixed')
+                    record_symbols=record_symbols and path == 'finite_noiseless' and layer != 'mixed',
+                    q2_proxies=q2_proxies)
                 with tempfile.TemporaryDirectory(prefix='packet-', dir=folder) as tmp:
                     sender, receiver = Path(tmp)/'sender', Path(tmp)/'receiver'
                     measured, cost = export_packet(model, scene, cached, layouts, args.snr, seed, sender,
-                                                  noiseless=path == 'finite_noiseless', condition_snr=condition_snr)
+                                                  noiseless=path == 'finite_noiseless', condition_snr=condition_snr,
+                                                  q2_proxies=q2_proxies)
                     packet_raw = receive_packet(model, sender)
                     torch.testing.assert_close(packet_raw, raw, atol=2e-5, rtol=1e-5)
                     row = dict(scene=scene.name, scope=scope, layer=layer, path=path, trial=trial,
@@ -229,7 +234,8 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                         row['actual_delivery'] = delivered
                     if core_comparison and bool(model.neighbor_enabled):
                         core, _ = decode_cached(model, scene, cached, layouts, args.snr, seed,
-                            noiseless=path == 'finite_noiseless', neighbor=False, condition_snr=condition_snr)
+                            noiseless=path == 'finite_noiseless', neighbor=False, condition_snr=condition_snr,
+                            q2_proxies=q2_proxies)
                         row['core_metrics'] = render_metrics(core, model, scene, cameras, perceptual)
                 json_write(result, row); rows.append(row)
                 print(f'{scope} {scene.name} k={symbols} '
