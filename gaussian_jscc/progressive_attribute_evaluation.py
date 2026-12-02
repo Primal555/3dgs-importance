@@ -7,12 +7,13 @@ import tempfile
 import torch
 
 from comparison_baselines.digital_link import LinkConfig
+from comparison_baselines.side_information_accounting import side_information_cost
 from comparison_baselines.run import _execute
 from .data import to_raw
 from .digital_side_delivery import transmit_sides
 from .modular_experiment import json_write
 from .position_delivery import delivered_positions
-from .progressive_attribute_packet import export_packet, receive_packet
+from .progressive_attribute_packet import export_packet, packet_metadata, receive_packet
 from .progressive_attribute_supervision import assess_attributes, summarize_attribute_recovery
 from .render_objective import image_metrics
 from .semantic_attribute_metrics import save_image
@@ -109,7 +110,9 @@ def render_metrics(raw, model, scene, cameras, perceptual, image_dir=None):
 
 def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
            actual=False, core_comparison=False, detailed_attributes=False, condition_snr=None,
-           paths=('finite_noiseless', 'awgn')):
+           paths=('finite_noiseless', 'awgn'), frozen_rows=None):
+    if frozen_rows and (scope != 'validation' or actual or core_comparison or detailed_attributes):
+        raise ValueError('frozen-prefix reuse is only supported for staged validation')
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
     cameras = scene.val_cameras if scope == 'validation' else scene.test_cameras
     rows = []
@@ -137,6 +140,11 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
     for layer in layers:
         layouts = layout_for(scene, layer, args.seed+700001, layers=model.layer_config.layer_count)
         symbols = layer if layer == 'mixed' else model.layer_config.rates[layer]
+        previous = frozen_rows.get(layer) if frozen_rows else None
+        if previous:
+            # The compressed metadata includes the full model ID and the mixed-neighbor flag.
+            qs = torch.full((len(scene.raw),), layer, dtype=torch.long)
+            metadata = packet_metadata(model, scene, qs, condition_snr, cached[0].shape[0], identity)
         for path in paths:
             trials = 1 if path == 'finite_noiseless' else args.trials
             for trial in range(trials):
@@ -167,6 +175,14 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                         json_write(result, row)
                         del raw
                     rows.append(row); continue
+                if previous:
+                    old = previous[path, trial]
+                    measured = dict(old['packet_measured'], metadata_bytes=len(metadata))
+                    row = dict(old, codec_id=identity, packet_measured=measured,
+                               accounting=side_information_cost(measured))
+                    json_write(result, row)
+                    rows.append(row)
+                    continue
                 raw, diagnostics = decode_cached(model, scene, cached, layouts, args.snr,
                     seed, noiseless=path == 'finite_noiseless', condition_snr=condition_snr,
                     record_symbols=record_symbols and path == 'finite_noiseless' and layer != 'mixed')

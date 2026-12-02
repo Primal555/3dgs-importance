@@ -41,6 +41,18 @@ def read_scale_frame(data, q, *, magic=b'SCE8'):
     return result
 
 
+def packet_metadata(model, scene, qs, condition, blocks_per_batch, identity):
+    cfg = model.layer_config
+    header = dict(packet_protocol=cfg.family, model_id=identity,
+        config=dict(rates=list(model.layer_config.rates)),
+        semantic_config=model.cfg.to_dict(), channel_config=model.layer_config.to_dict(),
+        arm=model.semantic.arm, count=int((qs > 0).sum()), source_count=len(qs),
+        geometry=scene.geometry.to_dict(), snr_db=float(condition),
+        neighbor=bool(model.neighbor_enabled), block_size=model.cfg.block_size,
+        blocks_per_batch=blocks_per_batch)
+    return encode_metadata(header, qs.numpy())
+
+
 @torch.no_grad()
 def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=False, condition_snr=None):
     """Layouts and cached rows use scene Morton order, including original padding."""
@@ -55,14 +67,7 @@ def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=Fa
     cfg = model.layer_config
     magic = f'SCE{cfg.layer_count}'.encode('ascii')
     condition = snr if condition_snr is None else condition_snr
-    header = dict(packet_protocol=cfg.family, model_id=model.identity(),
-        config=dict(rates=list(model.layer_config.rates)),
-        semantic_config=model.cfg.to_dict(), channel_config=model.layer_config.to_dict(),
-        arm=model.semantic.arm, count=int((qs > 0).sum()), source_count=len(qs),
-        geometry=scene.geometry.to_dict(), snr_db=float(condition),
-        neighbor=bool(model.neighbor_enabled), block_size=model.cfg.block_size,
-        blocks_per_batch=cached[0].shape[0])
-    (out/'metadata.bin').write_bytes(encode_metadata(header, qs.numpy()))
+    (out/'metadata.bin').write_bytes(packet_metadata(model, scene, qs, condition, cached[0].shape[0], model.identity()))
     (out/'xyz.bin').write_bytes(encode_positions(units, qs.to(device), model.cfg))
     generator = torch.Generator(device=device).manual_seed(seed)
     frames, payload = [], []

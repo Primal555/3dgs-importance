@@ -258,8 +258,32 @@ def prepare(args):
     return model, json.loads(json.dumps(plan)), evaluation
 
 
+@torch.no_grad()
+def cache_frozen_inputs(model, scene, teacher):
+    """Uniform and mixed layouts retain the same points in the same padded blocks."""
+    encoder = model.semantic.semantic_encoder
+    if encoder.training or any(p.requires_grad for p in encoder.parameters()):
+        raise ValueError('semantic input cache requires a frozen encoder in eval mode')
+    if teacher is not None and (teacher.training or any(p.requires_grad for p in teacher.parameters())):
+        raise ValueError('semantic target cache requires a frozen teacher in eval mode')
+    device = next(model.parameters()).device
+    model.set_scene_geometry(scene.geometry)
+    if teacher is not None:
+        teacher.set_scene_geometry(scene.geometry)
+    batches = []
+    for features, ids in zip(scene.groups, scene.group_ids):
+        features, active = features.to(device), (ids >= 0).to(device)
+        y = model.semantic.encode(features, active)
+        fixed = None
+        if teacher is not None:
+            xyz = delivered_positions(features[..., :3], active.long(), model.cfg)
+            fixed = teacher.decode(y, active, xyz).cpu()
+        batches.append((y.cpu(), fixed))
+    return batches
+
+
 def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervision=None, teacher=None,
-           render_weights=None, response_weight=0., response_seed=None, clean_photo=False):
+           render_weights=None, response_weight=0., response_seed=None, clean_photo=False, frozen_inputs=None):
     model.set_scene_geometry(scene.geometry)
     if teacher is not None:
         teacher.set_scene_geometry(scene.geometry)
@@ -272,9 +296,9 @@ def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervi
     else:
         task = MultiViewRenderTask(cameras, scene.reference, scene.degree, scene.white_background)
 
-    def forward(features, q):
+    def forward(features, q, cached=None):
         active = q > 0
-        y = model.semantic.encode(features, active)
+        y = model.semantic.encode(features, active) if cached is None else cached[0].to(features.device)
         pred, recovered, _ = model.forward_cached(features, y, q, settings.snr,
                                                   noiseless=path == 'finite_noiseless')
         target = y[active].detach()
@@ -290,29 +314,34 @@ def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervi
                 aux = aux + supervision['attribute_weight']*attrs
                 metrics.update(terms, attributes=attrs)
         if teacher is not None:
-            xyz = delivered_positions(features[..., :3], q, model.cfg)
-            with torch.no_grad():
-                fixed = teacher.decode(y, active, xyz)
+            anchor_weight = supervision.get('semantic_anchor_weight') if supervision and path == 'finite_noiseless' else 0
+            if cached is None or anchor_weight:
+                xyz = delivered_positions(features[..., :3], q, model.cfg)
+            if cached is None:
+                with torch.no_grad():
+                    fixed = teacher.decode(y, active, xyz)
+            else:
+                fixed = cached[1].to(features.device)
             if response_weight:
                 response = clean_response_loss(model, scene, pred[active], fixed[active], centers, response_seed)
                 aux = aux + response_weight*response
                 metrics['local_response'] = response
-            if path == 'finite_noiseless' and supervision and supervision.get('semantic_anchor_weight'):
+            if anchor_weight:
                 clean = model.semantic.decode(y, active, xyz)
                 anchor, terms = attribute_objective(clean[active], fixed[active], scene.geometry,
                                                      model, directions, scales)
-                aux = aux + supervision['semantic_anchor_weight']*anchor
+                aux = aux + anchor_weight*anchor
                 metrics.update({f'semantic_anchor_{key}': value for key, value in terms.items()})
                 metrics['semantic_anchor'] = anchor
         return to_raw(pred[active], scene.geometry, model), aux, metrics
 
     loss, metrics = full_scene_step(model, list(zip(scene.groups, layouts)), scene.geometry, settings.snr,
-        path, task, attr_weight=1., mode='replay', profile=True, batch_forward=forward)
+        path, task, attr_weight=1., mode='replay', profile=True, batch_forward=forward, batch_contexts=frozen_inputs)
     if clean_photo:
-        def clean_forward(features, q):
+        def clean_forward(features, q, cached=None):
             active = q > 0
             with torch.no_grad():
-                y = model.semantic.encode(features, active)
+                y = model.semantic.encode(features, active) if cached is None else cached[0].to(features.device)
             xyz = delivered_positions(features[..., :3], q, model.cfg)
             pred = model.semantic.decode(y, active, xyz)
             return to_raw(pred[active], scene.geometry, model), pred.new_zeros(()), {}
@@ -320,7 +349,7 @@ def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervi
         reference = RenderReference(scene.raw, scene.degree, scene.white_background, target='images')
         photo_task = MultiViewRenderTask(cameras, reference, scene.degree, scene.white_background)
         photo_loss, _ = full_scene_step(model, list(zip(scene.groups, layouts)), scene.geometry, settings.snr,
-            'clean', photo_task, attr_weight=0., batch_forward=clean_forward)
+            'clean', photo_task, attr_weight=0., batch_forward=clean_forward, batch_contexts=frozen_inputs)
         metrics['clean_photo_mse'] = float(photo_loss)
         loss = loss + photo_loss
     if render_weights:
@@ -497,6 +526,8 @@ def main(args):
                                validation_response(model, teacher, scene, cached, settings))
                 del cached
 
+    frozen_inputs = {}
+
     def train_step(optimizer, step, layout, *, path=None, path_visit=None, reference_step=None, **phase_fields):
         sample_step = step if reference_step is None else reference_step
         visit, index = divmod(sample_step, len(train))
@@ -519,6 +550,10 @@ def main(args):
             seed_visit += args.steps_per_scene
         layout_visit = seed_visit*len(train)+index+1 if layout == 'mixed' else seed_visit+1
         update_options = {}
+        if args.rotate_tiers or args.alternate_tiers or args.refine_tiers:
+            if scene.name not in frozen_inputs:
+                frozen_inputs[scene.name] = cache_frozen_inputs(model, scene, teacher)
+            update_options['frozen_inputs'] = frozen_inputs[scene.name]
         if args.clean_photo_supervision and (args.rotate_tiers or lane == 'joint'):
             update_options['clean_photo'] = True
         if path is not None:

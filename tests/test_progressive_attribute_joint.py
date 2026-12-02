@@ -3,6 +3,7 @@ import json
 import shutil
 import sys
 from argparse import Namespace
+from copy import deepcopy
 from unittest.mock import patch
 
 import pytest
@@ -110,6 +111,47 @@ def test_snr_check_pairs_conditions_and_reuses_archived_endpoint(tmp_path, joint
     assert 'actual_delivery' not in fixed and matched['actual_delivery']['status'] == 'success'
 
 
+def test_frozen_cache_matches_repeated_training_with_clean_branch(tmp_path, joint_source):
+    run, base = joint_source
+    inputs = json.loads((run/'training.json').read_text())
+    plan = torch.load(run/'checkpoints/final.pt', weights_only=True)['plan']
+    spec = plan['selected_scenes'][0]
+    scene = joint.make_scene(spec, *joint.read_ply(spec['ply']), base, Namespace(**inputs['settings']),
+                             tmp_path, old=plan['scene_records'][spec['name']])
+    teacher = deepcopy(base.semantic).eval().requires_grad_(False)
+    with torch.no_grad():
+        next(teacher.semantic_decoder.parameters()).add_(.05)
+    settings = Namespace(**plan['settings'])
+    supervision = dict(scales=dict.fromkeys(('shape', 'opacity', 'dc', 'sh', 'direction_rgb'), 1.),
+                       attribute_weight=.02, semantic_anchor_weight=.02)
+    weights = dict(latent_weight=1., ssim_weight=1/3)
+    reference = []
+    for cached in (False, True):
+        model = deepcopy(base)
+        joint.set_rotation_layout(model, 'mixed')
+        adam = torch.optim.Adam(model.parameters(), lr=1e-4)
+        batches = joint.cache_frozen_inputs(model, scene, teacher) if cached else None
+        torch.manual_seed(456)
+        with patch.object(model.semantic, 'encode', wraps=model.semantic.encode) as encode, \
+             patch.object(teacher, 'decode', wraps=teacher.decode) as decode:
+            for i, (tier, path) in enumerate(((1, 'awgn'), ('mixed', 'finite_noiseless'), (2, 'awgn'))):
+                joint.set_rotation_layout(model, tier)
+                adam.zero_grad(set_to_none=True)
+                loss, metrics = joint.update(model, scene, tier, i+1, scene.cameras[:2], settings, path=path,
+                    teacher=teacher, supervision=supervision, render_weights=weights, response_weight=.1,
+                    response_seed=99+i, clean_photo=True, frozen_inputs=batches)
+                grads = {k: v.grad.clone() for k, v in model.named_parameters() if v.grad is not None}
+                adam.step()
+                record = (loss, metrics['clean_photo_mse'], metrics['local_response_loss'],
+                          joint.state_digest(grads), joint.state_digest(model.state_dict()), torch.get_rng_state())
+                if cached:
+                    assert record[:-1] == reference[i][:-1]
+                    assert torch.equal(record[-1], reference[i][-1])
+                else:
+                    reference.append(record)
+            assert (encode.call_count == decode.call_count == 0) == cached
+
+
 def test_crossed_snr_schedule():
     from collections import Counter
     from gaussian_jscc.progressive_multisnr_training import scene_schedule, TRAIN_SNR
@@ -167,6 +209,41 @@ def test_sequential_multisnr_updates_and_final(tmp_path, response_source, monkey
         assert set(d['photo_gain_5']) == {'1', '2', '3', 'mixed'}
         assert len(d['10_at_10']) == 8
         assert len(d['10_at_15']) == 4
+    for step in (8, 16, 24, 32):
+        rows = multi.read(out/f'validation/{step}/truck/10_at_10/summary.json')['rows']
+        for row in rows:
+            layer = row['layer']
+            if layer != 'mixed' and layer*8 < step:
+                assert row['quality_source']['step'] == layer*8
+            else:
+                assert 'quality_source' not in row
+    # Force a fresh validation of all four layouts using the very same final weights and views.
+    model, _, _, _ = multi.load_endpoint(base)
+    model.load_state_dict(previous)
+    plan = multi.read(out/'plan.json')
+    scene = multi.endpoint_scene(plan['selected_scenes'][0], plan, model, out)
+    fresh = tmp_path/'fresh'
+    settings = Namespace(**plan['evaluation'])
+    stages.stage_evaluation(model, scene, settings, fresh, joint.LAYOUTS)
+    last = out/'validation/32'/scene.name
+    assert multi.read(fresh/'matrix.json') == multi.read(last/'matrix.json')
+    for summary in fresh.glob('*/summary.json'):
+        for measured, optimized in zip(multi.read(summary)['rows'], multi.read(last/summary.parent.name/'summary.json')['rows']):
+            optimized.pop('quality_source', None)
+            assert measured == optimized
+    final = multi.read(out/'evaluation/final/truck/5_at_5/summary.json')['rows']
+    assert all('quality_source' not in r and r['actual_delivery']['status'] == 'success' for r in final)
+    source = out/'validation/8'/scene.name
+    proof = multi.read(source/'frozen_prefix.json')
+    paths = ('finite_noiseless', 'awgn')
+    assert stages.frozen_trials(source, '10_at_10', proof, 1, paths, scene, settings, 10)
+    settings.seed += 1
+    assert stages.frozen_trials(source, '10_at_10', proof, 1, paths, scene, settings, 10) is None
+    settings.seed -= 1
+    signature = stages.prefix_signature(model, 1, scene, settings, 'same-plan')
+    with torch.no_grad():
+        next(model.encoders[0].parameters()).add_(1.)
+    assert stages.prefix_signature(model, 1, scene, settings, 'same-plan') != signature
 
 
 def test_crossed_snr_training_and_resume(tmp_path, response_source, monkeypatch):
@@ -300,10 +377,10 @@ def test_rotating_adaptation_keeps_encoder_fixed_and_resumes_adam(tmp_path, join
         joint.main(full)
     half = args('resumed_rotation')
     original = joint.update
-    def interrupt(net, scene, tier, visit, views, config):
+    def interrupt(net, scene, tier, visit, views, config, **options):
         if tier == 'mixed' and visit == 8:
             raise InterruptedError
-        return original(net, scene, tier, visit, views, config)
+        return original(net, scene, tier, visit, views, config, **options)
     with patch.object(joint, 'update', side_effect=interrupt), pytest.raises(InterruptedError):
         joint.main(half)
     half.resume = True

@@ -55,7 +55,7 @@ def codec_batch(model, features, q, snr, kind, geometry, seed_weight, return_met
 
 def full_scene_step(model, batches, geometry, snr, kind, distortion_fn,
                     attr_weight=.1, seed_weight=.2, mode="replay", profile=False,
-                    batch_forward=None, gradient_observer=None, replay_observer=None):
+                    batch_forward=None, gradient_observer=None, replay_observer=None, batch_contexts=None):
     """Compute AND backpropagate one loss; caller clips/steps the optimizer.
 
     batches is a nonempty list of (padded_features, int64_tiers), each containing
@@ -82,22 +82,27 @@ def full_scene_step(model, batches, geometry, snr, kind, distortion_fn,
     rows, auxiliary, states, counts = [], [], [], []
     metric_sums = {}
 
-    def forward(f, q):
+    if batch_contexts is not None and (batch_forward is None or len(batch_contexts) != len(batches)):
+        raise ValueError('each batch context requires a matching batch and forward function')
+
+    def forward(f, q, index):
+        if batch_contexts is not None:
+            return batch_forward(f, q, batch_contexts[index])
         if batch_forward is not None:
             return batch_forward(f, q)
         return codec_batch(model, f, q, snr, kind, geometry, seed_weight, return_metrics=True,
                            compute_auxiliary=attr_weight != 0 or gradient_observer is not None)
 
-    for features, q in batches:
+    for index, (features, q) in enumerate(batches):
         features, q = features.to(device), q.to(device)
         if mode == "replay":
             # Capture the device RNG immediately before sampling channel noise.
             states.append(torch.cuda.get_rng_state(device) if device.type == "cuda"
                           else torch.get_rng_state())
             with torch.no_grad():
-                raw, aux, metrics = forward(features, q)
+                raw, aux, metrics = forward(features, q, index)
         else:
-            raw, aux, metrics = checkpoint(forward, features, q, use_reentrant=False, preserve_rng_state=True)
+            raw, aux, metrics = checkpoint(forward, features, q, index, use_reentrant=False, preserve_rng_state=True)
         rows.append(raw)
         counts.append(len(raw))
         auxiliary.append(aux * len(raw))
@@ -137,12 +142,12 @@ def full_scene_step(model, batches, geometry, snr, kind, distortion_fn,
             if device.type == "cuda" else []
         offset = 0
         with torch.random.fork_rng(devices=devices):
-            for (features, q), state, count in zip(batches, states, counts):
+            for index, ((features, q), state, count) in enumerate(zip(batches, states, counts)):
                 if device.type == "cuda":
                     torch.cuda.set_rng_state(state, device)
                 else:
                     torch.set_rng_state(state)
-                raw, aux, metrics = forward(features.to(device), q.to(device))
+                raw, aux, metrics = forward(features.to(device), q.to(device), index)
                 # VJP through the codec, plus the original weighted auxiliary.
                 render_objective = (raw * upstream[offset:offset + count]).sum()
                 weighted_aux = attr_weight * aux * count / total_count
