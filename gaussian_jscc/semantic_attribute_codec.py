@@ -1,8 +1,11 @@
 """Continuous semantic-only codecs with shared or attribute-private latents."""
 from dataclasses import replace
+from contextvars import ContextVar
+from weakref import ref
 
 import torch
 from torch import nn
+from torch.utils._pytree import tree_map
 
 from .modular_config import ModularCodecConfig
 from .modular_core import SemanticDecoder
@@ -22,23 +25,60 @@ FULL_GEOMETRY = 'split_full_geometry128'
 GROUPS = {'geometry': (0, 8), 'dc': (8, 11), 'sh': (11, 56)}
 
 
+_render_geometry = ContextVar('semantic_render_geometry', default=None)
+
+
 class _SharedGeometry:
-    """A decoder call shares detached neighborhoods, never learned activations."""
-    def __init__(self):
+    """Keep detached geometry per call on device or per scene batch in host memory."""
+    def __init__(self, *, host=False, backing=None):
         self.saved = None
+        self.host = host
+        self.backing = backing
+        self.source_device = None
 
     @torch.no_grad()
     def get(self, module, xyz, active):
-        if self.saved is not None:
+        if self.saved is not None and self.source_device == xyz.device:
             x, a, plan = self.saved
-            if torch.equal(x, xyz) and torch.equal(a, active):
+            if x.dtype == xyz.dtype and torch.equal(x.to(xyz.device), xyz) and torch.equal(a.to(active.device), active):
+                if self.host and xyz.device.type != 'cpu':
+                    return tree_map(lambda t: t.to(xyz.device), plan)
                 return plan
-        sa1 = module.sa1.geometry(xyz, active)
-        sa2 = module.sa2.geometry(sa1[0], sa1[1])
-        plan = (sa1, sa2, module.fp1.geometry(sa1[0], sa1[1], sa2[0], sa2[1]),
-                module.fp0.geometry(xyz, active, sa1[0], sa1[1]))
-        self.saved = (xyz, active, plan)
+        if self.backing is None:
+            sa1 = module.sa1.geometry(xyz, active)
+            sa2 = module.sa2.geometry(sa1[0], sa1[1])
+            plan = (sa1, sa2, module.fp1.geometry(sa1[0], sa1[1], sa2[0], sa2[1]),
+                    module.fp0.geometry(xyz, active, sa1[0], sa1[1]))
+        else:
+            plan = self.backing.get(module, xyz, active)
+        if self.host:
+            self.saved = (xyz.to('cpu', copy=True), active.to('cpu', copy=True), tree_map(lambda t: t.cpu(), plan))
+        else:
+            self.saved = (xyz, active, plan)
+        self.source_device = xyz.device
         return plan
+
+
+def render_geometry_batches(model, scene, forward, batch_contexts=None):
+    """Bind immutable Morton-batch geometry during both replay passes and clean-photo updates."""
+    if model.arm != PRIVATE_ONLY:
+        return dict(batch_forward=forward, batch_contexts=batch_contexts)
+    caches = getattr(scene, '_semantic_render_geometry', None)
+    if caches is None or caches[0]() is not model or len(caches[1]) != len(scene.groups):
+        caches = (ref(model), [(_SharedGeometry(host=True), _SharedGeometry(host=True)) for _ in scene.groups])
+        scene._semantic_render_geometry = caches
+
+    def cached_forward(features, q, index):
+        enc, dec = caches[1][index]
+        token = _render_geometry.set({model.semantic_encoder: enc, model.semantic_decoder: dec})
+        try:
+            if batch_contexts is None:
+                return forward(features, q)
+            return forward(features, q, batch_contexts[index])
+        finally:
+            _render_geometry.reset(token)
+
+    return dict(batch_forward=cached_forward, batch_contexts=range(len(scene.groups)))
 
 
 def latent_slices(width, split, *, arm=None):
@@ -76,7 +116,8 @@ class AttributeEncoder(nn.Module):
         pieces = (features[..., :3]*2-1, features[..., 3:4], features[..., 4:7],
                   features[..., 7:11], features[..., 11:14], features[..., 14:])
         h = self.fuse(torch.cat([layer(x) for layer, x in zip(self.embeddings, pieces)], -1))
-        h = self.spatial_context(h*active[..., None], xyz, active)
+        caches = _render_geometry.get()
+        h = self.spatial_context(h*active[..., None], xyz, active, geometry_cache=caches.get(self) if caches else None)
         return self.readout(h)*active[..., None]
 
 
@@ -113,7 +154,8 @@ class AttributeDecoder(nn.Module):
         result = []
         # Identical received coordinates/masks and spatial hyperparameters in all
         # branches. Plans are detached; sharing them preserves each branch's VJP.
-        cache = _SharedGeometry()
+        caches = _render_geometry.get()
+        cache = _SharedGeometry(backing=caches.get(self) if caches else None)
         for name, branch in self.branches.items():
             a, b = self.slices[name]
             branch.spatial_context._allocation_geometry_cache = cache

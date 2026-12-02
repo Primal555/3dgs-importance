@@ -150,6 +150,14 @@ def test_frozen_cache_matches_repeated_training_with_clean_branch(tmp_path, join
                 else:
                     reference.append(record)
             assert (encode.call_count == decode.call_count == 0) == cached
+        if cached:
+            fresh = joint.validation_batches(model, scene)
+            with patch.object(model.semantic, 'encode', side_effect=AssertionError('unexpected validation encode')):
+                reused = joint.validation_batches(model, scene, batches)
+            torch.testing.assert_close(reused, fresh, atol=0, rtol=0)
+            model.semantic.semantic_encoder.requires_grad_(True)
+            with pytest.raises(ValueError, match='frozen encoder'):
+                joint.validation_batches(model, scene, batches)
 
 
 def test_crossed_snr_schedule():

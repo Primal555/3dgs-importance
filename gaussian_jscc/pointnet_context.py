@@ -127,14 +127,14 @@ class SpatialPointContext(nn.Module):
         self.scene_span.copy_(geometry.span.to(self.scene_span))
         self.geometry_ready = True
 
-    def forward(self, h, unit_xyz, active):
+    def forward(self, h, unit_xyz, active, *, geometry_cache=None):
         if not self.geometry_ready:
             raise ValueError('PointNet context requires scene bbox geometry from metadata')
         h = h.masked_fill(~active[..., None], 0)
         if h.shape[1] == 0:
             return h
         xyz = metric_coordinates(unit_xyz, self.scene_span, active)
-        cache = getattr(self, '_allocation_geometry_cache', None)
+        cache = geometry_cache if geometry_cache is not None else getattr(self, '_allocation_geometry_cache', None)
         plan = cache.get(self, xyz, active) if cache is not None else (None,)*4
         h1, x1, a1 = self.sa1(h, xyz, active, plan[0])
         h2, x2, a2 = self.sa2(h1, x1, a1, plan[1])

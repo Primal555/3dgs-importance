@@ -52,6 +52,30 @@ def model_data(arm='split128'):
     return model, raw, geometry, f, active
 
 
+def test_repeated_render_geometry_matches_gradients_and_rebuilds_for_changed_inputs():
+    model, _, _, features, active = model_data(PRIVATE_ONLY)
+    scene = SimpleNamespace(groups=[features])
+    cached = entry.render_geometry_batches(model, scene, model)['batch_forward']
+    first = model.semantic_encoder.spatial_context.sa1
+    for changed in ('initial', 'same', 'mask', 'xyz'):
+        if changed == 'mask':
+            active[0, 0] = False
+        if changed == 'xyz':
+            features[0, 2, 0] += .2
+        model.zero_grad(set_to_none=True)
+        expected = model(features, active)
+        expected.square().sum().backward()
+        grads = {k: p.grad.clone() for k, p in model.named_parameters()}
+        model.zero_grad(set_to_none=True)
+        with patch.object(first, 'geometry', wraps=first.geometry) as build:
+            actual = cached(features, active, 0)
+        assert build.call_count == (0 if changed == 'same' else 1)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        actual.square().sum().backward()
+        for k, p in model.named_parameters():
+            torch.testing.assert_close(p.grad, grads[k], rtol=0, atol=0)
+
+
 @pytest.mark.parametrize('arm', entry.TRAINABLE_ARMS)
 def test_interface_and_private_latent_isolation(arm):
     model, raw, geometry, f, active = model_data(arm)

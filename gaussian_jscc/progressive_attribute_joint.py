@@ -28,7 +28,7 @@ from .refinement_views import RefinementViewCycle
 from .render_objective import MultiViewRenderTask
 from .rendering import RenderReference
 from .render_validation import append_json
-from .semantic_attribute_codec import PRIVATE_ONLY, SemanticAttributeCodec, attribute_objective
+from .semantic_attribute_codec import PRIVATE_ONLY, SemanticAttributeCodec, attribute_objective, render_geometry_batches
 from .semantic_attribute_metrics import directions_for
 from .successive_multiscene_inputs import make_scene
 from .training import full_scene_step
@@ -282,6 +282,19 @@ def cache_frozen_inputs(model, scene, teacher):
     return batches
 
 
+def validation_batches(model, scene, frozen_inputs=None):
+    if frozen_inputs is None:
+        return cache_scene(model, scene)['batches']
+    if any(p.requires_grad for p in model.semantic.semantic_encoder.parameters()):
+        raise ValueError('validation latent reuse requires a frozen encoder')
+    if len(scene.groups) != len(frozen_inputs):
+        raise ValueError('frozen validation inputs do not match the scene batch count')
+    model.eval()
+    model.set_scene_geometry(scene.geometry)
+    return [torch.cat((features, latent), -1)
+            for features, (latent, _) in zip(scene.groups, frozen_inputs)]
+
+
 def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervision=None, teacher=None,
            render_weights=None, response_weight=0., response_seed=None, clean_photo=False, frozen_inputs=None):
     model.set_scene_geometry(scene.geometry)
@@ -336,7 +349,8 @@ def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervi
         return to_raw(pred[active], scene.geometry, model), aux, metrics
 
     loss, metrics = full_scene_step(model, list(zip(scene.groups, layouts)), scene.geometry, settings.snr,
-        path, task, attr_weight=1., mode='replay', profile=True, batch_forward=forward, batch_contexts=frozen_inputs)
+        path, task, attr_weight=1., mode='replay', profile=True,
+        **render_geometry_batches(model.semantic, scene, forward, frozen_inputs))
     if clean_photo:
         def clean_forward(features, q, cached=None):
             active = q > 0
@@ -349,7 +363,7 @@ def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervi
         reference = RenderReference(scene.raw, scene.degree, scene.white_background, target='images')
         photo_task = MultiViewRenderTask(cameras, reference, scene.degree, scene.white_background)
         photo_loss, _ = full_scene_step(model, list(zip(scene.groups, layouts)), scene.geometry, settings.snr,
-            'clean', photo_task, attr_weight=0., batch_forward=clean_forward, batch_contexts=frozen_inputs)
+            'clean', photo_task, attr_weight=0., **render_geometry_batches(model.semantic, scene, clean_forward, frozen_inputs))
         metrics['clean_photo_mse'] = float(photo_loss)
         loss = loss + photo_loss
     if render_weights:
@@ -513,10 +527,19 @@ def main(args):
         save(out/'checkpoints'/f'{label}.pt', model, optimizer, progress, plan,
              supervision['scales'] if supervision else {})
 
+    frozen_inputs = {}
+
+    def training_inputs(scene):
+        if scene.name not in frozen_inputs:
+            frozen_inputs[scene.name] = cache_frozen_inputs(model, scene, teacher)
+        return frozen_inputs[scene.name]
+
     def evaluate(label, scenes_to_test, final=False):
         with preserved_rng(device):
             for scene in scenes_to_test:
-                cached = cache_scene(model, scene)['batches']
+                fixed = args.rotate_tiers or args.alternate_tiers or args.refine_tiers
+                inputs = training_inputs(scene) if fixed and scene.spec['role'] == 'train' else None
+                cached = validation_batches(model, scene, inputs)
                 assess(model, scene, cached, settings, out/'evaluation'/label/scene.name,
                        scope='test' if final else 'validation',
                        layers=LAYOUTS if final or args.rotate_tiers or args.refine_tiers or args.alternate_tiers else TIERS,
@@ -525,8 +548,6 @@ def main(args):
                     json_write(out/'evaluation'/label/scene.name/'local_response_validation.json',
                                validation_response(model, teacher, scene, cached, settings))
                 del cached
-
-    frozen_inputs = {}
 
     def train_step(optimizer, step, layout, *, path=None, path_visit=None, reference_step=None, **phase_fields):
         sample_step = step if reference_step is None else reference_step
@@ -551,9 +572,7 @@ def main(args):
         layout_visit = seed_visit*len(train)+index+1 if layout == 'mixed' else seed_visit+1
         update_options = {}
         if args.rotate_tiers or args.alternate_tiers or args.refine_tiers:
-            if scene.name not in frozen_inputs:
-                frozen_inputs[scene.name] = cache_frozen_inputs(model, scene, teacher)
-            update_options['frozen_inputs'] = frozen_inputs[scene.name]
+            update_options['frozen_inputs'] = training_inputs(scene)
         if args.clean_photo_supervision and (args.rotate_tiers or lane == 'joint'):
             update_options['clean_photo'] = True
         if path is not None:

@@ -29,7 +29,7 @@ from .progressive_attribute_supervision import EQUAL_WEIGHTS, FIELDS, WEIGHTS, f
 from .q1_content_gate import GatedQ1Encoder
 from .refinement_views import RefinementViewCycle
 from .render_validation import append_json
-from .semantic_attribute_codec import PRIVATE_ONLY, fit_loss_scales
+from .semantic_attribute_codec import PRIVATE_ONLY, fit_loss_scales, render_geometry_batches
 from .semantic_attribute_metrics import directions_for
 from .successive_multiscene_inputs import make_scene
 from .training import full_scene_step
@@ -337,7 +337,7 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         return batch_objective(model, scene, data, q, cameras, scales, args, **options)
     # Auxiliary already contains its explicit latent/attribute weights.
     loss, metrics = full_scene_step(model, list(zip(cache['training_batches'], layouts)), scene.geometry, args.snr,
-        'awgn', task, attr_weight=1., mode='replay', profile=True, batch_forward=forward)
+        'awgn', task, attr_weight=1., mode='replay', profile=True, **render_geometry_batches(model.semantic, scene, forward))
     return loss, dict(metrics, **probe)
 
 

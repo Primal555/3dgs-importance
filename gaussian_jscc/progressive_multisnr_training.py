@@ -13,8 +13,8 @@ from .modular_experiment import json_write
 from .optimization import preserved_rng
 from .progressive_attribute_channel import load_semantic_slot, state_digest
 from .progressive_attribute_evaluation import assess, decode_cached, layout_for, render_metrics
-from .progressive_attribute_experiment import cache_scene, save
-from .progressive_attribute_joint import LAYOUTS, cache_frozen_inputs, update
+from .progressive_attribute_experiment import save
+from .progressive_attribute_joint import LAYOUTS, cache_frozen_inputs, update, validation_batches
 from .progressive_attribute_snr_check import endpoint_scene, load_endpoint, summarize
 from . import progressive_multisnr_stages as stages
 from .refinement_views import RefinementViewCycle
@@ -56,9 +56,9 @@ def activate(model, layout):
 
 
 @torch.no_grad()
-def check_start(model, scene, settings, run, identity, milestone='mixed_end'):
+def check_start(model, scene, settings, run, identity, milestone='mixed_end', frozen_inputs=None):
     archived = read(run/'evaluation'/milestone/scene.name/'summary.json')
-    cached = cache_scene(model, scene)['batches']
+    cached = validation_batches(model, scene, frozen_inputs)
     errors = {}
     for layout in LAYOUTS:
         row = next(r for r in archived['rows'] if (r['layer'], r['path'], r['trial']) == (layout, 'awgn', 0))
@@ -85,8 +85,8 @@ def measurements(model, scene, cached, settings, dest, physical, condition, *, f
     return summarize(rows)
 
 
-def evaluate(model, original, scene, settings, baseline, dest, final):
-    cached = cache_scene(model, scene)['batches']
+def evaluate(model, original, scene, settings, baseline, dest, final, frozen_inputs=None):
+    cached = validation_batches(model, scene, frozen_inputs)
     result = {}
     archived = read(baseline/scene.name/'matrix.json')['conditions'] if final else {}
     for snr in TEST_SNR if final else (10, 15):
@@ -220,11 +220,14 @@ def main(run, baseline, out, device_name='cuda', resume=False, *, staged=False, 
         progress['cycles'] = {name: c.state_dict() for name, c in cycles.items()}
         save(out/'checkpoints'/f'{label}.pt', model, optimizer, progress, plan, supervision['scales'])
 
-    frozen_inputs = {}
+    model.eval()
+    cache_teacher = teacher if progress['step'] < total else None
+    frozen_inputs = {s.name: cache_frozen_inputs(model, s, cache_teacher) for s in train}
     for step in range(progress['step'], plan['total_updates']):
         if step == 0:
             with preserved_rng(device):
-                errors = {s.name: check_start(model, s, settings, run, identity, milestone) for s in train}
+                errors = {s.name: check_start(model, s, settings, run, identity, milestone, frozen_inputs[s.name])
+                          for s in train}
             json_write(out/'initial_10db.json', errors)
             print(f'Initial 10 dB max per-view photo errors: {errors}', flush=True)
         if step in plan['monitors']:
@@ -232,9 +235,10 @@ def main(run, baseline, out, device_name='cuda', resume=False, *, staged=False, 
                 for scene in train:
                     dest = out/'validation'/str(step)/scene.name
                     if staged:
-                        stages.stage_evaluation(model, scene, settings, dest, stages.stage_layers(step), step=step)
+                        stages.stage_evaluation(model, scene, settings, dest, stages.stage_layers(step), step=step,
+                                                frozen_inputs=frozen_inputs[scene.name])
                     else:
-                        evaluate(model, original, scene, settings, baseline, dest, False)
+                        evaluate(model, original, scene, settings, baseline, dest, False, frozen_inputs[scene.name])
         visit, idx = divmod(step, len(train))
         scene = train[idx]
         layout, snr, path = schedules[idx][visit]
@@ -242,8 +246,6 @@ def main(run, baseline, out, device_name='cuda', resume=False, *, staged=False, 
             model.neighbor_enabled.fill_(True)
         cams = [scene.cameras[i] for i in cycles[scene.name].next(settings.views_per_step)]
         activate(model, layout)
-        if scene.name not in frozen_inputs:
-            frozen_inputs[scene.name] = cache_frozen_inputs(model, scene, teacher)
         if staged and step % stages.GLOBAL_STEPS_PER_LAYOUT == 0:
             progress['frozen_stage_weights'] = state_digest({
                 name: p for name, p in model.named_parameters() if not p.requires_grad})
@@ -271,7 +273,8 @@ def main(run, baseline, out, device_name='cuda', resume=False, *, staged=False, 
     checkpoint('final')
     if staged:
         for scene in train:
-            stages.stage_evaluation(model, scene, settings, out/'validation'/str(total)/scene.name, LAYOUTS, step=total)
+            stages.stage_evaluation(model, scene, settings, out/'validation'/str(total)/scene.name, LAYOUTS,
+                                    step=total, frozen_inputs=frozen_inputs[scene.name])
     by_name = {s.name:s for s in train}
     for spec in specs:
         scene = by_name.get(spec['name'])
@@ -279,9 +282,10 @@ def main(run, baseline, out, device_name='cuda', resume=False, *, staged=False, 
             scene = endpoint_scene(spec, parent, model, out)
         dest = out/'evaluation/final'/scene.name
         if staged:
-            stages.stage_evaluation(model, scene, settings, dest, LAYOUTS, final=True)
+            stages.stage_evaluation(model, scene, settings, dest, LAYOUTS, final=True,
+                                    frozen_inputs=frozen_inputs.get(scene.name))
         else:
-            evaluate(model, original, scene, settings, baseline, dest, True)
+            evaluate(model, original, scene, settings, baseline, dest, True, frozen_inputs.get(scene.name))
     json_write(out/'complete.json', dict(status='complete', step=progress['step'], codec_id=model.identity(),
                                          rates=list(model.layer_config.rates)))
 

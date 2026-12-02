@@ -9,8 +9,7 @@ from comparison_baselines.digital_link import LinkConfig
 from .modular_experiment import json_write
 from .progressive_attribute_channel import state_digest
 from .progressive_attribute_evaluation import assess
-from .progressive_attribute_experiment import cache_scene
-from .progressive_attribute_joint import LAYOUTS
+from .progressive_attribute_joint import LAYOUTS, validation_batches
 from .progressive_attribute_snr_check import summarize
 
 
@@ -68,8 +67,8 @@ def frozen_trials(source, key, proof, layer, paths, scene, settings, label):
     return selected if selected.keys() == expected else None
 
 
-def stage_evaluation(model, scene, settings, dest, layouts, *, final=False, step=None):
-    cached = cache_scene(model, scene)['batches']
+def stage_evaluation(model, scene, settings, dest, layouts, *, final=False, step=None, frozen_inputs=None):
+    cached = validation_batches(model, scene, frozen_inputs)
     cfg = copy(settings)
     result = {}
     sources = {}

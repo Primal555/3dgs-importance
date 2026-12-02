@@ -22,6 +22,7 @@ from .perceptual_objective import PerceptualImageObjective, PerceptualMultiViewR
 from .refinement_views import RefinementViewCycle, refinement_split, make_refinement_scene
 from .render_validation import append_json
 from .semantic_attribute_codec import ARMS, TRAINABLE_ARMS, SemanticAttributeCodec, make_config, fit_loss_scales, attribute_objective
+from .semantic_attribute_codec import render_geometry_batches
 from .semantic_attribute_metrics import evaluate, latent_diagnostics, directions_for, write_plots, diagnostic_plots
 from .successive_multiscene_inputs import make_scene
 from .training import full_scene_step
@@ -190,7 +191,7 @@ def render_update(model, scene, cameras, scales, args):
 
     batches = [(f, (ids >= 0).long()) for f, ids in zip(scene.groups, scene.group_ids)]
     loss, stats = full_scene_step(model, batches, scene.geometry, 0., 'none', task,
-        attr_weight=args.attribute_weight, mode='replay', profile=True, batch_forward=forward)
+        attr_weight=args.attribute_weight, mode='replay', profile=True, **render_geometry_batches(model, scene, forward))
     return loss, dict(stats, **task.stats)
 
 
