@@ -48,8 +48,11 @@ def summarize_structured(out, selected):
             positive_trust=stats(data['tier_trust'][kept&current]))
     json_write(out/'comparison/structured_evidence.json', summary)
     rows = read_rows(out/'metrics/validation.jsonl')
-    keys = ('event','step','total_channel_uses','source_mse','source_structure_error','source_distortion',
+    distortion_key = rows[0]['distortion_field']
+    keys = ('event','step','total_channel_uses','source_mse','source_structure_error',distortion_key,
             'lambda_s','source_psnr','source_ssim','source_lpips','photo_psnr','photo_ssim','photo_lpips','rd_score')
+    if distortion_key == 'allocation_distortion':
+        keys += ('photo_mse','clean_photo_mse','allocation_rgb_mse','clean_photo_weight')
     with (out/'comparison/structured_controls.csv').open('w', encoding='utf-8-sig', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=keys); writer.writeheader()
         writer.writerows({k:r.get(k) for k in keys} for r in rows
@@ -61,7 +64,8 @@ def summarize_structured(out, selected):
     fig, axes = plt.subplots(3, 1, figsize=(9, 9), sharex=True)
     if losses:
         steps = [r['step'] for r in losses]
-        for key, label in (('source_mse','MSE'), ('source_structure_error','lambda * (1-SSIM)')):
+        rgb = ('allocation_rgb_mse','Received/source + clean/photo MSE') if distortion_key == 'allocation_distortion' else ('source_mse','MSE')
+        for key, label in (rgb, ('source_structure_error','lambda * (1-SSIM)')):
             axes[0].plot(steps, [r[key]*(r['lambda_s'] if key=='source_structure_error' else 1.) for r in losses], label=label)
         axes[1].plot(steps, [r['positive_history']['mean'] for r in losses], label='Retained positive effective weight')
         axes[1].plot(steps, [r['keep_history']['mean'] for r in losses], label='Keep history effective weight / slot')

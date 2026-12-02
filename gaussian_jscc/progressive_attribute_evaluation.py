@@ -1,5 +1,6 @@
 """Paired prefix evaluation, serialized accounting and actual side delivery."""
 from dataclasses import asdict
+import json
 from pathlib import Path
 import shutil
 import tempfile
@@ -110,6 +111,30 @@ def render_metrics(raw, model, scene, cameras, perceptual, image_dir=None):
     return dict(views=views, **{k: sum(v[k] for v in views)/len(views) for k in views[0] if k != 'view'})
 
 
+def deliver_packet(model, sender, receiver, folder, packet_raw, cost, metrics, args, trial):
+    config = LinkConfig(device=args.digital_device)
+
+    def runner(src, dst, report, link_seed):
+        params = ['transmit', '--source', src, '--destination', dst, '--report', report,
+                  '--snr-db', args.snr, '--seed', link_seed]
+        params += [item for k, v in asdict(config).items() for item in ('--'+k.replace('_', '-'), v)]
+        _execute(args.digital_python, 'comparison_baselines.digital_link', params, folder/'link.log')
+        return json.loads(Path(report).read_text(encoding='utf8'))
+
+    link = transmit_sides(sender, receiver, folder/'links', config, args.snr, args.seed+100000+3*trial, runner)
+    if link['side_channel_uses'] != cost['side_channel_uses']:
+        raise RuntimeError('actual side usage differs from serialized cost')
+    delivered = dict(status=link['status'], total_channel_uses=cost['total_channel_uses'],
+                     side_link_simulated=True, streams=link['streams'], metrics=None)
+    if link['status'] == 'success':
+        shutil.copyfile(sender/'received.npy', receiver/'received.npy')
+        recovered = receive_packet(model, receiver)
+        torch.testing.assert_close(recovered, packet_raw, atol=0, rtol=0)
+        delivered['metrics'] = {k: v for k, v in metrics.items() if k.startswith(('source_', 'photo_'))}
+        delivered['quality_basis'] = 'received-file decode equals the rendered packet tensor exactly'
+    return delivered
+
+
 def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
            actual=False, core_comparison=False, detailed_attributes=False, condition_snr=None,
            paths=('finite_noiseless', 'awgn'), frozen_rows=None, q2_proxies=None):
@@ -209,29 +234,8 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                     if condition_snr is not None:
                         row['condition_snr_db'] = condition_snr
                     if actual and path == 'awgn':
-                        config = LinkConfig(device=args.digital_device)
-                        def runner(src, dst, report, link_seed):
-                            params = ['transmit', '--source', src, '--destination', dst, '--report', report,
-                                      '--snr-db', args.snr, '--seed', link_seed]
-                            params += [item for k, v in asdict(config).items()
-                                       for item in ('--'+k.replace('_', '-'), v)]
-                            _execute(args.digital_python, 'comparison_baselines.digital_link', params, folder/'link.log')
-                            import json
-                            return json.loads(Path(report).read_text(encoding='utf8'))
-                        link = transmit_sides(sender, receiver, folder/'links', config, args.snr,
-                                              args.seed+100000+3*trial, runner)
-                        if link['side_channel_uses'] != cost['side_channel_uses']:
-                            raise RuntimeError('actual side usage differs from serialized cost')
-                        delivered = dict(status=link['status'], total_channel_uses=cost['total_channel_uses'],
-                            side_link_simulated=True, streams=link['streams'], metrics=None)
-                        if link['status'] == 'success':
-                            shutil.copyfile(sender/'received.npy', receiver/'received.npy')
-                            recovered = receive_packet(model, receiver)
-                            torch.testing.assert_close(recovered, packet_raw, atol=0, rtol=0)
-                            delivered['metrics'] = {k: v for k, v in row.items()
-                                                     if k.startswith(('source_', 'photo_'))}
-                            delivered['quality_basis'] = 'received-file decode equals the rendered packet tensor exactly'
-                        row['actual_delivery'] = delivered
+                        row['actual_delivery'] = deliver_packet(model, sender, receiver, folder, packet_raw,
+                                                                cost, row, args, trial)
                     if core_comparison and bool(model.neighbor_enabled):
                         core, _ = decode_cached(model, scene, cached, layouts, args.snr, seed,
                             noiseless=path == 'finite_noiseless', neighbor=False, condition_snr=condition_snr,

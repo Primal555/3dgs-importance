@@ -35,7 +35,7 @@ def save_state(out, label, model, table, controller, blocks, views, progress, pl
     path = Path(out)/'checkpoints'/label/'state.pt'; path.parent.mkdir(parents=True, exist_ok=True)
     family = plan['version']
     if family not in ('budgeted_allocation_v1', 'fixed_beta_allocation_v1', 'evidence_allocation_v1',
-                      'structured_evidence_allocation_v1', 'calibrated_structured_allocation_v2',
+                      'structured_evidence_allocation_v1', 'calibrated_structured_allocation_v2', 'progressive_attribute_allocation_v1',
                       'learned_benefit_allocation_v1','learned_benefit_factored_v2','render_response_value_v1','visible_response_value_v1',
                       'dense_keep_neural_tiers_v1','neural_dense_keep_tiers_v1'):
         raise ValueError('unknown allocation checkpoint family')
@@ -66,7 +66,7 @@ def restore_state(path, plan, scene_record):
             or state['scene_record'] != scene_record):
         raise ValueError('exact resume source/settings/scene mismatch')
     if state['family'] in ('fixed_beta_allocation_v1','evidence_allocation_v1','structured_evidence_allocation_v1',
-                           'calibrated_structured_allocation_v2','learned_benefit_allocation_v1','learned_benefit_factored_v2',
+                           'calibrated_structured_allocation_v2','progressive_attribute_allocation_v1','learned_benefit_allocation_v1','learned_benefit_factored_v2',
                            'render_response_value_v1','visible_response_value_v1','dense_keep_neural_tiers_v1','neural_dense_keep_tiers_v1'):
         from .allocation_objective import FixedRateDistortion
         ref = state['objective_reference']
@@ -75,7 +75,7 @@ def restore_state(path, plan, scene_record):
                 or ref['c_ref'] != ref['q3_cost']['total_channel_uses']
                 or ref['d_ref'] != max(ref['d_ref_raw'], ref['d_ref_floor'])):
             raise ValueError('fixed RD checkpoint objective/reference mismatch')
-        if state['family'] in ('structured_evidence_allocation_v1','calibrated_structured_allocation_v2',
+        if state['family'] in ('structured_evidence_allocation_v1','calibrated_structured_allocation_v2','progressive_attribute_allocation_v1',
                               'learned_benefit_allocation_v1','learned_benefit_factored_v2','render_response_value_v1','visible_response_value_v1',
                               'dense_keep_neural_tiers_v1','neural_dense_keep_tiers_v1'):
             from .allocation_distortion import calibrate

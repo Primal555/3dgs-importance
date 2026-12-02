@@ -15,7 +15,8 @@ from .successive_delivery_packet import batch_layout, pad_rows
 from .transport import encode_metadata, decode_metadata
 
 def present_scales(q):
-    return torch.stack([(q >= j).any(1) for j in range(1, int(q.max())+1)], 1)
+    levels = torch.arange(1, int(q.max())+1, device=q.device)
+    return q.amax(1)[:, None] >= levels
 
 
 def scale_frame(scales, q, *, magic=b'SCE8'):

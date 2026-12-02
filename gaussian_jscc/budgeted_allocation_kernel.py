@@ -27,6 +27,8 @@ def set_rng(state, device):
 
 
 def raw_batches(pred, geometry, model):
+    if hasattr(model, 'allocation_raw_batches'):
+        return model.allocation_raw_batches(pred, geometry)
     return to_raw(pred.reshape(-1, pred.shape[-1]), geometry, model).reshape(*pred.shape[:2], -1)
 
 

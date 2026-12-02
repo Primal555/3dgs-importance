@@ -45,10 +45,11 @@ class FastFirstOrderExecution:
             for start in range(0, len(variants), per_call):
                 group = variants[start:start+per_call]; repeat = len(group)
                 inputs = f.repeat(repeat, 1, 1); alt = torch.cat(group)
+                options = model.positive_candidate_inputs(actual, repeat) if hasattr(model, 'positive_candidate_inputs') else {}
                 with timing(timings, 'candidate_decode_seconds'):
                     pred = model.forward_tier_batches(inputs, inputs[..., :3], F.one_hot(alt, 4).to(f), snr, kind,
                         paired_noise=True, _semantic_y=semantic_y.repeat(repeat, 1, 1),
-                        _channel_noise=noise.repeat(repeat, 1, 1))[0]
+                        _channel_noise=noise.repeat(repeat, 1, 1), **options)[0]
                 self.candidate_calls += 1
                 for j, raw in enumerate(raw_batches(pred, geometry, model).split(len(q))):
                     i, tier, active = descriptors[start+j]

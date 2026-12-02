@@ -60,6 +60,9 @@ def calibrate(mse, structure, *, mode='mse_ssim', share=.2, lambda_s=None):
 
 
 class ImageDistortion:
+    rgb_key = 'source_objective_mse'
+    distortion_key = 'source_distortion'
+
     def __init__(self, mode='mse_ssim', lambda_s=0.):
         if mode not in ('mse', 'mse_ssim') or not math.isfinite(lambda_s) or lambda_s < 0:
             raise ValueError('invalid image distortion')

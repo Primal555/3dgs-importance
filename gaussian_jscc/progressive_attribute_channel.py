@@ -201,7 +201,7 @@ class LayeredAttributeCodec(nn.Module):
             raise ValueError('invalid semantic latent')
         highest = int(q.max())
         if highest == 0:
-            raise ValueError('channel batch must contain a retained point')
+            return y[..., :0], y.new_empty(len(q), 0)
         y = y.masked_fill(~active[..., None], 0)
         if q2_proxy is not None:
             if not self.layer_config.q2_proxy_samples or q2_proxy.shape != y.shape:
@@ -233,10 +233,13 @@ class LayeredAttributeCodec(nn.Module):
     def receive(self, received, scales, q, xyz, snr, *, neighbor=True):
         validate_tiers(q, self.layer_config.layer_count)
         highest = int(q.max())
-        if (highest < 1 or received.shape != (*q.shape, self.prefix_widths[highest]) or
+        if (received.shape != (*q.shape, self.prefix_widths[highest]) or
                 scales.shape != (len(q), highest) or not torch.isfinite(scales).all() or
                 (scales <= 0).any()):
             raise ValueError('received prefix or scale layout mismatch')
+        if highest == 0:
+            empty = received.new_zeros(*q.shape, self.cfg.latent_dim)
+            return empty, empty
         available = self.symbol_mask(q, received.shape[-1])
         if not torch.isfinite(received[available]).all():
             raise ValueError('nonfinite received symbol')
@@ -284,10 +287,16 @@ class LayeredAttributeCodec(nn.Module):
         return z + noise[..., :z.shape[-1]]
 
     def forward_cached(self, features, y, q, snr, *, noiseless=False, generator=None, neighbor=True,
-                       condition_snr=None, first_block=0, q2_proxy=None):
+                       condition_snr=None, first_block=0, q2_proxy=None, channel_noise=None):
         condition = snr if condition_snr is None else condition_snr
         z, scales = self.encode(y, q, condition, first_block=first_block, q2_proxy=q2_proxy)
-        received = self.transmit(z, snr, noiseless=noiseless, generator=generator)
+        if channel_noise is None:
+            received = self.transmit(z, snr, noiseless=noiseless, generator=generator)
+        else:
+            if (noiseless or generator is not None or channel_noise.shape[:-1] != q.shape
+                    or channel_noise.shape[-1] < z.shape[-1]):
+                raise ValueError('paired noise must cover the original block and transmitted prefix')
+            received = z + channel_noise[..., :z.shape[-1]]
         side = delivered_positions(features[..., :3], q, self.cfg)
         yh, core = self.receive(received, scales, q, side, condition, neighbor=neighbor)
         pred = self.semantic.decode(yh, q > 0, side)

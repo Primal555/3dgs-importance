@@ -2,6 +2,7 @@
 import argparse
 import json
 import math
+from functools import partial
 from pathlib import Path
 import time
 import numpy as np
@@ -88,7 +89,7 @@ def make_plan(args,family,source,spec,codec_config):
 
 
 def main(args, max_updates=None, *, positive_factory=None, family_override=None,table_factory=None,scheduler_factory=None,
-         execution=None, stopping=None):
+         execution=None, stopping=None, codec_backend=None):
     validate(args)
     fixed_rd = getattr(args, 'beta', None) is not None
     evidence = getattr(args, 'evidence_experiment', False)
@@ -105,7 +106,13 @@ def main(args, max_updates=None, *, positive_factory=None, family_override=None,
     if family_override is not None:
         if positive_factory is None or not structured: raise ValueError('hybrid family requires calibrated positive provider')
         family = family_override
-    saved, cfg, spec, old, options, source = load_inputs(args)
+    if codec_backend is None:
+        saved, cfg, spec, old, options, source = load_inputs(args)
+        identify = model_id
+    else:
+        saved, cfg, spec, old, options, source = codec_backend.load_inputs(args)
+        identify = codec_backend.identity
+        family = codec_backend.family
     plan=make_plan(args,family,source,spec,cfg.to_dict())
     anchor = None
     if getattr(args, 'objective_reference_run', None):
@@ -118,8 +125,16 @@ def main(args, max_updates=None, *, positive_factory=None, family_override=None,
     if out.exists() and not args.resume: raise FileExistsError('use NEW output or --resume')
     if args.resume and not latest.exists(): raise FileNotFoundError('missing exact allocation checkpoint')
     device = device_for(args.device); torch.set_num_threads(args.cpu_threads); seed_all(args.seed)
-    model = build_codec(cfg).to(device); model.load_state_dict(saved['state_dict']); del saved
-    model.eval().requires_grad_(False); model.set_training_snrs([10.]); identity = model_id(model)
+    if codec_backend is None:
+        model = build_codec(cfg).to(device); model.load_state_dict(saved['state_dict'])
+    else:
+        model = saved.to(device)
+    del saved
+    model.eval().requires_grad_(False)
+    if codec_backend is None: model.set_training_snrs([10.])
+    identity = identify(model)
+    evaluate = evaluate_map if codec_backend is None else partial(evaluate_map, codec_id=identity,
+                                                                   prepare_decode=codec_backend.prepare_decode)
     if anchor is not None and anchor['codec_id'] != identity:
         raise ValueError('objective reference codec weights changed')
     raw, degree = read_ply(spec['ply'])
@@ -127,9 +142,12 @@ def main(args, max_updates=None, *, positive_factory=None, family_override=None,
     model.set_scene_geometry(scene.geometry)
     if execution is not None:
         execution.verify(model, scene, args.snr, out)
-    chosen = set(spaced_indices(len(scene.cameras), args.calibration_views))
-    calibration = [c for i,c in enumerate(scene.cameras) if i in chosen]
-    training = [c for i,c in enumerate(scene.cameras) if i not in chosen]
+    if codec_backend is None:
+        chosen = set(spaced_indices(len(scene.cameras), args.calibration_views))
+        calibration = [c for i,c in enumerate(scene.cameras) if i in chosen]
+        training = [c for i,c in enumerate(scene.cameras) if i not in chosen]
+    else:
+        training, calibration = scene.cameras, scene.val_cameras
     scene_record = dict(scene.record, allocation_train_view_names=[str(c.image_name) for c in training],
                          calibration_view_names=[str(c.image_name) for c in calibration])
     if anchor is not None:
@@ -157,10 +175,14 @@ def main(args, max_updates=None, *, positive_factory=None, family_override=None,
     if digital_cost:
         from .student_digital_cost import DigitalDeploymentCost, digital_side_proxy
     meter_type = DigitalDeploymentCost if digital_cost else ExactDeploymentCost
+    if codec_backend is not None:
+        meter_type = codec_backend.meter
     meter = meter_type(model,scene,identity,args.snr,options.net_bits_per_use)
     if args.resume:
         state = restore_state(latest, plan, scene_record)
         model.load_state_dict(state['state_dict']); table.load_state_dict(state['table'])
+        if codec_backend is not None and identify(model) != identity:
+            raise ValueError('allocation checkpoint changed the source codec')
         blocks.load_state_dict(state['blocks']); views.load_state_dict(state['views'])
         if fixed_rd:
             controller = None
@@ -182,16 +204,22 @@ def main(args, max_updates=None, *, positive_factory=None, family_override=None,
             base_args = argparse.Namespace(**vars(args)); base_args.lpips = False
             if structured:
                 from .allocation_distortion import ImageDistortion
-                base_args.allocation_image_objective = ImageDistortion(args.distortion, 0.)
-            baseline = evaluate_map(model,scene,full,calibration,base_args,folder=out/'evaluation/q3_reference',label='q3_reference')
+                base_args.allocation_image_objective = (ImageDistortion(args.distortion, 0.) if codec_backend is None
+                                                       else codec_backend.image_objective(args, 0.))
+            baseline = evaluate(model,scene,full,calibration,base_args,folder=out/'evaluation/q3_reference',label='q3_reference')
             reference = dict(q3_cost=full_cost, d_ref_raw=baseline['source_mse'],
                              d_ref=max(baseline['source_mse'],1e-12), d_ref_floor=1e-12)
             if structured:
                 from .allocation_distortion import calibrate
-                reference.update(calibrate(baseline['source_objective_mse'], baseline['source_structure_error'],
+                rgb_key = base_args.allocation_image_objective.rgb_key
+                reference.update(calibrate(baseline[rgb_key], baseline['source_structure_error'],
                     mode=args.distortion, share=args.structure_share, lambda_s=args.lambda_s))
                 reference['calibration_views'] = scene_record['calibration_view_names']
                 reference['calibration_trials'] = args.trials
+                if codec_backend is not None:
+                    reference.update(clean_photo_weight=args.clean_photo_weight, q3_clean_photo_mse=baseline['clean_photo_mse'],
+                        q3_delivery_photo_mse=baseline['photo_mse'], q3_source_mse=baseline['source_mse'], mse_ref_field=rgb_key,
+                        structural_weight_source='source codec render_weights.ssim_weight')
         if fixed_rd:
             reference.update(beta=args.beta, c_ref=full_cost['total_channel_uses'])
             if digital_cost: reference['cost_protocol'] = args.cost_protocol
@@ -231,7 +259,9 @@ def main(args, max_updates=None, *, positive_factory=None, family_override=None,
         stopping.load_state_dict(progress['stopping'])
     if structured:
         from .allocation_distortion import ImageDistortion
-        args.allocation_image_objective = ImageDistortion(args.distortion, reference['lambda_s'])
+        args.allocation_image_objective = (ImageDistortion(args.distortion, reference['lambda_s']) if codec_backend is None
+                                          else codec_backend.image_objective(args, reference['lambda_s']))
+        distortion_key = args.allocation_image_objective.distortion_key
     objective = FixedRateDistortion(args.beta,reference['d_ref'],reference['c_ref'],distortion_key) if fixed_rd else None
     rate_normalizer = reference['c_ref'] if fixed_rd else reference['budget']
     positive_provider = None
@@ -256,7 +286,7 @@ def main(args, max_updates=None, *, positive_factory=None, family_override=None,
         return dict(budget=reference['budget'],price=controller.price,residual_ema=controller.ema)
 
     def save(label='latest', map_q=None):
-        if model_id(model) != identity: raise RuntimeError('frozen codec or attribute statistics changed')
+        if identify(model) != identity: raise RuntimeError('frozen codec or attribute statistics changed')
         if stopping is not None: progress['stopping'] = stopping.state_dict()
         result = save_state(out,label,model,table,controller,blocks,views,progress,plan,scene_record,reference,
                             q if map_q is None else map_q,positive_provider=positive_provider)
@@ -279,13 +309,14 @@ def main(args, max_updates=None, *, positive_factory=None, family_override=None,
     def measure(label, cameras, images=False, map_q=None):
         chosen_q = q if map_q is None else map_q
         started = time.perf_counter()
-        result = evaluate_map(model,scene,chosen_q,cameras,args,save_images=images,
-                              folder=out/'evaluation'/label,label=label)
+        result = evaluate(model,scene,chosen_q,cameras,args,save_images=images,folder=out/'evaluation'/label,label=label)
         cost = meter.details(chosen_q)
         row = dict(result, **cost, step=progress['step'],event=label,
                    **objective_fields(result[distortion_key],cost['total_channel_uses']),
                    evaluation_seconds=time.perf_counter()-started)
         if not fixed_rd: row['budget_feasible'] = cost['total_channel_uses']<=reference['budget']
+        if codec_backend is not None and label in ('selected','latest','uniform_q2','uniform_q3'):
+            row['actual_delivery'] = codec_backend.deliver(model, scene, chosen_q, cost, result, out/'actual_delivery'/label)
         upsert_jsonl(out/'metrics/validation.jsonl',row)
         return row
 
@@ -293,7 +324,7 @@ def main(args, max_updates=None, *, positive_factory=None, family_override=None,
         candidate = dict(step=progress['step'], source_mse=row['source_mse'],
             total_channel_uses=row['total_channel_uses'], tier_sha256=row['tier_sha256'], codec_id=identity)
         if fixed_rd:
-            if structured: candidate['source_distortion'] = row['source_distortion']
+            if structured: candidate[distortion_key] = row[distortion_key]
             candidate['rd_score'] = objective.score(row[distortion_key],row['total_channel_uses'])
             if progress['best'] is None or objective.candidate_key(candidate) < objective.candidate_key(progress['best']):
                 progress['best'] = candidate; save('best_rd')
@@ -355,7 +386,7 @@ def main(args, max_updates=None, *, positive_factory=None, family_override=None,
             task_type = PairedMaskedRenderTask
         if structured:
             from .allocation_distortion import ComponentRenderTask
-            task_type = ComponentRenderTask
+            task_type = ComponentRenderTask if codec_backend is None else codec_backend.render_task
         task = task_type([training[i] for i in indices],scene.reference,scene.degree,scene.white_background,
                          **({'distortion':args.allocation_image_objective} if structured else {}))
         audit_count = args.audit_samples if args.audit_every and step%args.audit_every==0 else 0
@@ -422,7 +453,7 @@ def main(args, max_updates=None, *, positive_factory=None, family_override=None,
                       f'finite={row["finite_corrections"]}, '
                       f'sign_errors={row["finite_sign_disagreements"]}/{row["finite_nonzero_pairs"]}',flush=True)
             if structured:
-                print(f'  mixed: D={row["source_distortion"]:.6g}, S={row["source_structure_error"]:.6g}, '
+                print(f'  mixed: D={row[distortion_key]:.6g}, S={row["source_structure_error"]:.6g}, '
                       f'lambda_s={reference["lambda_s"]:.6g}, history_weight={row["retained_effective_evidence_mean"]:.3f}',flush=True)
                 print(f'  calibrated: ESS={row["positive_mean_effective_samples"]:.2f}, '
                       f'trust={row["positive_mean_trust"]:.3f}, '
@@ -459,7 +490,7 @@ def main(args, max_updates=None, *, positive_factory=None, family_override=None,
     np.save(export/'selected_tiers.npy',chosen_q.numpy().astype(np.uint8),allow_pickle=False)
     selected_table = MirrorTierTable(len(scene.raw)); selected_table.load_state_dict(selected['table'])
     np.save(export/'selected_probabilities.npy',selected_table.probabilities(torch.arange(len(scene.raw)),args.snr).numpy(),allow_pickle=False)
-    progress['frozen_codec_verified'] = model_id(model)==identity
+    progress['frozen_codec_verified'] = identify(model)==identity
     status = 'complete' if fixed_rd or progress['best'] is not None else 'budget_unmet'
     result = dict(status=status,step=progress['step'],
         **objective_fields(selected_row[distortion_key],selected_row['total_channel_uses']),
@@ -467,6 +498,8 @@ def main(args, max_updates=None, *, positive_factory=None, family_override=None,
         selected_source_psnr=selected_row['source_psnr'],latest_total_channel_uses=latest_row['total_channel_uses'],
         codec_id=identity,tier_sha256=tier_hash(chosen_q),frozen_codec_verified=progress['frozen_codec_verified'])
     if digital_cost: result.update(cost_protocol=args.cost_protocol,side_link_simulated=False)
+    if codec_backend is not None:
+        result.update(side_link_simulated=True, actual_delivery=selected_row['actual_delivery'])
     if not fixed_rd: result['budget_feasible'] = progress['best'] is not None
     else:
         result['selection_rd_score'] = selected['progress']['best']['rd_score']

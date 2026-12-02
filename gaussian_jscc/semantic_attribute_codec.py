@@ -155,9 +155,12 @@ class AttributeDecoder(nn.Module):
         # Identical received coordinates/masks and spatial hyperparameters in all
         # branches. Plans are detached; sharing them preserves each branch's VJP.
         caches = _render_geometry.get()
-        cache = _SharedGeometry(backing=caches.get(self) if caches else None)
+        first = next(iter(self.branches.values())).spatial_context
+        backing = caches.get(self) if caches else getattr(first, '_allocation_geometry_cache', None)
+        cache = _SharedGeometry(backing=backing)
         for name, branch in self.branches.items():
             a, b = self.slices[name]
+            previous = getattr(branch.spatial_context, '_allocation_geometry_cache', None)
             branch.spatial_context._allocation_geometry_cache = cache
             try:
                 inputs = z[..., a:b]
@@ -167,7 +170,10 @@ class AttributeDecoder(nn.Module):
                     inputs = torch.cat((inputs, shared), -1)
                 result.append(branch(inputs, active, xyz))
             finally:
-                del branch.spatial_context._allocation_geometry_cache
+                if previous is None:
+                    del branch.spatial_context._allocation_geometry_cache
+                else:
+                    branch.spatial_context._allocation_geometry_cache = previous
         return torch.cat(result, -1)
 
 

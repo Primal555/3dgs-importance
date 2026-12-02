@@ -25,7 +25,7 @@ def summarize(out, result=None):
     def plot_step(row):return row.get('allocation_step',row['step']) if learned else row['step']
     fixed_rd=result.get('objective_mode')=='fixed_beta'
     distortion_key=result.get('distortion_field','source_mse')
-    structured=distortion_key=='source_distortion'
+    structured=distortion_key in ('source_distortion','allocation_distortion')
     objective=FixedRateDistortion(result['beta'],result['d_ref'],result['c_ref'],distortion_key) if fixed_rd else None
     for row in rows:
         if fixed_rd:
@@ -85,7 +85,9 @@ def summarize(out, result=None):
              if fixed_rd else ('budget','budget_feasible'))
     if learned: keys += ('allocation_step',)
     if structured:
-        keys += ('source_mse','source_objective_mse','source_structure_error','source_distortion','lambda_s')
+        keys += ('source_mse','source_structure_error',distortion_key,'lambda_s')
+        keys += (('photo_mse','clean_photo_mse','allocation_rgb_mse','clean_photo_weight') if distortion_key=='allocation_distortion'
+                 else ('source_objective_mse',))
         summary['audit']['scope']='decision-risk selected independent interventions; not population error rate'
         summary['audit']['score']='mixed distortion + marginal communication proxy'
         summary['audit']['decision_regret_mean']=float(np.mean([r['decision_regret'] for r in audit])) if audit else None

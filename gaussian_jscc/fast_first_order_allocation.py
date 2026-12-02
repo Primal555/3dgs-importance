@@ -53,6 +53,9 @@ def review(out, result):
                 cost_saving=1-r['total_channel_uses']/q2['total_channel_uses'],
                 rd_difference=r['rd_score']-q2['rd_score'],
                 meets_q2_goal=r['source_psnr'] >= q2['source_psnr'] and r['total_channel_uses'] < q2['total_channel_uses'])
+            if r.get('distortion_field') == 'allocation_distortion':
+                comparisons[name].update(meets_q2_photo_goal=r['photo_psnr'] >= q2['photo_psnr'] and
+                                         r['total_channel_uses'] < q2['total_channel_uses'])
     json_write(out/'review_summary.json', dict(completion=result, rows=final, against_q2=comparisons))
     temporary = out/'review.tar.gz.tmp'
     with tarfile.open(temporary, 'w:gz') as archive:
@@ -60,7 +63,7 @@ def review(out, result):
             relative = path.relative_to(out)
             if path.is_file() and relative.parts[0] in ('evaluation', 'metrics', 'charts', 'comparison',
                     'plan.json', 'training.json', 'complete.json', 'progress.json', 'execution_check.json', 'review_summary.json',
-                    'continuation.json', 'actual_delivery'):
+                    'continuation.json', 'actual_delivery', 'alignment.json', 'alignment_delivery'):
                 if '.uncheckpointed_' not in path.name:
                     archive.add(path, arcname=relative.as_posix(), recursive=False)
         for name in ('selected_tiers.npy', 'latest_tiers.npy', 'selection.json'):
