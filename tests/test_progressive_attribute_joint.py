@@ -707,6 +707,30 @@ def test_paired_q3_photo_replays_archived_updates_and_actual_test_views(tmp_path
         assert paired['awgn']['channel_uses_per_attempt'][0][0] == paired['awgn']['channel_uses_per_attempt'][0][1]
 
 
+def test_uniform_q1_receiver_trials_share_initialization_noise_and_cameras(tmp_path, response_source):
+    from gaussian_jscc import progressive_receiver_trials as trial
+    run, _ = response_source
+    source = tmp_path/'matched_source'
+    args = joint.parser().parse_args(['--run', str(run), '--out', str(source), '--alternate-tiers',
+        '--clean-photo-supervision', '--finite-noiseless-every', '1', '--steps-per-scene', '8', '--device', 'cpu'])
+    joint.main(args)
+    for arm in ('q1_pointwise', 'q1_spatial'):
+        out = tmp_path/arm
+        trial.main(source, out, arm, device_name='cpu', through_step=1)
+        assert not (out/'training_verified.json').exists()
+        trial.main(source, out, arm, device_name='cpu', resume=True, train_only=True)
+        assert (out/'training_verified.json').exists() and not (out/'complete.json').exists()
+        trial.main(source, out, arm, device_name='cpu', resume=True)
+    trial.compare_receivers(tmp_path/'q1_pointwise', tmp_path/'q1_spatial')
+    pair = json.loads((tmp_path/'q1_spatial/paired_self_vs_spatial.json').read_text())
+    assert pair['truck']['awgn']['paired_delivered_photo_changes_db']
+    states = [trial.checkpoint(tmp_path/arm, 'final')['state'] for arm in ('q1_pointwise', 'q1_spatial')]
+    base = trial.checkpoint(source, 'final')['state']
+    for state in states:
+        assert all(torch.equal(value, state[key]) for key, value in base.items())
+    assert not torch.equal(states[0]['q1_receiver.readout.weight'], states[1]['q1_receiver.readout.weight'])
+
+
 def test_photo_gain_pairs_successful_trials_and_preserves_clean_change():
     def endpoint(clean, values):
         rows = {}

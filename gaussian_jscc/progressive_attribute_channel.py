@@ -32,6 +32,7 @@ class LayerConfig:
     neighbors: int = 16
     neighbor_mixed_only: bool = False
     q2_proxy_samples: int = 0
+    uniform_q1_receiver: str = 'none'
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
@@ -39,7 +40,8 @@ class LayerConfig:
                 any(type(x) is not int or x < 1 for x in (self.hidden, self.neighbor_hidden, self.neighbors)) or
                 not math.isfinite(self.power_floor) or self.power_floor <= 0 or
                 type(self.neighbor_mixed_only) is not bool or
-                type(self.q2_proxy_samples) is not int or self.q2_proxy_samples < 0):
+                type(self.q2_proxy_samples) is not int or self.q2_proxy_samples < 0 or
+                self.uniform_q1_receiver not in ('none', 'pointwise', 'spatial')):
             raise ValueError('supported progressive rate table and positive channel dimensions required')
 
     def to_dict(self):
@@ -49,6 +51,8 @@ class LayerConfig:
             del config['neighbor_mixed_only']
         if not self.q2_proxy_samples:
             del config['q2_proxy_samples']
+        if self.uniform_q1_receiver == 'none':
+            del config['uniform_q1_receiver']
         return config
 
     def receiver_config(self):
@@ -119,6 +123,10 @@ class LayeredAttributeCodec(nn.Module):
         spatial = SimpleNamespace(latent_dim=d, rates=c.rates, channel_denoiser_mode='spatial',
             channel_denoiser_neighbors=c.neighbors, channel_denoiser_hidden=c.neighbor_hidden)
         self.neighbor = ChannelSpatialDenoiser(spatial, c.layer_count)
+        self.q1_receiver = None
+        if c.uniform_q1_receiver != 'none':
+            spatial.channel_denoiser_mode = c.uniform_q1_receiver
+            self.q1_receiver = ChannelSpatialDenoiser(spatial, 1)
         self.register_buffer('neighbor_enabled', torch.tensor(False))
         self.active_stage = None
         self.train_semantic = False
@@ -144,6 +152,8 @@ class LayeredAttributeCodec(nn.Module):
     def set_scene_geometry(self, geometry):
         self.semantic.set_scene_geometry(geometry)
         self.neighbor.set_scene_geometry(geometry)
+        if self.q1_receiver is not None:
+            self.q1_receiver.set_scene_geometry(geometry)
 
     def identity(self):
         spec = dict(semantic=self.cfg.to_dict(), arm=self.semantic.arm, channel=self.layer_config.to_dict())
@@ -235,6 +245,14 @@ class LayeredAttributeCodec(nn.Module):
         for j in range(1, highest+1):
             previous = self.advance(j, signal, scales, previous, q >= j, snr)
         core = previous
+        if neighbor and self.q1_receiver is not None:
+            # Select by original block so batching a uniform and a mixed block cannot change either.
+            ids = (q.amax(1) == 1).nonzero(as_tuple=True)[0]
+            if ids.numel():
+                pad = self.prefix_widths[-1]-signal.shape[-1]
+                correction = self.q1_receiver(core[ids], torch.nn.functional.pad(signal[ids], (0, pad)),
+                    torch.nn.functional.pad(available[ids], (0, pad)), xyz[ids], q[ids] > 0, snr)
+                previous = previous.index_add(0, ids, correction)
         if neighbor and bool(self.neighbor_enabled):
             mixed = None
             if self.layer_config.neighbor_mixed_only:
@@ -243,12 +261,13 @@ class LayeredAttributeCodec(nn.Module):
                 if not self.neighbor.training and not mixed.any():
                     return previous, core
             pad = self.prefix_widths[-1]-signal.shape[-1]
-            correction = self.neighbor(previous,
+            correction = self.neighbor(core,
                 torch.nn.functional.pad(signal, (0, pad)),
                 torch.nn.functional.pad(available, (0, pad)), xyz, q > 0, snr)
-            previous = previous + correction
-            if mixed is not None:
-                previous = torch.where(mixed[:, None, None], previous, core)
+            if mixed is None:
+                previous = previous + correction
+            else:
+                previous = torch.where(mixed[:, None, None], core + correction, previous)
         return previous, core
 
     def symbol_mask(self, q, width):
