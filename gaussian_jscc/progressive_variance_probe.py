@@ -57,6 +57,15 @@ def selection_masks(model, features, latent, snr, draws, seed):
     return xyz, clean, masks
 
 
+def sampled_receivers(model, features, latent, snr, draws, seed):
+    results = [selection_masks(model, features[i:i+8], latent[i:i+8], snr, draws, seed+257*i)
+               for i in range(0, len(features), 8)]
+    xyz, clean, selections = zip(*results)
+    masks = {group: {arm: torch.cat([v[group][arm] for v in selections]) for arm in ('high', 'random')}
+             for group in GROUPS}
+    return torch.cat(xyz), torch.cat(clean), masks
+
+
 def receive_scene(model, scene, cached, block_size, chosen, snr, seed):
     """Run the archived receiver with its original batch shapes and retain sampled latents."""
     device = next(model.parameters()).device
@@ -101,7 +110,8 @@ def photo_rows(raw, model, scene, cameras, archived, noisy, clean, xyz, masks, p
         result[group] = {}
         for label, selection in selections.items():
             restored = restore_group(noisy, clean, group, selection)
-            predicted = model.semantic.decode(restored, active, xyz)
+            predicted = torch.cat([model.semantic.decode(restored[i:i+8], active[i:i+8], xyz[i:i+8])
+                                   for i in range(0, len(restored), 8)])
             # The semantic decoder can mix neighboring points. Replace each sampled block in full.
             full.index_copy_(0, point_ids, to_raw(predicted.flatten(0, 1), scene.geometry, model))
             views = []
@@ -130,7 +140,7 @@ def probe_scene(model, scene, plan, run, out, config, scene_index):
     latent = torch.stack([cached[i//batch_size][0][i%batch_size] for i in chosen]).to(device)
     features = torch.stack([scene.blocks[i] for i in chosen]).to(device)
     snr = config['physical_snr_db']
-    xyz, clean, masks = selection_masks(model, features, latent, snr, config['variance_draws'], seed+1)
+    xyz, clean, masks = sampled_receivers(model, features, latent, snr, config['variance_draws'], seed+1)
     cameras = [scene.test_cameras[i] for i in spaced_indices(len(scene.test_cameras), config['test_views'])]
     archive = read(run/'evaluation/final'/scene.name/'summary.json')
     rows = sorted((r for r in archive['rows'] if r['layer'] == 1 and r['path'] == 'awgn'), key=lambda r: r['trial'])
@@ -184,7 +194,7 @@ def main(args):
     config = dict(probe='q1_variance_photo_oracle_v1', source_run=str(run), step=step, codec_id=identity,
                   blocks=args.blocks, test_views=args.views, variance_draws=args.draws, selection_seed=73047,
                   physical_snr_db=10, patched_fraction_per_complete_block=0.25, side_files='reliable',
-                  groups={k: list(v) for k, v in GROUPS.items()}, baseline_view_tolerance_db=0.002)
+                  groups={k: list(v) for k, v in GROUPS.items()}, probe_batch_blocks=8, baseline_view_tolerance_db=0.002)
     if (out/'plan.json').exists() and read(out/'plan.json') != config:
         raise ValueError('existing probe uses another configuration')
     json_write(out/'plan.json', config)
