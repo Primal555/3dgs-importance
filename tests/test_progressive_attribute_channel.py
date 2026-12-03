@@ -19,6 +19,7 @@ from gaussian_jscc.progressive_attribute_channel import (EIGHT_RATES, THREE_RATE
     configure_stage, frozen_digest, state_digest, load_semantic_slot)
 from gaussian_jscc.progressive_attribute_packet import export_packet, receive_packet
 from gaussian_jscc.progressive_attribute_evaluation import decode_cached, assess
+from gaussian_jscc.progressive_shape_precoding import ShapePrecoding
 from gaussian_jscc.progressive_attribute_supervision import FIELDS, WEIGHTS, attribute_errors, fit_color_scales, grouped_objective
 from gaussian_jscc.semantic_attribute_codec import PRIVATE_ONLY, fit_loss_scales
 from gaussian_jscc.training import full_scene_step
@@ -39,6 +40,39 @@ def fixture(arm='split128', rates=EIGHT_RATES):
     with torch.no_grad():
         y = model.semantic.encode(f, active)
     return model, geometry, f, y, active
+
+
+def test_shape_precoding_preserves_wire_prefix_energy_and_paired_noise(tmp_path):
+    model, geometry, features, latent, active = fixture(PRIVATE_ONLY, THREE_RATES)
+    model.eval().requires_grad_(False)
+    q = 3 * active.long()
+    data = torch.cat((features, latent), -1)
+    symbols, gains = model.encode(latent, q, 10.)
+    adjust = ShapePrecoding(model, geometry, blocks_per_solve=1)
+    refined = adjust(data, q, symbols, gains, 10., 0)
+    split = model.prefix_widths[2]
+    assert torch.equal(refined[..., :split], symbols[..., :split])
+    assert not refined[~active].any()
+    assert not torch.equal(refined[..., split:], symbols[..., split:])
+    torch.testing.assert_close(refined[..., split:].square().sum((1, 2)),
+                               symbols[..., split:].square().sum((1, 2)), rtol=3e-6, atol=1e-7)
+    assert sum(s['shape_after_sum'] for s in adjust.statistics) < sum(s['shape_before_sum'] for s in adjust.statistics)
+    assert torch.equal(refined, adjust(data, q, symbols, gains, 10., 0))
+    for seed in (1042, 1043):
+        baseline = model.transmit(symbols, 10., generator=torch.Generator().manual_seed(seed))
+        received = model.transmit(refined, 10., generator=torch.Generator().manual_seed(seed))
+        torch.testing.assert_close(received - baseline, refined - symbols, atol=3e-7, rtol=1e-5)
+    ids = torch.arange(active.numel()).reshape_as(active).masked_fill(~active, -1)
+    scene = SimpleNamespace(geometry=geometry, groups=[features], group_ids=[ids],
+                            raw=to_raw(features[active], geometry, model), name='tiny')
+    original, corrected = tmp_path/'original', tmp_path/'corrected'
+    base_cost = export_packet(model, scene, [data], [q], 10., 1042, original, noiseless=True)
+    assert export_packet(model, scene, [data], [q], 10., 1042, corrected,
+                         noiseless=True, refine_symbols=adjust) == base_cost
+    for name in ('xyz.bin', 'metadata.bin', 'scales.bin'):
+        assert (original/name).read_bytes() == (corrected/name).read_bytes()
+    assert not torch.equal(receive_packet(model, original), receive_packet(model, corrected))
+    assert all(p.grad is None for p in model.parameters())
 
 
 @pytest.mark.parametrize('arm,rates', [(arm, EIGHT_RATES) for arm in

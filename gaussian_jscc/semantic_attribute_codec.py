@@ -1,5 +1,6 @@
 """Continuous semantic-only codecs with shared or attribute-private latents."""
 from dataclasses import replace
+from contextlib import contextmanager
 from contextvars import ContextVar
 from weakref import ref
 
@@ -57,6 +58,18 @@ class _SharedGeometry:
             self.saved = (xyz, active, plan)
         self.source_device = xyz.device
         return plan
+
+
+@contextmanager
+def reuse_decoder_geometry(model):
+    """Reuse a single batch's detached neighborhood while differentiating w.r.t. its latent."""
+    caches = dict(_render_geometry.get() or {})
+    caches[model.semantic_decoder] = _SharedGeometry()
+    token = _render_geometry.set(caches)
+    try:
+        yield
+    finally:
+        _render_geometry.reset(token)
 
 
 def render_geometry_batches(model, scene, forward, batch_contexts=None):

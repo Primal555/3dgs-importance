@@ -57,7 +57,7 @@ def packet_metadata(model, scene, qs, condition, blocks_per_batch, identity):
 
 @torch.no_grad()
 def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=False, condition_snr=None,
-                  q2_proxies=None):
+                  q2_proxies=None, refine_symbols=None):
     """Layouts and cached rows use scene Morton order, including original padding."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False)
@@ -77,6 +77,8 @@ def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=Fa
     for data, q, first_block, proxy in sender_batches(cached, layouts, q2_proxies):
         data, q = data.to(device), q.to(device)
         z, gains = model.encode(data[..., 59:], q, condition, first_block=first_block, q2_proxy=proxy)
+        if refine_symbols is not None:
+            z = refine_symbols(data, q, z, gains, condition, first_block)
         r = model.transmit(z, snr, noiseless=noiseless, generator=generator)
         mask = model.symbol_mask(q, r.shape[-1])
         payload.append(r[mask].reshape(-1, 2).cpu())
