@@ -13,6 +13,11 @@ def _rotation(quaternion):
 
 @torch.no_grad()
 def project_footprints(raw,camera):
+    return project_ellipses(raw, camera)
+
+
+def project_ellipses(raw, camera):
+    """Project physical ellipsoids into pixels, also usable for shape gradients."""
     # High-resolution thin ellipsoids need the covariance's .3-pixel floor to
     # survive cancellation; feature construction is small and runs in float64.
     raw=raw.double()

@@ -4,7 +4,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
-from statistics import fmean
+from statistics import fmean, median
 import tarfile
 import time
 
@@ -24,10 +24,12 @@ from .perceptual_objective import PerceptualImageObjective, PerceptualMultiViewR
 from .position_delivery import delivered_positions
 from .progressive_attribute_channel import (EIGHT_FAMILY, EIGHT_RATES, THREE_RATES, LayerConfig,
     LayeredAttributeCodec, load_semantic_slot, configure_stage, frozen_digest, state_digest)
-from .progressive_attribute_evaluation import assess, layout_for
+from .progressive_attribute_evaluation import assess, decode_cached, layout_for
 from .progressive_attribute_supervision import EQUAL_WEIGHTS, FIELDS, WEIGHTS, fit_color_scales, grouped_objective
+from .progressive_shape_supervision import ShapeRenderTask, ShapeTeacher
 from .q1_content_gate import GatedQ1Encoder
 from .refinement_views import RefinementViewCycle
+from .render_objective import spaced_indices
 from .render_validation import append_json
 from .semantic_attribute_codec import PRIVATE_ONLY, fit_loss_scales, render_geometry_batches
 from .semantic_attribute_metrics import directions_for
@@ -55,9 +57,11 @@ def parser():
                    help='use --latent-weight and --attribute-weight with the grouped losses in both phases')
     p.add_argument('--q1-content-gate', action='store_true',
                    help='train and evaluate only q1 from scratch with a transmitter content gate')
+    p.add_argument('--q1-shape-supervision', action='store_true',
+                   help='train only q1 with visible ellipse coverage and shape-only rendering on its AWGN output')
     p.add_argument('--bootstrap-steps', type=int,
                    help='total per layer across training scenes (500 eight-tier, 8000 three-tier)')
-    p.add_argument('--render-steps', type=int, help='total per layer (500 with grouped attribute supervision, 250 otherwise)')
+    p.add_argument('--render-steps', type=int, help='updates per layer (500 for grouped attributes or q1 shape, 250 otherwise)')
     p.add_argument('--neighbor-steps', type=int,
                    help='mixed-layout receiver-only updates (200 eight-tier, 0 three-tier)')
     p.add_argument('--bootstrap-lr', type=float, default=1e-4)
@@ -99,6 +103,9 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if args.q1_shape_supervision and (not args.three_tier_scratch or args.grouped_attribute_supervision
+                                      or args.q1_content_gate or args.neighbor_steps or not args.local_response_weight):
+        raise ValueError('q1 shape pilot requires the three-tier scratch local-response baseline')
     if not math.isfinite(args.local_response_weight) or args.local_response_weight < 0:
         raise ValueError('local response weight must be finite and nonnegative')
     if args.local_response_weight and (not args.three_tier_scratch or
@@ -127,21 +134,21 @@ def prepare(args):
     if args.bootstrap_steps is None:
         args.bootstrap_steps = 8000 if three else 500
     if args.render_steps is None:
-        args.render_steps = 500 if args.grouped_attribute_supervision else 250
+        args.render_steps = 500 if args.grouped_attribute_supervision or args.q1_shape_supervision else 250
     if args.neighbor_steps is None:
         args.neighbor_steps = 0 if three else 200
     if args.save_every is None:
         args.save_every = 250 if three else 50
     validate_settings(args)
     cfg = LayerConfig(rates=THREE_RATES if three else EIGHT_RATES, hidden=args.hidden)
-    phases = schedule(args, 1 if args.q1_content_gate else cfg.layer_count)
+    phases = schedule(args, 1 if args.q1_content_gate or args.q1_shape_supervision else cfg.layer_count)
     plan = dict(version=cfg.family, channel=cfg.to_dict(), schedule=phases,
         total_updates=sum(phase['steps'] for phase in phases),
         semantic_slot=dict(checkpoint=args.semantic_checkpoint, accepted=['shared128', 'shared256', 'split128', 'split256', 'split_full_geometry128']),
         settings={k: v for k, v in vars(args).items()
                   if k not in ('resume', 'dry_run', 'out', 'device', 'three_tier_scratch', 'three_tier_joint',
                                'grouped_attribute_supervision', 'equal_attribute_weights', 'grouped_latent_supervision',
-                               'q1_content_gate', 'record_symbol_diagnostics', 'local_response_weight')},
+                               'q1_content_gate', 'q1_shape_supervision', 'record_symbol_diagnostics', 'local_response_weight')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -188,6 +195,16 @@ def prepare(args):
     if args.q1_content_gate:
         plan['q1_content_gate'] = dict(location='q1 transmitter input', initial_multiplier=1.,
                                       symbols_per_gaussian=cfg.rates[1])
+    if args.q1_shape_supervision:
+        plan['q1_shape_supervision'] = dict(tier=1, symbols_per_gaussian=cfg.rates[1],
+            teacher='frozen clean semantic decode with delivered XYZ; same clean opacity, DC and SH on both sides',
+            bootstrap='normalized squared Gaussian footprint integral; teacher visible mass in four rotating training views',
+            render='shape-only full-scene RGB MSE on the same training views as the baseline',
+            channel='same 10 dB AWGN draw as the ordinary receiver path' if args.snr == 10 else 'same AWGN draw as baseline',
+            coefficient='fixed per phase, 0.20 times median training-only original/unit shape gradient norm ratio',
+            gradient_ratio=.20, calibration='two minibatches per training scene for bootstrap; four training poses per scene for render')
+        plan['bootstrap_objective'] += ' + fixed_coverage_weight*visible_footprint_distortion'
+        plan['objective'] += ' + fixed_shape_render_weight*shape_only_render_MSE'
     if args.three_tier_joint:
         plan['training_mode'] = 'joint_prefix_mean'
         plan['prefix_training'] = 'freeze the semantic model; average the three prefix gradients before each channel update'
@@ -255,17 +272,18 @@ def cache_scene(model, scene, *, local_response=False):
     return dict(batches=batches, blocks=blocks, training_batches=training_batches)
 
 
-def sample_blocks(blocks, count, visit, seed):
+def sample_blocks(blocks, count, visit, seed, *, with_indices=False):
     selected, previous_epoch, permutation = [], None, None
     for position in range((visit-1)*count, visit*count):
         epoch, offset = divmod(position, len(blocks))
         if epoch != previous_epoch:
             permutation = torch.randperm(len(blocks), generator=torch.Generator().manual_seed(seed+epoch*100003))
             previous_epoch = epoch
-        selected.append(blocks[int(permutation[offset])])
-    data = pad_sequence(selected, batch_first=True)
-    active = torch.arange(data.shape[1])[None] < torch.tensor([len(b) for b in selected])[:, None]
-    return data, active
+        selected.append(int(permutation[offset]))
+    items = [blocks[i] for i in selected]
+    data = pad_sequence(items, batch_first=True)
+    active = torch.arange(data.shape[1])[None] < torch.tensor([len(b) for b in items])[:, None]
+    return (data, active, selected) if with_indices else (data, active)
 
 
 def clean_response_loss(model, scene, pred, target, centers, seed):
@@ -275,7 +293,7 @@ def clean_response_loss(model, scene, pred, target, centers, seed):
 
 
 def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tier=None,
-                    response_centers=None, response_seed=None, gradient_probe=None):
+                    response_centers=None, response_seed=None, gradient_probe=None, shape_coverage=None):
     from .semantic_attribute_codec import attribute_objective
     latent_end = 59 + model.cfg.latent_dim
     f, y, active = data[..., :59], data[..., 59:latent_end], q > 0
@@ -307,10 +325,21 @@ def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tie
                 gradient_probe[key+'_latent_grad_norm'] = float(grad.detach().norm())
         auxiliary = auxiliary + weighted
         terms['local_response'] = response
-    return to_raw(pred[active], scene.geometry, model), auxiliary, terms
+    raw = to_raw(pred[active], scene.geometry, model)
+    if shape_coverage is not None:
+        teacher, blocks, weight = shape_coverage
+        coverage = teacher.coverage(raw, blocks, cameras)
+        if gradient_probe is not None and torch.is_grad_enabled():
+            for name, value in [('original_aux', auxiliary), ('unit_coverage', coverage)]:
+                gradient, = torch.autograd.grad(value, yh, retain_graph=True)
+                gradient_probe[name+'_latent_grad_norm'] = float(gradient.detach().norm())
+        auxiliary = auxiliary + weight * coverage
+        terms['visible_footprint'] = coverage
+    return raw, auxiliary, terms
 
 
-def train_update(model, scene, cache, phase, visit, cameras, scales, args, index, *, global_step=None):
+def train_update(model, scene, cache, phase, visit, cameras, scales, args, index, *, global_step=None,
+                 shape_weight=None):
     device = next(model.parameters()).device
     model.train(); model.set_scene_geometry(scene.geometry)
     layer = phase['stage']
@@ -323,8 +352,11 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         options.update(response_centers=centers, response_seed=args.seed+900001*global_step,
                        gradient_probe=probe if visit == 1 or visit % 125 == 0 else None)
     if phase['phase'] == 'bootstrap':
-        data, active = sample_blocks(cache['blocks'], scene.record['blocks_per_batch'], visit,
-                                     args.seed+index*1009+layer*100003)
+        sample = sample_blocks(cache['blocks'], scene.record['blocks_per_batch'], visit,
+                               args.seed+index*1009+layer*100003, with_indices=shape_weight is not None)
+        data, active = sample[:2]
+        if shape_weight is not None:
+            options['shape_coverage'] = (cache['shape_teacher'], sample[2], shape_weight)
         q = active.long()*layer
         _, loss, terms = batch_objective(model, scene, data.to(device), q.to(device), cameras, scales, args,
                                         **options)
@@ -333,12 +365,54 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
     layouts = layout_for(scene, layout, args.seed+visit*1009+index, layers=model.layer_config.layer_count)
     objective = PerceptualImageObjective('mse_ssim', args.ssim_weight, device)
     task = PerceptualMultiViewRenderTask(cameras, scene.reference, scene.degree, scene.white_background, objective)
+    if shape_weight is not None:
+        task = ShapeRenderTask(task, cache['shape_teacher'], shape_weight)
     def forward(data, q):
         return batch_objective(model, scene, data, q, cameras, scales, args, **options)
     # Auxiliary already contains its explicit latent/attribute weights.
     loss, metrics = full_scene_step(model, list(zip(cache['training_batches'], layouts)), scene.geometry, args.snr,
         'awgn', task, attr_weight=1., mode='replay', profile=True, **render_geometry_batches(model.semantic, scene, forward))
+    if shape_weight is not None:
+        metrics.update(task.metrics)
     return loss, dict(metrics, **probe)
+
+
+def calibrate_shape_weight(model, scenes, caches, phase, scales, args, ratio):
+    """Choose one coefficient for both scenes using training data before the phase's first update."""
+    device = next(model.parameters()).device
+    records = []
+    with preserved_rng(device):
+        for index, scene in enumerate(scenes):
+            cache = caches[scene.name]
+            teacher = cache['shape_teacher']
+            model.set_scene_geometry(scene.geometry)
+            cameras = [scene.cameras[i] for i in spaced_indices(len(scene.cameras), args.views_per_step)]
+            if phase == 'bootstrap':
+                centers = torch.stack([c.camera_center for c in scene.cameras]).to(device)
+                for visit in (1, 2):
+                    data, mask, ids = sample_blocks(cache['blocks'], scene.record['blocks_per_batch'], visit,
+                        args.seed+index*1009+100003, with_indices=True)
+                    probe = {}
+                    batch_objective(model, scene, data.to(device), mask.long().to(device), cameras, scales, args,
+                        response_centers=centers, response_seed=args.seed+710001+visit, gradient_probe=probe,
+                        shape_coverage=(teacher, ids, 1.))
+                    records.append(dict(scene=scene.name, visit=visit, original=probe['original_aux_latent_grad_norm'],
+                                        unit=probe['unit_coverage_latent_grad_norm']))
+            else:
+                cameras = [cameras[i] for i in spaced_indices(len(cameras), min(4, len(cameras)))]
+                layouts = layout_for(scene, 1, args.seed)
+                raw, _ = decode_cached(model, scene, cache['batches'], layouts, args.snr, args.seed+710001+index)
+                objective = PerceptualImageObjective('mse_ssim', args.ssim_weight, device)
+                base = PerceptualMultiViewRenderTask(cameras, scene.reference, scene.degree,
+                                                     scene.white_background, objective)
+                task = ShapeRenderTask(base, teacher, 1.)
+                task.backward_scene(raw.to(device).detach().requires_grad_())
+                records.append(dict(scene=scene.name, views=[str(c.image_name) for c in cameras],
+                    original=task.metrics['original_render_shape_grad_norm'], unit=task.metrics['unit_render_shape_grad_norm']))
+    if any(not math.isfinite(r[k]) or r[k] <= 0 for r in records for k in ('original', 'unit')):
+        raise ValueError(f'empty or nonfinite training-only shape calibration: {records}')
+    return dict(weight=ratio*median(r['original']/r['unit'] for r in records), target_gradient_ratio=ratio,
+                records=records)
 
 
 def save(path, model, optimizer, progress, plan, scales):
@@ -374,6 +448,8 @@ def write_review(out):
         review.update(training_mode=plan['training_mode'], supervision_per_tier=plan['supervision_per_tier'])
     if 'local_response' in plan:
         review['local_response'] = plan['local_response']
+    if 'q1_shape_supervision' in plan:
+        review['q1_shape_supervision'] = plan['q1_shape_supervision']
     if 'attribute_supervision' in plan:
         review['attribute_supervision'] = plan['attribute_supervision']
     json_write(out/'review_summary.json', review)
@@ -408,7 +484,8 @@ def main(args, max_updates=None):
             model.encoders[0] = GatedQ1Encoder(model.encoders[0], model.cfg.latent_dim)
     model.to(device)
     layers = model.layer_config.layer_count
-    delivery_layers = [1] if args.q1_content_gate else [*range(1, layers+1), 'mixed']
+    q1_only = args.q1_content_gate or args.q1_shape_supervision
+    delivery_layers = [1] if q1_only else [*range(1, layers+1), 'mixed']
     out.mkdir(parents=True, exist_ok=True); json_write(out/'plan.json', plan)
     if args.grouped_attribute_supervision:
         print(f'Grouped supervision | per tier: {args.bootstrap_steps} attribute + {args.render_steps} render updates; '
@@ -450,8 +527,13 @@ def main(args, max_updates=None):
         print(f'Caching frozen {model.semantic.arm} latent: {scene.name}', flush=True)
         caches[scene.name] = cache_scene(model, scene,
             local_response=bool(args.local_response_weight) and scene.spec['role'] == 'train')
+        if args.q1_shape_supervision and scene.spec['role'] == 'train':
+            print(f'Caching clean semantic visibility on {len(scene.cameras)} training cameras: {scene.name}', flush=True)
+            with preserved_rng(device):
+                caches[scene.name]['shape_teacher'] = ShapeTeacher.build(model, scene, caches[scene.name],
+                    out/'training_cache'/f'{scene.name}_visibility.pt', plan['semantic_slot']['state_sha256'])
     from .progressive_attribute_preflight import verify_execution
-    check_layers = 1 if args.q1_content_gate else layers
+    check_layers = 1 if q1_only else layers
     print(f'Checking {check_layers} prefixes and received-file decoding on {device}', flush=True)
     json_write(out/'execution_check.json', verify_execution(model, scenes[0],
                caches[scenes[0].name]['batches'], args, out, max_layer=check_layers))
@@ -512,6 +594,17 @@ def main(args, max_updates=None):
             progress['frozen'] = frozen_digest(model)
         if progress['frozen'] != frozen_digest(model):
             raise RuntimeError('frozen modules changed at resume/stage transition')
+        shape_weight = None
+        if args.q1_shape_supervision:
+            calibration = progress.setdefault('shape_calibration', {})
+            kind = phase['phase']
+            if kind not in calibration:
+                calibration[kind] = calibrate_shape_weight(model, train_scenes, caches, kind, scales, args,
+                                                           plan['q1_shape_supervision']['gradient_ratio'])
+                checkpoint()
+            shape_weight = calibration[kind]['weight']
+            json_write(out/'shape_calibration.json', calibration)
+            print(f'{kind}: fixed shape coefficient {shape_weight:.8g}', flush=True)
         for step in range(progress['phase_step']+1, phase['steps']+1):
             index = (step-1) % len(train_scenes); scene = train_scenes[index]
             visit = (step-1)//len(train_scenes)+1
@@ -525,7 +618,7 @@ def main(args, max_updates=None):
                 cycle = cycles[f'{cycle_phase}/{scene.name}']
                 cameras = [scene.cameras[i] for i in cycle.next(args.views_per_step)]
                 loss, metrics = train_update(model, scene, caches[scene.name], task, visit, cameras, scales,
-                                             args, index, global_step=progress['step']+1)
+                                             args, index, global_step=progress['step']+1, shape_weight=shape_weight)
                 if not torch.isfinite(loss):
                     raise RuntimeError(f'nonfinite training loss at layer {tier}')
                 results[tier] = dict(loss=float(loss), views=[str(c.image_name) for c in cameras],
@@ -600,6 +693,9 @@ def main(args, max_updates=None):
         complete['attribute_supervision'] = plan['attribute_supervision']['mode']
     if args.q1_content_gate:
         complete.update(q1_content_gate=True, rates=[0, model.layer_config.rates[1]])
+    if args.q1_shape_supervision:
+        complete.update(q1_shape_supervision=True, rates=[0, model.layer_config.rates[1]],
+                        shape_calibration=progress['shape_calibration'])
     json_write(out/'complete.json', complete); write_review(out)
     print(json.dumps(complete), flush=True)
     return complete

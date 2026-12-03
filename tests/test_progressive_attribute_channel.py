@@ -20,6 +20,7 @@ from gaussian_jscc.progressive_attribute_channel import (EIGHT_RATES, THREE_RATE
 from gaussian_jscc.progressive_attribute_packet import export_packet, receive_packet
 from gaussian_jscc.progressive_attribute_evaluation import decode_cached, assess
 from gaussian_jscc.progressive_render_precoding import RenderShapePrecoding
+from gaussian_jscc.progressive_shape_supervision import ShapeTeacher, ShapeRenderTask, ellipse_distortion, visible_mass
 from gaussian_jscc.progressive_shape_precoding import ShapePrecoding
 from gaussian_jscc.progressive_attribute_supervision import FIELDS, WEIGHTS, attribute_errors, fit_color_scales, grouped_objective
 from gaussian_jscc.semantic_attribute_codec import PRIVATE_ONLY, fit_loss_scales
@@ -41,6 +42,47 @@ def fixture(arm='split128', rates=EIGHT_RATES):
     with torch.no_grad():
         y = model.semantic.encode(f, active)
     return model, geometry, f, y, active
+
+
+def test_shape_supervision_integral_visibility_and_render_gradient():
+    from gaussian_jscc.render_objective import MultiViewRenderTask
+    from gaussian_jscc.rendering import RenderReference
+    a = torch.diag(torch.tensor([4., 1.], dtype=torch.float64))[None]
+    b = torch.eye(2, dtype=a.dtype)[None]
+    torch.testing.assert_close(ellipse_distortion(a, a), torch.zeros(1, dtype=a.dtype))
+    torch.testing.assert_close(ellipse_distortion(a, b), 1-8/(3*torch.sqrt(torch.tensor([10.], dtype=a.dtype))))
+    model, geom, f, _, mask = fixture(PRIVATE_ONLY, THREE_RATES)
+    clean = to_raw(f[mask], geom, model)
+    cam = cameras('tiny')[0]
+    mass = torch.linspace(0, 1, len(clean))
+    teacher = ShapeTeacher(clean, {str(cam.image_name): mass}, [8, len(clean)-8], 3, False)
+    candidate = clean.clone()
+    candidate[:, 4] += .2
+    candidate[:, 7:11] = candidate[:, 7:11].roll(1, -1)
+    candidate[:, 3] -= 2
+    candidate[:, 12] += 1
+    candidate.requires_grad_()
+    coverage = teacher.coverage(candidate, [0, 1], [cam])
+    grad, = torch.autograd.grad(coverage, candidate)
+    assert coverage > 0 and grad[:, 4:7].norm() > 0 and grad[:, 7:11].norm() > 0
+    assert grad[0].count_nonzero() == grad[:, :4].count_nonzero() == grad[:, 11:].count_nonzero() == 0
+    def render(raw, camera, *args, colors=None):
+        if colors is not None:
+            return (colors*mass[:, None]).sum(0)[:, None, None]
+        rgb = raw[:, 4:7].square()+raw[:, 7:10]+raw[:, 11:14]+raw[:, 3:4]
+        return rgb.T[:, :, None]
+    with patch('gaussian_jscc.rendering.render', side_effect=render):
+        torch.testing.assert_close(visible_mass(clean, cam, 3, False), mass)
+        base = MultiViewRenderTask([cam], RenderReference(clean, 3), 3)
+        task = ShapeRenderTask(base, teacher, .25)
+        base.backward_scene(candidate)
+        baseline = candidate.grad.clone()
+        expected, = torch.autograd.grad(task(candidate), candidate)
+        task.backward_scene(candidate)
+        torch.testing.assert_close(candidate.grad, expected)
+        assert torch.equal(candidate.grad[:, :4], baseline[:, :4])
+        assert torch.equal(candidate.grad[:, 11:], baseline[:, 11:])
+        assert not torch.equal(candidate.grad[:, 4:11], baseline[:, 4:11])
 
 
 def test_shape_precoding_preserves_wire_prefix_energy_and_paired_noise(tmp_path):
@@ -385,17 +427,22 @@ def test_slot_unfilled_plan_and_reject_unfinished(tmp_path):
 
 @pytest.mark.parametrize('mode', ['eight', 'three-tier-scratch', 'three-tier-joint',
                                   'grouped-attribute-supervision', 'equal-attribute-weights',
-                                  'grouped-latent-supervision', 'q1-content-gate', 'local-response'])
+                                  'grouped-latent-supervision', 'q1-content-gate', 'local-response', 'q1-shape-supervision'])
 def test_training_resume_across_layer_transition(tmp_path, mode):
     # Real source loader, semantic weights, optimizer phases and renderer VJPs.
     # Final digital delivery is tested separately; this test avoids subprocesses.
-    with patch('gaussian_jscc.rendering.render', side_effect=synthetic_render), \
+    def training_render(raw, camera, *values, colors=None, **kw):
+        if colors is not None:
+            return colors.mean(0)[:, None, None].expand(3, 12, 12)
+        return synthetic_render(raw, camera, *values, **kw)
+    with patch('gaussian_jscc.rendering.render', side_effect=training_render), \
          patch('gaussian_jscc.rendering.load_cameras', side_effect=cameras), \
          patch('comparison_baselines.run._execute'):
         source, held = build_fixture(tmp_path)
         three = mode != 'eight'
         joint = mode == 'three-tier-joint'
         gated = mode == 'q1-content-gate'
+        shaped = mode == 'q1-shape-supervision'
         arm = PRIVATE_ONLY if three else 'split128'
         semantic_args = options(source, held, tmp_path/'semantic', arm=arm)
         with patch.object(semantic_entry, 'diagnostic_plots'), patch.object(semantic_entry, 'write_plots'):
@@ -410,8 +457,10 @@ def test_training_resume_across_layer_transition(tmp_path, mode):
             return []
         def args(name, profile=mode):
             flags = [] if profile == 'eight' else ['--'+profile]
-            if profile == 'local-response':
+            if profile in ('local-response', 'q1-shape-supervision'):
                 flags = ['--three-tier-scratch', '--attribute-weight', '0.02', '--local-response-weight', '0.1']
+                if profile == 'q1-shape-supervision':
+                    flags.append('--q1-shape-supervision')
             if profile in ('q1-content-gate', 'equal-attribute-weights', 'grouped-latent-supervision'):
                 flags.append('--grouped-attribute-supervision')
             if '--grouped-attribute-supervision' in flags:
@@ -424,7 +473,7 @@ def test_training_resume_across_layer_transition(tmp_path, mode):
         with patch.object(entry, 'assess', side_effect=assessment):
             entry.main(args('full'))
             resumed = args('resumed')
-            entry.main(resumed, max_updates=3 if joint or gated else 5)
+            entry.main(resumed, max_updates=3 if joint or gated or shaped else 5)
             resumed.resume = True
             if mode in ('equal-attribute-weights', 'grouped-latent-supervision'):
                 wrong = args('resumed', 'grouped-attribute-supervision')
@@ -438,7 +487,8 @@ def test_training_resume_across_layer_transition(tmp_path, mode):
             torch.testing.assert_close(a['state'][key], b['state'][key], atol=0, rtol=0)
         expected = {'eight': 34, 'three-tier-scratch': 12, 'three-tier-joint': 4,
                     'grouped-attribute-supervision': 12, 'equal-attribute-weights': 12,
-                    'grouped-latent-supervision': 12, 'q1-content-gate': 4, 'local-response': 12}
+                    'grouped-latent-supervision': 12, 'q1-content-gate': 4, 'local-response': 12,
+                    'q1-shape-supervision': 4}
         assert a['progress'] == b['progress'] and a['progress']['step'] == expected[mode]
         if mode == 'local-response':
             rows = [json.loads(line) for line in (tmp_path/'full/metrics/loss.jsonl').read_text().splitlines()]
@@ -475,6 +525,13 @@ def test_training_resume_across_layer_transition(tmp_path, mode):
                                           for run in ('full', 'ungated'))
             assert gated_first['views'] == ungated_first['views']
             assert gated_first['loss'] == ungated_first['loss']
+        elif shaped:
+            assert all(layers == [1] for _, _, _, _, layers in calls)
+            weights = json.loads((tmp_path/'full/shape_calibration.json').read_text())
+            assert all(weights[phase]['weight'] > 0 for phase in ('bootstrap', 'render'))
+            for line in (tmp_path/'full/metrics/loss.jsonl').read_text().splitlines():
+                row = json.loads(line)
+                assert row.get('visible_footprint_loss', row.get('shape_render_mse')) > 0
         elif three:
             assert ('truck', 'validation', False, 'layer_02_bootstrap_00002', [2]) in calls
             assert ('truck', 'validation', False, 'layer_03', [2, 3]) in calls
