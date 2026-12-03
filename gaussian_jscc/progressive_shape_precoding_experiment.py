@@ -140,9 +140,9 @@ def main(args):
                   constraints='unchanged prefix, receiver and side files; equal increment energy per original block',
                   selection='per-block sender loss only; no cameras, photos or delivery noise available to solver')
     if args.objective == 'render':
-        config.update(version='q3_render_shape_precoding_v1', objective='render',
+        config.update(version='q3_render_shape_precoding_v2', objective='render',
                       target='RGB render with clean semantic scales and rotation and other baseline q3 attributes',
-                      selection='32 spaced training poses; select lowest calibration RGB MSE, no photos or delivery noise')
+                      selection='backtrack on 32 spaced training poses; accept lower calibration RGB MSE, no photos or delivery noise')
     plan_path = out/'plan.json'
     if out.exists():
         if not plan_path.is_file() or json.loads(plan_path.read_text(encoding='utf8')) != config:

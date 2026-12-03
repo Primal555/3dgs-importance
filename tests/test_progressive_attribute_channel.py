@@ -90,14 +90,18 @@ def test_render_guided_q3_changes_delivered_symbols_using_only_calibration_poses
     def render(raw, camera, degree, white_background):
         assert camera in train
         scale = 1. if camera is train[0] else 2.
-        return (scale * raw[:, 4:7] + raw[:, 11:14]).T.unsqueeze(-1)
+        # A large color derivative makes a long symbol step overshoot the
+        # shape-only render target while leaving its initial residual unchanged.
+        return (scale * raw[:, 4:7] + 500 * raw[:, 11:14]).T.unsqueeze(-1)
 
-    adjust = RenderShapePrecoding(model, scene, [data], [q], 10., 1042, steps=4, angle=.01, blocks_per_solve=1)
+    adjust = RenderShapePrecoding(model, scene, [data], [q], 10., 1042, steps=3, angle=.5, blocks_per_solve=1)
     with patch('gaussian_jscc.rendering.render', side_effect=render):
         adjust.prepare()
     guide = adjust.guidance
     assert guide['calibration_views'] == ['train_a', 'train_b']
     assert guide['calibration_mse'][guide['selected_step']] < guide['calibration_mse'][0]
+    assert any(p['angle'] < .5 for p in guide['proposals'])
+    assert all(b < a for a, b in zip(guide['calibration_mse'], guide['calibration_mse'][1:]))
     symbols, gains = model.encode(latent, q, 10.)
     corrected = adjust(data, q, symbols, gains, 10., 0)
     split = model.prefix_widths[2]
