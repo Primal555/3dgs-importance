@@ -28,7 +28,8 @@ def equal_energy_step(signal, gradient, active, angle):
     energy = signal.square().sum(axes, keepdim=True)
     tangent = gradient - signal * ((signal * gradient).sum(axes, keepdim=True) / energy.clamp_min(1e-20))
     length = torch.linalg.vector_norm(tangent, dim=axes, keepdim=True)
-    rotated = signal * math.cos(angle) - tangent * (math.sin(angle) * energy.sqrt() / length.clamp_min(1e-20))
+    angle = torch.as_tensor(angle, device=signal.device, dtype=signal.dtype)
+    rotated = signal * angle.cos() - tangent * (angle.sin() * energy.sqrt() / length.clamp_min(1e-20))
     rotated = rotated * (energy.sqrt() / torch.linalg.vector_norm(rotated, dim=axes, keepdim=True).clamp_min(1e-20))
     return torch.where(length > 1e-16, rotated, signal)
 

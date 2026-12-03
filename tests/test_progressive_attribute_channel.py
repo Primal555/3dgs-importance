@@ -19,6 +19,7 @@ from gaussian_jscc.progressive_attribute_channel import (EIGHT_RATES, THREE_RATE
     configure_stage, frozen_digest, state_digest, load_semantic_slot)
 from gaussian_jscc.progressive_attribute_packet import export_packet, receive_packet
 from gaussian_jscc.progressive_attribute_evaluation import decode_cached, assess
+from gaussian_jscc.progressive_render_precoding import RenderShapePrecoding
 from gaussian_jscc.progressive_shape_precoding import ShapePrecoding
 from gaussian_jscc.progressive_attribute_supervision import FIELDS, WEIGHTS, attribute_errors, fit_color_scales, grouped_objective
 from gaussian_jscc.semantic_attribute_codec import PRIVATE_ONLY, fit_loss_scales
@@ -73,6 +74,47 @@ def test_shape_precoding_preserves_wire_prefix_energy_and_paired_noise(tmp_path)
         assert (original/name).read_bytes() == (corrected/name).read_bytes()
     assert not torch.equal(receive_packet(model, original), receive_packet(model, corrected))
     assert all(p.grad is None for p in model.parameters())
+
+
+def test_render_guided_q3_changes_delivered_symbols_using_only_calibration_poses(tmp_path):
+    model, geometry, features, latent, active = fixture(PRIVATE_ONLY, THREE_RATES)
+    model.eval().requires_grad_(False)
+    q, data = 3 * active.long(), torch.cat((features, latent), -1)
+    ids = torch.arange(active.numel()).reshape_as(active).masked_fill(~active, -1)
+    train = [SimpleNamespace(image_name='train_a'), SimpleNamespace(image_name='train_b')]
+    test = SimpleNamespace(image_name='unseen')
+    scene = SimpleNamespace(geometry=geometry, groups=[features], group_ids=[ids],
+                            raw=to_raw(features[active], geometry, model), name='tiny', degree=3,
+                            white_background=False, cameras=train, val_cameras=[], test_cameras=[test])
+
+    def render(raw, camera, degree, white_background):
+        assert camera in train
+        scale = 1. if camera is train[0] else 2.
+        return (scale * raw[:, 4:7] + raw[:, 11:14]).T.unsqueeze(-1)
+
+    adjust = RenderShapePrecoding(model, scene, [data], [q], 10., 1042, steps=4, angle=.01, blocks_per_solve=1)
+    with patch('gaussian_jscc.rendering.render', side_effect=render):
+        adjust.prepare()
+    guide = adjust.guidance
+    assert guide['calibration_views'] == ['train_a', 'train_b']
+    assert guide['calibration_mse'][guide['selected_step']] < guide['calibration_mse'][0]
+    symbols, gains = model.encode(latent, q, 10.)
+    corrected = adjust(data, q, symbols, gains, 10., 0)
+    split = model.prefix_widths[2]
+    assert torch.equal(corrected[..., :split], symbols[..., :split])
+    assert not corrected[~active].any()
+    torch.testing.assert_close(corrected[..., split:].square().sum((1, 2)),
+                               symbols[..., split:].square().sum((1, 2)), rtol=3e-6, atol=1e-7)
+    original, refined = tmp_path/'original', tmp_path/'refined'
+    assert (export_packet(model, scene, [data], [q], 10., 1042, original, noiseless=True)
+            == export_packet(model, scene, [data], [q], 10., 1042, refined, noiseless=True, refine_symbols=adjust))
+    for name in ('xyz.bin', 'metadata.bin', 'scales.bin'):
+        assert (original/name).read_bytes() == (refined/name).read_bytes()
+    assert not torch.equal(receive_packet(model, original), receive_packet(model, refined))
+    assert all(p.grad is None for p in model.parameters())
+    scene.test_cameras = [train[0]]
+    with pytest.raises(ValueError, match='overlap'):
+        adjust.prepare()
 
 
 @pytest.mark.parametrize('arm,rates', [(arm, EIGHT_RATES) for arm in

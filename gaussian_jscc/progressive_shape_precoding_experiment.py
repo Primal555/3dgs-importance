@@ -18,6 +18,7 @@ from .progressive_attribute_packet import export_packet, receive_packet
 from .progressive_attribute_snr_check import endpoint_scene, load_endpoint
 from .progressive_attribute_swap_check import check_archived_views
 from .progressive_receiver_trials import paired_results
+from .progressive_render_precoding import RenderShapePrecoding
 from .progressive_shape_precoding import ShapePrecoding
 from .successive_delivery_packet import SIDE_FILES
 
@@ -60,7 +61,12 @@ def evaluate_scene(run, out, model, plan, settings, identity, spec, config):
     scene = endpoint_scene(spec, plan, model, out)
     cached = cache_scene(model, scene)['batches']
     layouts = layout_for(scene, 3, settings.seed)
-    refiner = ShapePrecoding(model, scene.geometry, **config['solver'])
+    use_render = config.get('objective') == 'render'
+    if use_render:
+        refiner = RenderShapePrecoding(model, scene, cached, layouts, settings.snr, settings.seed+1000,
+                                      **config['solver'])
+    else:
+        refiner = ShapePrecoding(model, scene.geometry, **config['solver'])
     rows = []
     for path, count in [('finite_noiseless', 1), ('awgn', settings.trials)]:
         for trial in range(count):
@@ -72,13 +78,23 @@ def evaluate_scene(run, out, model, plan, settings, identity, spec, config):
                 if trial == 0:
                     control = measure(model, scene, cached, layouts, settings, old, out, None, actual=False)
                     parity = check_archived_views(control['views'], old)
+                preparation = 0.
+                if use_render and refiner.guidance is None:
+                    torch.cuda.synchronize()
+                    start = time.perf_counter()
+                    refiner.prepare()
+                    torch.cuda.synchronize()
+                    preparation = time.perf_counter() - start
                 row = measure(model, scene, cached, layouts, settings, old, out, refiner, actual=True)
+                row['encode_seconds'] += preparation
                 if trial == 0:
                     if control['side_sha256'] != row['side_sha256']:
                         raise ValueError('original and refined packets have different side files')
                     row['control_encode_seconds'] = control['encode_seconds']
                     row['max_control_render_difference_db'] = parity
                 if path == 'finite_noiseless':
+                    if use_render:
+                        row['render_guidance'] = refiner.guidance
                     stats = refiner.statistics
                     points = sum(s['points'] for s in stats)
                     if points != len(scene.raw):
@@ -100,6 +116,8 @@ def evaluate_scene(run, out, model, plan, settings, identity, spec, config):
                   refined_encode_seconds=finite_row['encode_seconds'],
                   control_max_view_error_db={r['path']: r['max_control_render_difference_db']
                                              for r in rows if r['trial'] == 0})
+    if use_render:
+        paired['render_guidance'] = finite_row['render_guidance']
     json_write(out/'paired.json', paired)
 
 
@@ -108,8 +126,12 @@ def main(args):
     if out.is_relative_to(run) or run.is_relative_to(out):
         raise ValueError('use a separate experiment directory')
     model, plan, settings, identity = load_endpoint(run)
-    specs = [s for s in plan['selected_scenes'] if s['name'] in args.scenes]
-    if {s['name'] for s in specs} != set(args.scenes):
+    eligible = [s for s in plan['selected_scenes'] if args.objective != 'render' or s['role'] == 'train']
+    names = args.scenes or [s['name'] for s in eligible]
+    specs = [s for s in eligible if s['name'] in names]
+    if {s['name'] for s in specs} != set(names):
+        if args.objective == 'render':
+            raise ValueError('render-guided encoding requires scenes with disjoint calibration poses')
         raise ValueError('unknown scene for this endpoint')
     config = dict(version='q3_clean_shape_precoding_v1', source_run=str(run), step=plan['total_updates'],
                   control_codec_id=identity, tier=3, scenes=[s['name'] for s in specs], evaluation=vars(settings),
@@ -117,6 +139,10 @@ def main(args):
                   target='current clean semantic log covariance; keep q3 opacity, DC and higher SH near baseline',
                   constraints='unchanged prefix, receiver and side files; equal increment energy per original block',
                   selection='per-block sender loss only; no cameras, photos or delivery noise available to solver')
+    if args.objective == 'render':
+        config.update(version='q3_render_shape_precoding_v1', objective='render',
+                      target='RGB render with clean semantic scales and rotation and other baseline q3 attributes',
+                      selection='32 spaced training poses; select lowest calibration RGB MSE, no photos or delivery noise')
     plan_path = out/'plan.json'
     if out.exists():
         if not plan_path.is_file() or json.loads(plan_path.read_text(encoding='utf8')) != config:
@@ -145,7 +171,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', required=True, type=Path)
     parser.add_argument('--out', required=True, type=Path)
-    parser.add_argument('--scenes', nargs='+', default=['truck', 'playroom', 'drjohnson'])
+    parser.add_argument('--scenes', nargs='+')
+    parser.add_argument('--objective', choices=('attributes', 'render'), default='attributes')
     parser.add_argument('--blocks-per-solve', type=int, default=8)
     parser.add_argument('--gpu-memory-gib', type=float, default=7.)
     main(parser.parse_args())
