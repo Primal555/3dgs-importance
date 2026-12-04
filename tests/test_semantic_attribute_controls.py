@@ -315,3 +315,57 @@ def test_all_four_arms_share_data_schedule_and_emit_compact_review(tmp_path):
         with tarfile.open(tmp_path/'suite/review.tar.gz') as package:
             assert not any(n.endswith('.pt') for n in package.getnames())
             assert 'review_summary.json' in package.getnames()
+
+
+def test_manifest_roles_drive_training_statistics_and_endpoint_tests(tmp_path):
+    with patch('gaussian_jscc.rendering.render', side_effect=synthetic_render), \
+         patch('gaussian_jscc.rendering.load_cameras', side_effect=cameras), \
+         patch.object(entry, 'diagnostic_plots'), patch.object(entry, 'write_plots'):
+        source, old_held = build_fixture(tmp_path)
+        history = entry.read(source/'training.json')
+        truck, playroom = history['selected_scenes']
+        promoted = dict(entry.read(old_held)['scenes'][0], role='train')
+        new_dir = tmp_path/'bicycle'; new_dir.mkdir()
+        write_ply(new_dir/'points.ply', raw_points(57), 3)
+        bicycle = dict(name='bicycle', role='heldout', source=str(new_dir), ply=str(new_dir/'points.ply'))
+        first, second = tmp_path/'first.json', tmp_path/'second.json'
+        json_write(first, dict(scenes=[truck, dict(playroom, role='heldout')]))
+        json_write(second, dict(scenes=[promoted, bicycle]))
+        out = tmp_path/'expanded'
+        args = options(source, old_held, out)
+        args.heldout_manifest = None
+        args.scene_manifests = [str(first), str(second)]
+        entry.main(args, max_updates=3)
+        args.resume = True
+        entry.main(args)
+        plan = entry.read(out/'plan.json')
+        assert plan['fresh_camera_partitions'] == ['drjohnson']
+        assert [s['name'] for s in plan['heldout_scenes']] == ['playroom', 'bicycle']
+        records = entry.read(out/'scene_records.json')
+        assert records['truck']['test_view_names'] == history['scene_records']['truck']['test_view_names']
+        assert records['drjohnson']['train_view_names']
+        assert all(not records[name]['train_view_names'] for name in ('playroom', 'bicycle'))
+        stats = entry.read(out/'attribute_statistics.json')
+        raws = [entry.read_ply(s['ply'])[0] for s in (truck, promoted)]
+        assert stats['mean'] == shared_statistics(raws)[0].tolist()
+        assert stats['loss_scales'] == fit_loss_scales(raws)
+        folder = out/'split128'
+        updates = [json.loads(line)['scene'] for line in (folder/'metrics/loss.jsonl').read_text().splitlines()]
+        assert updates == ['truck', 'drjohnson'] * 2
+        for held in ('playroom', 'bicycle'):
+            assert sorted(p.stem for p in (folder/'evaluation').glob('*_'+held+'.json')) == [
+                '000002_test_'+held, '000004_test_'+held]
+
+
+def test_bounded_source_render_cache_preserves_exact_values_after_eviction():
+    from gaussian_jscc.rendering import RenderReference
+    raw = raw_points(2)
+    a, b = cameras('unused')
+    expected = synthetic_render(raw, a)
+    reference = RenderReference(raw, 3)
+    reference.max_cache_bytes = expected.numel() * expected.element_size()
+    with patch('gaussian_jscc.rendering.render', side_effect=synthetic_render) as renderer:
+        for camera in [a, a, b, a]:
+            torch.testing.assert_close(reference.get(camera, 'cpu'), synthetic_render(raw, camera), rtol=0, atol=0)
+        assert renderer.call_count == 3
+        assert len(reference.cache) == 1 and reference.cached_bytes == reference.max_cache_bytes

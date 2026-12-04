@@ -35,9 +35,11 @@ def parser():
     p.add_argument('--run', required=True, help='existing shared codec run: read scene metadata only')
     p.add_argument('--out', required=True)
     p.add_argument('--manifest', help='explicit replacement scene paths, preserving source identity')
-    p.add_argument('--heldout-manifest', default='configs/multiscene_tandt_db.json')
-    p.add_argument('--scenes', nargs='+', default=['truck', 'playroom'])
-    p.add_argument('--heldout-scene', default='drjohnson')
+    p.add_argument('--scene-manifests', nargs='+',
+                   help='train from scratch on all train roles and test all heldout roles in these manifests')
+    p.add_argument('--heldout-manifest')
+    p.add_argument('--scenes', nargs='+')
+    p.add_argument('--heldout-scene')
     p.add_argument('--arms', nargs='+', choices=TRAINABLE_ARMS, default=list(ARMS))
     p.add_argument('--bootstrap-steps', type=int, default=3000, help='TOTAL updates per arm across training scenes')
     p.add_argument('--render-steps', type=int, default=1000, help='TOTAL updates per arm across training scenes')
@@ -73,6 +75,36 @@ def prepare(args):
     source = read(source_path)
     if Path(args.out).resolve().is_relative_to(Path(args.run).resolve()):
         raise ValueError('use an output outside the source run')
+    lookup = {s['name']: s for s in source['selected_scenes']}
+    if args.scene_manifests:
+        if args.manifest or args.heldout_manifest:
+            raise ValueError('--scene-manifests supplies both training and heldout paths')
+        dataset = [dict(s, prior='none') for path in args.scene_manifests for s in manifest(path)]
+        if len({s['name'] for s in dataset}) != len(dataset):
+            raise ValueError('duplicate scene names across manifests')
+        specs = [s for s in dataset if s['role'] == 'train']
+        heldouts = [s for s in dataset if s['role'] == 'heldout']
+        names = [s['name'] for s in specs]
+        if not heldouts or (args.scenes is not None and args.scenes != names):
+            raise ValueError('scene manifests must define the requested training split and at least one heldout')
+        if args.heldout_scene is not None and args.heldout_scene != heldouts[0]['name']:
+            raise ValueError('the first manifest heldout scene is the primary heldout')
+        args.scenes, args.heldout_scene = names, heldouts[0]['name']
+    else:
+        if args.scenes is None:
+            args.scenes = ['truck', 'playroom']
+        args.heldout_scene = args.heldout_scene or 'drjohnson'
+        args.heldout_manifest = args.heldout_manifest or 'configs/multiscene_tandt_db.json'
+        override = {s['name']: s for s in manifest(args.manifest)} if args.manifest else lookup
+        specs = []
+        for name in args.scenes:
+            if name not in lookup or name not in override or override[name]['role'] != 'train':
+                raise ValueError('source training scene missing: '+name)
+            specs.append(dict(override[name], prior='none'))
+        held_lookup = {s['name']: s for s in manifest(args.heldout_manifest)}
+        heldouts = [dict(held_lookup[args.heldout_scene], prior='none')]
+        if heldouts[0]['role'] != 'heldout':
+            raise ValueError('heldout-role scene required')
     if not args.scenes or len(set(args.scenes)) != len(args.scenes) or len(set(args.arms)) != len(args.arms):
         raise ValueError('unique scene/arm names required')
     if args.heldout_scene in args.scenes:
@@ -93,33 +125,25 @@ def prepare(args):
             setattr(args, key, settings.get(key, default))
     # Scene's legacy meter is never used/reported in this continuous reconstruction study.
     args.net_bits_per_use = 2.
-    lookup = {s['name']: s for s in source['selected_scenes']}
-    override = {s['name']: s for s in manifest(args.manifest)} if args.manifest else lookup
-    specs = []
-    for name in args.scenes:
-        if name not in lookup or name not in override or override[name]['role'] != 'train':
-            raise ValueError('source training scene missing: '+name)
-        specs.append(dict(override[name], prior='none'))
-    held_lookup = {s['name']: s for s in manifest(args.heldout_manifest)}
-    held = dict(held_lookup[args.heldout_scene], prior='none')
-    if held['role'] != 'heldout':
-        raise ValueError('heldout-role scene required')
-    for spec in specs+[held]:
+    for spec in specs+heldouts:
         for key in ('ply', 'source'):
             if not Path(spec[key]).exists():
                 raise FileNotFoundError(f'{spec["name"]}: {spec[key]}')
     for key in ('ply', 'source'):
-        if len({str(Path(s[key]).resolve()).casefold() for s in specs+[held]}) != len(specs)+1:
+        if len({str(Path(s[key]).resolve()).casefold() for s in specs+heldouts}) != len(specs)+len(heldouts):
             raise ValueError('training/heldout paths overlap')
     records = source.get('scene_records', {})
     if not records and 'scene' in source and len(lookup) == 1:
         records = {next(iter(lookup)): source['scene']}
-    splits = {s['name']: refinement_split(records[s['name']], args.validation_views, args.views_per_step)
-              for s in specs}
+    # Only inherit training partitions from scenes that supplied source training updates.
+    # A newly promoted scene gets a fresh partition from its registered training cameras.
+    inherit = [s['name'] for s in specs if s['name'] in lookup]
+    splits = {name: refinement_split(records[name], args.validation_views, args.views_per_step)
+              for name in inherit}
     # Preserve recorded test cameras exactly, including scenes with fewer than
     # the requested maximum (Playroom has 29). Never repeat cameras to make 32.
-    if any(not records[s['name']]['test_view_names'] or
-           len(records[s['name']]['test_view_names']) > args.test_views for s in specs):
+    if any(not records[name]['test_view_names'] or
+           len(records[name]['test_view_names']) > args.test_views for name in inherit):
         raise ValueError('--test-views must cover all recorded source test cameras')
     cfg = make_config(128, args.hidden, cfg_source.get('block_size', 256))
     for key in ('context_centers', 'context_neighbors', 'context_radii', 'morton_bits'):
@@ -127,8 +151,9 @@ def prepare(args):
             setattr(cfg, key, cfg_source[key])
     cfg.__post_init__()
     options = {k: v for k, v in vars(args).items()
-               if k not in ('resume', 'dry_run', 'out', 'device', 'net_bits_per_use')}
-    plan = dict(version=FAMILY, settings=options, selected_scenes=specs, heldout_scene=held,
+               if k not in ('resume', 'dry_run', 'out', 'device', 'net_bits_per_use')
+               and (k != 'scene_manifests' or args.scene_manifests)}
+    plan = dict(version=FAMILY, settings=options, selected_scenes=specs, heldout_scene=heldouts[0],
         source_metadata_sha256=hashlib.sha256(source_path.read_bytes()).hexdigest(),
         config_template=cfg.to_dict(), camera_splits=splits,
         budgets=dict(bootstrap_total=args.bootstrap_steps, render_total=args.render_steps,
@@ -146,7 +171,10 @@ def prepare(args):
         communication_cost=None, cost_scope='semantic-only experiment; no channel use or digital delivery measured',
         metric_protocol=image_metric_protocol(args.lpips),
         capacity_control='same hidden width/context config; parameter counts reported, not parameter matched')
-    return cfg, specs, held, records, json.loads(json.dumps(plan))
+    if args.scene_manifests:
+        plan['heldout_scenes'] = heldouts
+        plan['fresh_camera_partitions'] = [s['name'] for s in specs if s['name'] not in splits]
+    return cfg, specs, heldouts, records, json.loads(json.dumps(plan))
 
 
 def save_checkpoint(path, model, optimizer, progress, records, plan):
@@ -217,7 +245,7 @@ def review(out):
 
 
 def main(args, max_updates=None):
-    cfg, specs, held, source_records, plan = prepare(args)
+    cfg, specs, heldouts, source_records, plan = prepare(args)
     if args.dry_run:
         print(json.dumps(plan, indent=2)); return plan
     out = Path(args.out).resolve()
@@ -236,16 +264,34 @@ def main(args, max_updates=None):
     json_write(out/'attribute_statistics.json', dict(mean=mean.tolist(), std=std.tolist(), loss_scales=scales))
     template = SemanticAttributeCodec('shared128', cfg).to(device)
     template.attr_mean.copy_(mean.to(device)); template.attr_std.copy_(std.to(device))
-    scenes = [make_refinement_scene(spec, raw, degree, template, args, out,
-        dict(source_records[spec['name']], blocks_per_batch=args.blocks_per_batch),
-        plan['camera_splits'][spec['name']])
-        for spec, (raw, degree) in zip(specs, raws)]
-    del raws
-    raw, degree = read_ply(held['ply'])
-    held_scene = make_scene(held, raw, degree, template, args, out)
-    del raw, template
-    records = {s.name: s.record for s in scenes+[held_scene]}
-    if len({s.fingerprint for s in scenes+[held_scene]}) != len(scenes)+1:
+    scenes, held_scenes = [], []
+    for index, spec in enumerate(specs+heldouts):
+        training = index < len(specs)
+        if training:
+            raw, degree = raws[index]
+            raws[index] = None
+        else:
+            raw, degree = read_ply(spec['ply'])
+        name = spec['name']
+        if name in plan['camera_splits']:
+            scene = make_refinement_scene(spec, raw, degree, template, args, out,
+                dict(source_records[name], blocks_per_batch=args.blocks_per_batch),
+                plan['camera_splits'][name])
+        else:
+            scene = make_scene(spec, raw, degree, template, args, out)
+        del raw
+        if args.scene_manifests:
+            # Training uses source PLY renders and camera positions. Only validation
+            # and test need decoded photos after their fingerprints have been recorded.
+            for camera in scene.cameras:
+                del camera.original_image
+            scene.reference.max_cache_bytes = 768 * 2**20
+            print(f'Loaded {name} ({spec["role"]}): {len(scene.raw)} Gaussians, '
+                  f'{len(scene.cameras)}/{len(scene.val_cameras)}/{len(scene.test_cameras)} cameras', flush=True)
+        (scenes if training else held_scenes).append(scene)
+    del template, raws
+    records = {s.name: s.record for s in scenes+held_scenes}
+    if len({s.fingerprint for s in scenes+held_scenes}) != len(scenes)+len(held_scenes):
         raise ValueError('scene PLY content aliases')
     json_write(out/'scene_records.json', records)
     # LPIPS loads once and never participates in training gradients.
@@ -298,7 +344,7 @@ def main(args, max_updates=None):
             if key in progress['evaluated']:
                 return
             with preserved_rng(device):
-                for scope, candidates in [('validation', scenes), ('test', scenes+[held_scene])]:
+                for scope, candidates in [('validation', scenes), ('test', scenes+held_scenes)]:
                     if scope == 'test' and endpoint not in ('bootstrap_end', 'final'):
                         continue
                     for scene in candidates:
@@ -380,6 +426,7 @@ def main(args, max_updates=None):
         json_write(folder/'complete.json', dict(status='complete', arm=arm, step=total,
             selection='fixed_final', initialized_from_source_weights=False,
             training_scenes=args.scenes, heldout_scene=args.heldout_scene,
+            **({'heldout_scenes': [s.name for s in held_scenes]} if args.scene_manifests else {}),
             view_coverage={k: c.coverage() for k, c in cycles.items()}))
         del model, optimizer
         review(out)

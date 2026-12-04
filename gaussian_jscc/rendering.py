@@ -1,5 +1,6 @@
 """Differentiable rendering adapter; imported only for CUDA image training/evaluation."""
 
+from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 import math
@@ -19,17 +20,29 @@ class RenderReference:
             raise ValueError("unknown rendering target")
         self.raw = raw.detach().cpu()
         self.degree, self.white_background, self.target = degree, white_background, target
-        self.cache = {}
+        self.cache = OrderedDict()
+        self.max_cache_bytes = None
+        self.cached_bytes = 0
 
     @torch.no_grad()
     def get(self, camera, device):
         if self.target == "images":
             return camera.original_image[:3].detach().to(device)
         key = id(camera)
-        if key not in self.cache:
-            self.cache[key] = render(self.raw.to(device), camera, self.degree,
-                                     self.white_background).detach().cpu()
-        return self.cache[key].to(device)
+        image = self.cache.get(key)
+        if image is not None:
+            if self.max_cache_bytes is not None:
+                self.cache.move_to_end(key)
+            return image.to(device)
+        image = render(self.raw.to(device), camera, self.degree, self.white_background).detach().cpu()
+        size = image.numel() * image.element_size()
+        if self.max_cache_bytes is None or size <= self.max_cache_bytes:
+            while self.max_cache_bytes is not None and self.cached_bytes + size > self.max_cache_bytes:
+                _, oldest = self.cache.popitem(last=False)
+                self.cached_bytes -= oldest.numel() * oldest.element_size()
+            self.cache[key] = image
+            self.cached_bytes += size
+        return image.to(device)
 
 
 HYBRID_VARIANT_DEFINITIONS = {

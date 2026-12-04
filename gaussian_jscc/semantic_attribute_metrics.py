@@ -77,6 +77,7 @@ def evaluate(model, scene, cameras, perceptual, out, *, interventions=False, ima
     delivered = torch.cat((decoded[:, :3], scene.raw[:, 3:]), -1)
     if not hasattr(scene, '_semantic_xyz_reference'):
         scene._semantic_xyz_reference = RenderReference(delivered, scene.degree, scene.white_background, 'source')
+        scene._semantic_xyz_reference.max_cache_bytes = getattr(scene.reference, 'max_cache_bytes', None)
         scene._semantic_reference_metrics = {}
     elif not torch.equal(scene._semantic_xyz_reference.raw, delivered):
         raise RuntimeError('delivered XYZ/reference attributes changed between arms')
