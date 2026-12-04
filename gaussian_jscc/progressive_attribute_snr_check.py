@@ -53,10 +53,11 @@ def load_endpoint(run):
     return model, plan, settings, identity
 
 
-def endpoint_scene(scene_spec, plan, model, out):
+def endpoint_scene(scene_spec, plan, model, out, *, stream_images=False):
     old = plan['scene_records'][scene_spec['name']]
     scene_args = argparse.Namespace(**old, validation_views=len(old['validation_view_names']),
-                                    test_views=len(old['test_view_names']), net_bits_per_use=2.)
+                                    test_views=len(old['test_view_names']), net_bits_per_use=2.,
+                                    stream_camera_images=stream_images)
     return make_scene(scene_spec, *read_ply(scene_spec['ply']), model, scene_args, out, old=old)
 
 

@@ -18,8 +18,10 @@ from .successive_channel import ChannelMapping, normalize_segment
 
 EIGHT_RATES = tuple(range(0, 65, 8))
 THREE_RATES = (0, 8, 24, 48)
+EXTENDED_RATES = (*THREE_RATES, 56)
 EIGHT_FAMILY = 'progressive_attribute_eight_v1'
 THREE_FAMILY = 'progressive_attribute_three_v1'
+EXTENDED_FAMILY = 'progressive_attribute_three_plus8_v1'
 Q2_PROXY_SEED = 0x512A0000
 
 
@@ -36,7 +38,7 @@ class LayerConfig:
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
-        if (self.rates not in (EIGHT_RATES, THREE_RATES) or
+        if (self.rates not in (EIGHT_RATES, THREE_RATES, EXTENDED_RATES) or
                 any(type(x) is not int or x < 1 for x in (self.hidden, self.neighbor_hidden, self.neighbors)) or
                 not math.isfinite(self.power_floor) or self.power_floor <= 0 or
                 type(self.neighbor_mixed_only) is not bool or
@@ -66,6 +68,8 @@ class LayerConfig:
 
     @property
     def family(self):
+        if self.rates == EXTENDED_RATES:
+            return EXTENDED_FAMILY
         return EIGHT_FAMILY if self.rates == EIGHT_RATES else THREE_FAMILY
 
 

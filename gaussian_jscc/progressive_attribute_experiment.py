@@ -253,9 +253,12 @@ def prepare(args):
 
 
 @torch.no_grad()
-def cache_scene(model, scene, *, local_response=False):
+def cache_scene(model, scene, *, local_response=False, response_teacher=None):
     device = next(model.parameters()).device
     model.eval(); model.set_scene_geometry(scene.geometry)
+    if response_teacher is not None:
+        response_teacher.set_scene_geometry(scene.geometry)
+    response_decoder = model.semantic if response_teacher is None else response_teacher
     batches, blocks, training_batches = [], [], []
     for f, ids in zip(scene.groups, scene.group_ids):
         f, active = f.to(device), (ids >= 0).to(device)
@@ -263,7 +266,7 @@ def cache_scene(model, scene, *, local_response=False):
         parts = [f, y]
         if local_response:
             side = delivered_positions(f[..., :3], active.long(), model.cfg)
-            parts.append(model.semantic.decode(y, active, side))
+            parts.append(response_decoder.decode(y, active, side))
         data = torch.cat(parts, -1).cpu()
         training_batches.append(data)
         # The evaluator and packet exporter consume exactly features + clean latent.

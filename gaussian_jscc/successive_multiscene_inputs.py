@@ -73,7 +73,8 @@ def make_scene(spec,raw,degree,model,args,out,*,old=None):
     s=Scene(spec,raw,degree,model,args,Path(out),with_mask=False,cameras=False)
     s.white_background=args.white_background;s.views_per_step=args.views_per_step
     s.net_bits_per_use=args.net_bits_per_use;s.channel_trained=True
-    camera_options = {'stream_images': True} if getattr(args, 'scene_manifests', None) else {}
+    stream_images = getattr(args, 'scene_manifests', None) or getattr(args, 'stream_camera_images', False)
+    camera_options = {'stream_images': True} if stream_images else {}
     if spec['role']=='train':
         cameras=load_cameras(spec['source'],args.resolution,args.white_background,args.images,'train',**camera_options)
         names=[str(c.image_name) for c in cameras]

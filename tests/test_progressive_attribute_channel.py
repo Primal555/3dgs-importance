@@ -44,6 +44,41 @@ def fixture(arm='split128', rates=EIGHT_RATES):
     return model, geometry, f, y, active
 
 
+def test_extra_eight_symbols_freeze_prefix_and_use_real_wire_budget(tmp_path):
+    from dataclasses import replace
+    from gaussian_jscc.progressive_rate_extension import check_prefix, extend_codec
+    base, geometry, features, latent, active = fixture(PRIVATE_ONLY, THREE_RATES)
+    base.layer_config = replace(base.layer_config, neighbor_mixed_only=True)
+    base.neighbor_enabled.fill_(True)
+    model = extend_codec(base)
+    optimizer = configure_stage(model, 4, .001)
+    frozen = frozen_digest(model)
+    ids = torch.arange(active.numel()).reshape_as(active).masked_fill(~active, -1)
+    scene = SimpleNamespace(geometry=geometry, groups=[features], group_ids=[ids],
+                            raw=to_raw(features[active], geometry, model), name='tiny')
+    cache = [torch.cat((features, latent), -1)]
+    settings = SimpleNamespace(snr=10., seed=42)
+    check_prefix(base, model, scene, cache, settings)
+    q48, q56 = active.long()*3, active.long()*4
+    for step in range(2):
+        optimizer.zero_grad(set_to_none=True)
+        _, y, _ = model.forward_cached(features, latent, q56, 10.)
+        (y[active]-latent[active]).square().mean().backward()
+        optimizer.step()
+    assert frozen_digest(model) == frozen
+    check_prefix(base, model, scene, cache, settings)
+    results = []
+    for rate, q in [(48, q48), (56, q56)]:
+        folder = tmp_path/str(rate)
+        measured, _ = export_packet(model, scene, cache, [q], 10., 1042, folder)
+        assert measured['payload_complex_symbols'] == rate*int(active.sum())
+        raw, _ = decode_cached(model, scene, cache, [q], 10., 1042)
+        torch.testing.assert_close(receive_packet(model, folder), raw, atol=0, rtol=0)
+        results.append(measured)
+    assert results[0]['xyz_bytes'] == results[1]['xyz_bytes']
+    assert results[1]['scale_stream_bytes'] - results[0]['scale_stream_bytes'] == 2*len(ids)
+
+
 def test_shape_supervision_integral_visibility_and_render_gradient():
     from gaussian_jscc.render_objective import MultiViewRenderTask
     from gaussian_jscc.rendering import RenderReference
