@@ -165,7 +165,7 @@ def synthetic_render(raw, camera, *args, **kwargs):
     return color[:, None, None].expand(3, 12, 12)
 
 
-def cameras(source, resolution=2, white_background=False, images='images', split='test'):
+def cameras(source, resolution=2, white_background=False, images='images', split='test', *, stream_images=False):
     count = 6 if split == 'train' else 2
     return [SimpleNamespace(image_name=f'{split}_{i}', camera_center=torch.tensor([3.+i, 4., 5.]),
         original_image=torch.full((3, 12, 12), .5), bias=.01*i,
@@ -369,3 +369,29 @@ def test_bounded_source_render_cache_preserves_exact_values_after_eviction():
             torch.testing.assert_close(reference.get(camera, 'cpu'), synthetic_render(raw, camera), rtol=0, atol=0)
         assert renderer.call_count == 3
         assert len(reference.cache) == 1 and reference.cached_bytes == reference.max_cache_bytes
+
+
+def test_streamed_camera_loading_preserves_order_and_closes_each_photo(tmp_path, monkeypatch):
+    import sys
+    from PIL import Image
+    from gaussian_jscc.rendering import load_cameras
+    (tmp_path/'sparse').mkdir()
+    opened = []
+
+    def dataset(*args):
+        infos = [SimpleNamespace(image=Image.new('RGB', (2, 1), color=(i, 0, 0))) for i in (18, 83)]
+        opened.extend(infos)
+        return SimpleNamespace(train_cameras=infos, test_cameras=[])
+
+    def load_one(options, index, info, scale):
+        if index:
+            with pytest.raises(ValueError, match='closed'):
+                opened[index-1].image.getpixel((0, 0))
+        return index, info.image.getpixel((0, 0))
+
+    monkeypatch.setitem(sys.modules, 'scene.dataset_readers', SimpleNamespace(sceneLoadTypeCallbacks={'Colmap': dataset}))
+    monkeypatch.setitem(sys.modules, 'utils.camera_utils', SimpleNamespace(loadCam=load_one, cameraList_from_camInfos=None))
+    result = load_cameras(tmp_path, split='train', stream_images=True)
+    assert result == [(0, (18, 0, 0)), (1, (83, 0, 0))]
+    with pytest.raises(ValueError, match='closed'):
+        opened[-1].image.getpixel((0, 0))

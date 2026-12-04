@@ -73,8 +73,9 @@ def make_scene(spec,raw,degree,model,args,out,*,old=None):
     s=Scene(spec,raw,degree,model,args,Path(out),with_mask=False,cameras=False)
     s.white_background=args.white_background;s.views_per_step=args.views_per_step
     s.net_bits_per_use=args.net_bits_per_use;s.channel_trained=True
+    camera_options = {'stream_images': True} if getattr(args, 'scene_manifests', None) else {}
     if spec['role']=='train':
-        cameras=load_cameras(spec['source'],args.resolution,args.white_background,args.images,'train')
+        cameras=load_cameras(spec['source'],args.resolution,args.white_background,args.images,'train',**camera_options)
         names=[str(c.image_name) for c in cameras]
         if len(names)!=len(set(names)):raise ValueError('duplicate training/validation cameras')
         if old is not None:
@@ -86,7 +87,7 @@ def make_scene(spec,raw,degree,model,args,out,*,old=None):
     else:
         # A heldout scene never loads training cameras or supplies a task.
         s.cameras=[];s.val_cameras=[]
-    cameras=load_cameras(spec['source'],args.resolution,args.white_background,args.images,'test')
+    cameras=load_cameras(spec['source'],args.resolution,args.white_background,args.images,'test',**camera_options)
     names=[str(c.image_name) for c in cameras]
     if len(names)!=len(set(names)) or set(names)&{str(c.image_name) for c in s.cameras+s.val_cameras}:
         raise ValueError('test cameras overlap or contain duplicate names')
