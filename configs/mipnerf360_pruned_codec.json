@@ -1,0 +1,14 @@
+{
+  "root": "..",
+  "scenes": [
+    {"name": "garden", "role": "train", "source": "data/mipnerf360/garden", "ply": "output/successive_mip360_gpu1_20261023_142948/preprocessing/pass_000/garden/point_cloud/iteration_35000/point_cloud.ply"},
+    {"name": "stump", "role": "train", "source": "data/mipnerf360/stump", "ply": "output/successive_mip360_gpu1_20261023_142948/preprocessing/pass_000/stump/point_cloud/iteration_35000/point_cloud.ply"},
+    {"name": "bonsai", "role": "train", "source": "data/mipnerf360/bonsai", "ply": "output/successive_mip360_gpu1_20261023_142948/preprocessing/pass_000/bonsai/point_cloud/iteration_35000/point_cloud.ply"},
+    {"name": "counter", "role": "train", "source": "data/mipnerf360/counter", "ply": "output/successive_mip360_gpu1_20261023_142948/preprocessing/pass_000/counter/point_cloud/iteration_35000/point_cloud.ply"},
+    {"name": "kitchen", "role": "train", "source": "data/mipnerf360/kitchen", "ply": "output/successive_mip360_gpu1_20261023_142948/preprocessing/pass_000/kitchen/point_cloud/iteration_35000/point_cloud.ply"},
+    {"name": "room", "role": "train", "source": "data/mipnerf360/room", "ply": "output/successive_mip360_gpu1_20261023_142948/preprocessing/pass_000/room/point_cloud/iteration_35000/point_cloud.ply"},
+    {"name": "flowers", "role": "heldout", "source": "data/mipnerf360/flowers", "ply": "output/successive_mip360_gpu1_20261023_142948/preprocessing/pass_000/flowers/point_cloud/iteration_35000/point_cloud.ply"},
+    {"name": "treehill", "role": "heldout", "source": "data/mipnerf360/treehill", "ply": "output/successive_mip360_gpu1_20261023_142948/preprocessing/pass_000/treehill/point_cloud/iteration_35000/point_cloud.ply"},
+    {"name": "bicycle", "role": "heldout", "source": "data/mipnerf360/bicycle", "ply": "output/successive_mip360_gpu1_20261023_142948/preprocessing/pass_000/bicycle/point_cloud/iteration_35000/point_cloud.ply"}
+  ]
+}
