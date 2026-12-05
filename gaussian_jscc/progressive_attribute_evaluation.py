@@ -214,10 +214,11 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                             row['attribute_errors'] = measured_attrs
                         json_write(result, row)
                         del raw
-                if paired_reconstruction and path == 'finite_noiseless':
-                    finite_raw, _ = decode_cached(model, scene, cached, layouts, args.snr, seed,
-                        noiseless=True, condition_snr=condition_snr, q2_proxies=q2_proxies)
-                rows.append(row); continue
+                    if paired_reconstruction and path == 'finite_noiseless':
+                        finite_raw, _ = decode_cached(model, scene, cached, layouts, args.snr, seed,
+                            noiseless=True, condition_snr=condition_snr, q2_proxies=q2_proxies)
+                    rows.append(row)
+                    continue
                 if previous:
                     old = previous[path, trial]
                     measured = dict(old['packet_measured'], metadata_bytes=len(metadata))

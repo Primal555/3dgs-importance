@@ -109,6 +109,17 @@ def test_single_rate_initializes_as_clean_and_learns_over_the_same_wire(tmp_path
         assert measured['payload_complex_symbols'] == 48*int(active.sum())
         raw, _ = decode_cached(model, scene, cache['batches'], [q], 10., 1042, noiseless=noiseless)
         torch.testing.assert_close(receive_packet(model, folder), raw, atol=0, rtol=0)
+    scene.val_cameras = cameras('tiny')[:1]
+    settings.trials = 1
+    settings.grouped_attribute_supervision = False
+    with patch('gaussian_jscc.rendering.render', side_effect=synthetic_render):
+        calibrated = assess(model, scene, cache['batches'], settings, tmp_path/'assessment',
+                            scope='validation', layers=(1,), paired_reconstruction=True)
+        assert calibrated[0]['versus_clean_mse'] == calibrated[0]['source_mse']
+        assert calibrated[1]['versus_clean_mse'] == calibrated[1]['source_mse']
+        assert calibrated[1]['versus_finite_mse'] > 0
+        assert assess(model, scene, cache['batches'], settings, tmp_path/'assessment',
+                      scope='validation', layers=(1,), paired_reconstruction=True) == calibrated
 
 
 def test_shape_supervision_integral_visibility_and_render_gradient():
