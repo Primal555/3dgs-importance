@@ -84,11 +84,15 @@ class PerceptualImageObjective(torch.nn.Module):
 
 class PerceptualMultiViewRenderTask(MultiViewRenderTask):
     """Retain the existing streamed replay VJP, including one view at a time."""
-    def __init__(self, cameras, reference, degree, white_background, objective, *, photo_rgb_weight=0.):
+    def __init__(self, cameras, reference, degree, white_background, objective, *, photo_rgb_weight=0.,
+                 anchor_reference=None, anchor_weight=0.):
         super().__init__(cameras, reference, degree, white_background)
         if not 0 <= photo_rgb_weight <= 1:
             raise ValueError('photo RGB weight must be in [0,1]')
         self.photo_rgb_weight = photo_rgb_weight
+        if not math.isfinite(anchor_weight) or anchor_weight < 0 or bool(anchor_weight) != (anchor_reference is not None):
+            raise ValueError('positive anchor weight and reference must be supplied together')
+        self.anchor_reference, self.anchor_weight = anchor_reference, anchor_weight
         self.objective = objective
         self.components = []
 
@@ -107,6 +111,12 @@ class PerceptualMultiViewRenderTask(MultiViewRenderTask):
                 rgb = (1-self.photo_rgb_weight)*source_mse + self.photo_rgb_weight*photo_mse
                 loss = rgb + terms['image_aux_weighted']
                 terms.update(image_mse=rgb, image_source_mse=source_mse, image_photo_mse=photo_mse)
+            if self.anchor_reference is not None:
+                clean = self.anchor_reference.get(camera, scene.device)
+                clean_mse = image_distortion(image, clean)
+                weighted = self.anchor_weight * clean_mse
+                loss = loss + weighted
+                terms.update(noisy_anchor_rgb_mse=clean_mse, weighted_noisy_anchor_loss=weighted)
             self.components.append({key:float(value.detach()) for key,value in terms.items()})
             yield loss
 

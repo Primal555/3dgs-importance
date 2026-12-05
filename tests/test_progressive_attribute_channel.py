@@ -99,6 +99,57 @@ def test_finite_anchor_accumulates_weighted_render_gradient_without_drawing_nois
     torch.testing.assert_close(q3_gradient(model), expected*3, rtol=2e-5, atol=1e-8)
 
 
+def test_q3_noisy_anchor_uses_same_packet_and_only_updates_channel_decoder():
+    from gaussian_jscc.progressive_attribute_joint import update
+    from gaussian_jscc.progressive_q3_receiver_anchor import receiver_adam_state
+    from gaussian_jscc.progressive_receiver_trials import trainable_parameters
+
+    model, geometry, features, latent, active = fixture(PRIVATE_ONLY, THREE_RATES)
+    original = configure_stage(model, 3, 1e-4)
+    for i, parameter in enumerate(original.param_groups[0]['params'], 1):
+        parameter.grad = torch.full_like(parameter, float(i))
+    original.step()
+    archived = receiver_adam_state(original.state_dict(), model)
+    optimizer = trainable_parameters(model, 3, 1e-4, receiver_only=True)
+    optimizer.load_state_dict(archived)
+    assert [name for name, p in model.named_parameters() if p.requires_grad] == [
+        name for name, _ in model.named_parameters() if name.startswith('decoders.2.')]
+    for parameter in model.decoders[2].parameters():
+        torch.testing.assert_close(optimizer.state[parameter]['exp_avg'], original.state[parameter]['exp_avg'])
+    frozen = frozen_digest(model)
+    ids = torch.arange(active.numel()).reshape_as(active).masked_fill(~active, -1)
+    raw = to_raw(features[active], geometry, model)
+    window = cameras('tiny')
+    scene = SimpleNamespace(geometry=geometry, groups=[features], group_ids=[ids], raw=raw,
+                            cameras=window, reference=Reference(raw), degree=3, white_background=False)
+    settings = SimpleNamespace(snr=10., seed=42)
+    teacher_raw = raw.clone()
+    teacher_raw[:, 11:14] += 0.1
+    teacher = Reference(teacher_raw)
+    weights = dict(latent_weight=1., ssim_weight=1/3)
+    q = 3 * active.long()
+    with torch.no_grad():
+        packet = model.encode(latent, q, settings.snr)
+    before = torch.get_rng_state()
+    with patch('gaussian_jscc.rendering.render', side_effect=synthetic_render):
+        control, base = update(model, scene, 3, 1, window, settings, render_weights=weights,
+                               frozen_inputs=[(latent, None)])
+        after = torch.get_rng_state()
+        optimizer.zero_grad(set_to_none=True)
+        torch.set_rng_state(before)
+        treatment, changed = update(model, scene, 3, 1, window, settings, render_weights=weights,
+                                    frozen_inputs=[(latent, None)], noisy_anchor=teacher, noisy_anchor_weight=.3)
+    assert torch.equal(torch.get_rng_state(), after)
+    assert treatment-control == pytest.approx(.3*changed['noisy_anchor_rgb_mse'], abs=1e-6)
+    assert changed['latent_loss'] == base['latent_loss']
+    assert all(p.grad is None for p in model.parameters() if not p.requires_grad)
+    optimizer.step()
+    assert frozen_digest(model) == frozen
+    with torch.no_grad():
+        for expected, actual in zip(packet, model.encode(latent, q, settings.snr), strict=True):
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 def test_extra_eight_symbols_freeze_prefix_and_use_real_wire_budget(tmp_path):
     from dataclasses import replace
     from gaussian_jscc.progressive_rate_extension import check_prefix, extend_codec

@@ -297,9 +297,11 @@ def validation_batches(model, scene, frozen_inputs=None):
 
 def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervision=None, teacher=None,
            render_weights=None, response_weight=0., response_seed=None, clean_photo=False, frozen_inputs=None,
-           q2_proxies=None, photo_rgb_weight=0.):
+           q2_proxies=None, photo_rgb_weight=0., noisy_anchor=None, noisy_anchor_weight=0.):
     if photo_rgb_weight and not render_weights:
         raise ValueError('photo RGB weighting requires a channel render objective')
+    if noisy_anchor is not None and (path != 'awgn' or not render_weights):
+        raise ValueError('noisy anchor requires the AWGN perceptual objective')
     model.set_scene_geometry(scene.geometry)
     if teacher is not None:
         teacher.set_scene_geometry(scene.geometry)
@@ -308,7 +310,8 @@ def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervi
         device = next(model.parameters()).device
         objective = PerceptualImageObjective('mse_ssim', render_weights['ssim_weight'], device)
         task = PerceptualMultiViewRenderTask(cameras, scene.reference, scene.degree, scene.white_background,
-                                             objective, photo_rgb_weight=photo_rgb_weight)
+                                             objective, photo_rgb_weight=photo_rgb_weight,
+                                             anchor_reference=noisy_anchor, anchor_weight=noisy_anchor_weight)
         centers = torch.stack([camera.camera_center for camera in scene.cameras]).to(device)
     else:
         task = MultiViewRenderTask(cameras, scene.reference, scene.degree, scene.white_background)
@@ -383,6 +386,8 @@ def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervi
         metrics.update({key: task.stats[key] for key in ('image_mse', 'image_ssim_loss', 'image_aux_weighted')})
         if photo_rgb_weight:
             metrics.update({key: task.stats[key] for key in ('image_source_mse', 'image_photo_mse')})
+        if noisy_anchor is not None:
+            metrics.update({key: task.stats[key] for key in ('noisy_anchor_rgb_mse', 'weighted_noisy_anchor_loss')})
     metrics['latent_target_power'] = metrics.pop('target_power_loss')
     metrics['latent_nmse'] = metrics['latent_loss']/max(metrics['latent_target_power'], 1e-12)
     return float(loss), metrics

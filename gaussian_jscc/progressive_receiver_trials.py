@@ -25,11 +25,13 @@ from .progressive_attribute_snr_check import endpoint_scene, load_endpoint
 from .progressive_photo_transfer import read, stage
 from .progressive_q2_proxy import archived_updates, receiver_offsets
 from .progressive_q3_finite_anchor import calibrate, clean_target, finite_update, monitor, q3_gradient
+from .progressive_q3_receiver_anchor import calibrate as calibrate_noisy, receiver_adam_state
 from .render_objective import image_distortion
 from .render_validation import append_json
 
 
-ARMS = ('q3_photo', 'q3_finite_anchor', 'q1_pointwise', 'q1_spatial')
+Q3_RECEIVER_ARMS = ('q3_rx_control', 'q3_rx_noisy_anchor')
+ARMS = ('q3_photo', 'q3_finite_anchor', 'q1_pointwise', 'q1_spatial', *Q3_RECEIVER_ARMS)
 
 
 def checkpoint(run, label):
@@ -47,9 +49,13 @@ def q1_model(base, mode, seed):
     return model.eval()
 
 
-def trainable_parameters(model, tier, lr):
+def trainable_parameters(model, tier, lr, *, receiver_only=False):
     if tier == 3:
-        return configure_stage(model, tier, lr)
+        optimizer = configure_stage(model, tier, lr)
+        if receiver_only:
+            model.encoders[2].requires_grad_(False)
+            return torch.optim.Adam(model.decoders[2].parameters(), lr=lr)
+        return optimizer
     model.requires_grad_(False)
     model.q1_receiver.requires_grad_(True)
     return torch.optim.Adam(model.q1_receiver.parameters(), lr=lr)
@@ -90,7 +96,11 @@ def prepare(run, arm):
         model = q1_model(model, arm.removeprefix('q1_'), settings.seed)
         lr, adam_state = 1e-4, None
         description = 'uniform q1 receiver correction only'
-    trainable_parameters(model, tier, lr)
+    receiver_only = arm in Q3_RECEIVER_ARMS
+    if receiver_only:
+        adam_state = receiver_adam_state(adam_state, model)
+        description = 'q3 channel decoder only'
+    trainable_parameters(model, tier, lr, receiver_only=receiver_only)
     specs = [s for s in parent['selected_scenes'] if s['role'] == 'train']
     history = archived_updates(run, phase, settings, specs, tier=tier)
     schedule = [(r['reference_update'], r['scene'], r['views']) for r in history]
@@ -113,6 +123,14 @@ def prepare(run, arm):
             objective='mean per-camera RGB MSE on the finite-noiseless q3 received packet',
             codeword='same deterministic transmission as original AWGN update, no optimizer step between branches',
             gradient_norm_ratio=0.25, calibration_windows=4, monitor_step=125)
+    if receiver_only:
+        if model.layer_config.q2_proxy_samples:
+            raise ValueError('receiver pair requires the original deterministic sender')
+        plan['receiver_only'] = dict(adam='inherited q3 decoder moments', monitor_step=125)
+        if arm == Q3_RECEIVER_ARMS[1]:
+            plan['noisy_anchor'] = dict(target='frozen start semantic decoder RGB with delivered XYZ',
+                objective='mean per-camera RGB MSE on the existing AWGN reconstruction',
+                gradient_norm_ratio=0.25, calibration_windows=4)
     return (model, adam_state, parent, json.loads(json.dumps(plan)), history, start['progress']['noise_states'][phase['lane']],
             end['rng'])
 
@@ -156,9 +174,10 @@ def paired_results(rows, archive, plan, name, names):
 def evaluate(run, out, model, parent, plan, settings, device):
     model.eval().requires_grad_(False)
     perceptual = LPIPSEvaluator(device) if settings.lpips else None
-    paired_clean = 'finite_anchor' in plan
+    finite_trial = 'finite_anchor' in plan
+    paired_clean = finite_trial or 'receiver_only' in plan
     control = None
-    if paired_clean:
+    if finite_trial:
         control, _, _, _ = load_endpoint(run)
         control.to(device).eval().requires_grad_(False)
     for spec in parent['selected_scenes']:
@@ -171,7 +190,7 @@ def evaluate(run, out, model, parent, plan, settings, device):
         rows = assess(model, scene, cached, settings, out/'evaluation/test'/name, scope='test',
                       layers=(plan['tier'],), actual=True, perceptual=perceptual, paired_reconstruction=paired_clean)
         result = paired_results(rows, archive, plan, name, scene.record['test_view_names'])
-        if paired_clean:
+        if finite_trial:
             layout = layout_for(scene, 3, settings.seed, layers=3)
             seed = settings.seed+1000
             clean, _ = decode_cached(control, scene, cached, layout, settings.snr, seed, clean=True)
@@ -201,7 +220,8 @@ def evaluate(run, out, model, parent, plan, settings, device):
 def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng, settings, device, resume,
           through_step, yield_on):
     model.to(device)
-    optimizer = trainable_parameters(model, plan['tier'], plan['lr'])
+    receiver_only = plan.get('receiver_only')
+    optimizer = trainable_parameters(model, plan['tier'], plan['lr'], receiver_only=bool(receiver_only))
     if adam_state is not None:
         optimizer.load_state_dict(adam_state)
     latest = out/'checkpoints/latest.pt'
@@ -221,14 +241,16 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
     teacher.to(device)
     train_scenes, inputs, cameras = {}, {}, {}
     anchor = plan.get('finite_anchor')
+    noisy_anchor = plan.get('noisy_anchor')
+    monitor_plan = anchor or receiver_only
     targets = {}
     for spec in parent['selected_scenes']:
         if spec['role'] == 'train':
-            scene = endpoint_scene(spec, parent, model, out, stream_images=bool(anchor))
+            scene = endpoint_scene(spec, parent, model, out, stream_images=bool(monitor_plan))
             train_scenes[scene.name] = scene
             cameras[scene.name] = {str(c.image_name): c for c in scene.cameras}
             inputs[scene.name] = cache_frozen_inputs(model, scene, teacher)
-            if anchor:
+            if monitor_plan:
                 # Both training targets come from PLY/clean renders. Photo metrics
                 # only need the separately loaded validation and test images.
                 for camera in scene.cameras:
@@ -259,7 +281,7 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
     def window(row):
         return [cameras[row['scene']][key] for key in row['views']]
 
-    def awgn(row):
+    def awgn(row, anchor_weight=0.):
         name, reference = row['scene'], row['reference_update']
         model.train()
         if plan['tier'] == 1:
@@ -267,33 +289,38 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
         return update(model, train_scenes[name], plan['tier'], (reference-1)//len(train_scenes)+1,
             window(row), settings, supervision=plan['attribute_supervision'], teacher=teacher,
             render_weights=plan['render_weights'], response_weight=plan['local_response']['weight'],
-            response_seed=settings.seed+900001*reference, frozen_inputs=inputs[name], photo_rgb_weight=plan['photo_rgb_weight'])
+            response_seed=settings.seed+900001*reference, frozen_inputs=inputs[name], photo_rgb_weight=plan['photo_rgb_weight'],
+            noisy_anchor=targets[name] if anchor_weight else None, noisy_anchor_weight=anchor_weight)
 
     def finite(row, weight):
         name = row['scene']
         return finite_update(model, train_scenes[name], window(row), settings, inputs[name], targets[name], weight)
 
     weight = 0.
-    if anchor:
-        calibration_path = out/'finite_anchor_calibration.json'
+    if anchor or noisy_anchor:
+        calibration_path = out/('finite_anchor_calibration.json' if anchor else 'noisy_anchor_calibration.json')
         if calibration_path.exists():
             calibration = read(calibration_path)
             if calibration['schedule_sha256'] != plan['schedule_sha256']:
                 raise ValueError('calibration belongs to a different training schedule')
         else:
             if step:
-                raise ValueError('resuming a finite anchor requires its original calibration')
-            calibration = calibrate(model, optimizer, device, history[:anchor['calibration_windows']],
-                                    awgn, finite, anchor['gradient_norm_ratio'])
+                raise ValueError('resuming an anchor requires its original calibration')
+            if anchor:
+                calibration = calibrate(model, optimizer, device, history[:anchor['calibration_windows']],
+                                        awgn, finite, anchor['gradient_norm_ratio'])
+            else:
+                calibration = calibrate_noisy(model, optimizer, device, history[:noisy_anchor['calibration_windows']],
+                                              awgn, noisy_anchor['gradient_norm_ratio'])
             calibration['schedule_sha256'] = plan['schedule_sha256']
             json_write(calibration_path, calibration)
         weight = calibration['weight']
         if not math.isfinite(weight) or weight <= 0:
-            raise ValueError('finite anchor requires a positive calibrated weight')
-        print(f'finite anchor fixed RGB coefficient {weight:.6g}', flush=True)
+            raise ValueError('anchor requires a positive calibrated weight')
+        print(f'{plan["arm"]} fixed RGB coefficient {weight:.6g}', flush=True)
 
     def midpoint():
-        marker = out/'evaluation'/f'monitor_{anchor["monitor_step"]:06d}'/'summary.json'
+        marker = out/'evaluation'/f'monitor_{monitor_plan["monitor_step"]:06d}'/'summary.json'
         if marker.exists():
             return
         with preserved_rng(device):
@@ -303,9 +330,9 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
                 archive = read(Path(plan['source_run'])/'evaluation/q3_pass_2_end'/name/'summary.json')
                 report[name] = monitor(model, scene, cache, settings, targets[name], archive)
         json_write(marker, report)
-        print('finite anchor midpoint validation completed', flush=True)
+        print('midpoint validation completed', flush=True)
 
-    if anchor and step == anchor['monitor_step']:
+    if monitor_plan and step == monitor_plan['monitor_step']:
         midpoint()
     stop = len(history) if through_step is None else min(through_step, len(history))
     for i in range(step, stop):
@@ -315,7 +342,9 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
         if offsets is not None and torch.cuda.default_generators[index].get_offset() != offsets[i]:
             raise RuntimeError(f'receiver noise differs at update {i+1}')
         optimizer.zero_grad(set_to_none=True)
-        loss, metrics = awgn(row)
+        loss, metrics = awgn(row, weight if noisy_anchor else 0.)
+        if noisy_anchor:
+            metrics['awgn_loss'] = loss - metrics['weighted_noisy_anchor_loss']
         if anchor:
             audit_gradient = i == 0 or (i+1) % 25 == 0
             noisy = q3_gradient(model) if audit_gradient else None
@@ -337,7 +366,7 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
             if frozen_digest(model) != plan['frozen_sha256']:
                 raise RuntimeError('frozen model weights changed')
             save(latest, model, optimizer, dict(step=i+1), plan, plan['attribute_supervision']['scales'])
-        if anchor and i+1 == anchor['monitor_step']:
+        if monitor_plan and i+1 == monitor_plan['monitor_step']:
             midpoint()
         if yielding:
             print(f"Yielding GPU at update {i+1} for {yield_on}", flush=True)
@@ -413,12 +442,52 @@ def compare_receivers(pointwise, spatial):
     json_write(spatial/'paired_self_vs_spatial.json', results)
 
 
+def compare_q3_receivers(control, trial):
+    a, b = [read(run/'plan.json') for run in (control, trial)]
+    if (a.pop('arm'), b.pop('arm')) != Q3_RECEIVER_ARMS:
+        raise ValueError('expected q3 decoder-only control and noisy-anchor trial')
+    if not b.pop('noisy_anchor', None) or a != b:
+        raise ValueError('q3 receiver pair differs beyond the noisy anchor')
+    endpoints = [read(run/'complete.json') for run in (control, trial)]
+    differences = {}
+    for spec in a['selected_scenes']:
+        name = spec['name']
+        results = [read(run/'evaluation/test'/name/'summary.json') for run in (control, trial)]
+        for result, endpoint in zip(results, endpoints):
+            if any(row['codec_id'] != endpoint['codec_id'] for row in result['rows']):
+                raise ValueError('q3 receiver results differ from the completed weights')
+        matched = paired_results(results[1]['rows'], results[0], dict(b, control_codec_id=endpoints[0]['codec_id']),
+                                 name, a['scene_records'][name]['test_view_names'])
+        baseline, candidate = [sorted(result['rows'], key=lambda row: (row['path'], row['trial']))
+                               for result in results]
+        for original, anchored in zip(baseline, candidate, strict=True):
+            for key in ('payload_complex_symbols', 'xyz_bytes', 'scale_stream_bytes'):
+                if original['packet_measured'][key] != anchored['packet_measured'][key]:
+                    raise ValueError('receiver-only trial changed the sender wire layout')
+            if original['path'] == 'awgn':
+                for key in ('xyz.bin', 'scales.bin'):
+                    left, right = [row['actual_delivery']['streams'][key]['source_sha256']
+                                   for row in (original, anchored)]
+                    if left != right:
+                        raise ValueError('receiver-only trial changed transmitted side-file bytes')
+        for path, metrics in [('finite_noiseless', ('versus_clean_mse',)),
+                              ('awgn', ('versus_clean_mse', 'versus_finite_mse'))]:
+            for key in metrics:
+                v0, v1 = [fmean(r[key] for r in rows if r['path'] == path) for rows in (baseline, candidate)]
+                matched[path][key] = dict(control=v0, trial=v1, change=v1-v0)
+        differences[name] = matched
+    json_write(trial/'paired_q3_receivers.json', dict(
+        control=str(control), trial=str(trial), frozen_sha256=a['frozen_sha256'],
+        control_id=endpoints[0]['codec_id'], trial_id=endpoints[1]['codec_id'], scenes=differences))
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--arm', choices=ARMS, required=True)
     parser.add_argument('--pointwise-control', type=Path)
+    parser.add_argument('--receiver-control', type=Path, help='completed decoder-only q3 control for the noisy anchor')
     parser.add_argument('--through-step', type=int, help='save and yield the GPU at this optimizer step')
     parser.add_argument('--train-only', action='store_true', help='defer final digital delivery to a resumed run')
     parser.add_argument('--yield-on', type=Path, help='checkpoint and release the GPU when this file appears')
@@ -426,7 +495,11 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.pointwise_control and args.arm != 'q1_spatial':
         parser.error('--pointwise-control belongs to q1_spatial')
+    if args.receiver_control and args.arm != Q3_RECEIVER_ARMS[1]:
+        parser.error('--receiver-control belongs to q3_rx_noisy_anchor')
     main(args.run, args.out, args.arm, resume=args.resume, through_step=args.through_step,
          train_only=args.train_only, yield_on=args.yield_on)
     if args.pointwise_control and (args.out/'complete.json').exists():
         compare_receivers(args.pointwise_control, args.out)
+    if args.receiver_control and (args.out/'complete.json').exists():
+        compare_q3_receivers(args.receiver_control, args.out)
