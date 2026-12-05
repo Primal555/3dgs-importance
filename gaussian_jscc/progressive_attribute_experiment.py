@@ -296,11 +296,12 @@ def clean_response_loss(model, scene, pred, target, centers, seed):
 
 
 def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tier=None,
-                    response_centers=None, response_seed=None, gradient_probe=None, shape_coverage=None):
+                    response_centers=None, response_seed=None, gradient_probe=None, shape_coverage=None,
+                    noiseless=False):
     from .semantic_attribute_codec import attribute_objective
     latent_end = 59 + model.cfg.latent_dim
     f, y, active = data[..., :59], data[..., 59:latent_end], q > 0
-    pred, yh, wire = model.forward_cached(f, y, q, args.snr)
+    pred, yh, wire = model.forward_cached(f, y, q, args.snr, noiseless=noiseless)
     directions = directions_for(scene, f, active, cameras)
     if grouped_tier is not None:
         raw = to_raw(pred[active], scene.geometry, model)
@@ -342,13 +343,13 @@ def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tie
 
 
 def train_update(model, scene, cache, phase, visit, cameras, scales, args, index, *, global_step=None,
-                 shape_weight=None):
+                 shape_weight=None, noiseless=False):
     device = next(model.parameters()).device
     model.train(); model.set_scene_geometry(scene.geometry)
     layer = phase['stage']
     layout = 'mixed' if phase['phase'] == 'neighbor' else layer
     grouped_tier = layout if args.grouped_attribute_supervision else None
-    options = dict(grouped_tier=grouped_tier)
+    options = dict(grouped_tier=grouped_tier, noiseless=noiseless)
     probe = {}
     if getattr(args, 'local_response_weight', 0.):
         centers = torch.stack([c.camera_center for c in scene.cameras]).to(device)

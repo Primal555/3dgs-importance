@@ -79,6 +79,38 @@ def test_extra_eight_symbols_freeze_prefix_and_use_real_wire_budget(tmp_path):
     assert results[1]['scale_stream_bytes'] - results[0]['scale_stream_bytes'] == 2*len(ids)
 
 
+def test_single_rate_initializes_as_clean_and_learns_over_the_same_wire(tmp_path):
+    from gaussian_jscc.single_rate_attribute_experiment import prepare_scene, single_codec
+    base, geometry, features, _, active = fixture(PRIVATE_ONLY, THREE_RATES)
+    model = single_codec(base, 42)
+    optimizer = configure_stage(model, 1, .001)
+    frozen = frozen_digest(model)
+    ids = torch.arange(active.numel()).reshape_as(active).masked_fill(~active, -1)
+    scene = SimpleNamespace(geometry=geometry, groups=[features], group_ids=[ids], degree=3,
+        white_background=False, raw=to_raw(features[active], geometry, model), name='tiny')
+    settings = SimpleNamespace(snr=10., seed=42)
+    cache = prepare_scene(model, scene, settings)
+    q = active.long()
+    initial = to_raw(base.semantic(features, active)[active], geometry, base)
+    clean, _ = decode_cached(model, scene, cache['batches'], [q], 10., 1042, clean=True)
+    transmitted, _ = decode_cached(model, scene, cache['batches'], [q], 10., 1042, noiseless=True)
+    torch.testing.assert_close(clean, initial, atol=0, rtol=0)
+    torch.testing.assert_close(transmitted, initial, atol=2e-5, rtol=2e-5)
+    for step in range(2):
+        optimizer.zero_grad(set_to_none=True)
+        feature, target = cache['batches'][0].split([59, 56], dim=-1)
+        _, y, _ = model.forward_cached(feature, target, q, 10., noiseless=(step == 0))
+        (y[active]-target[active]).square().mean().backward()
+        optimizer.step()
+    assert frozen_digest(model) == frozen
+    for noiseless in (True, False):
+        folder = tmp_path/str(noiseless)
+        measured, _ = export_packet(model, scene, cache['batches'], [q], 10., 1042, folder, noiseless=noiseless)
+        assert measured['payload_complex_symbols'] == 48*int(active.sum())
+        raw, _ = decode_cached(model, scene, cache['batches'], [q], 10., 1042, noiseless=noiseless)
+        torch.testing.assert_close(receive_packet(model, folder), raw, atol=0, rtol=0)
+
+
 def test_shape_supervision_integral_visibility_and_render_gradient():
     from gaussian_jscc.render_objective import MultiViewRenderTask
     from gaussian_jscc.rendering import RenderReference

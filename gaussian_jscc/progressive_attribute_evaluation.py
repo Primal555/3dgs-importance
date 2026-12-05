@@ -86,12 +86,13 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
 
 
 @torch.no_grad()
-def render_metrics(raw, model, scene, cameras, perceptual, image_dir=None):
+def render_metrics(raw, model, scene, cameras, perceptual, image_dir=None, *, extra_references=None):
     from .rendering import render
     device = next(model.parameters()).device
     raw = raw.to(device)
     if not torch.isfinite(raw).all():
         raise RuntimeError('nonfinite reconstructed Gaussian attributes')
+    references = {name: target.to(device) for name, target in (extra_references or {}).items()}
     views = []
     for index, camera in enumerate(cameras):
         image = render(raw, camera, scene.degree, scene.white_background)
@@ -103,6 +104,9 @@ def render_metrics(raw, model, scene, cameras, perceptual, image_dir=None):
             if perceptual is not None:
                 m['lpips'] = perceptual(image, target)
             row.update({prefix+'_'+k: v for k, v in m.items()})
+        for prefix, reference in references.items():
+            target = render(reference, camera, scene.degree, scene.white_background)
+            row[prefix+'_mse'] = float((image-target).square().mean())
         views.append(row)
         if image_dir is not None and index in (0, len(cameras)//2):
             save_image(Path(image_dir)/f'{index:03d}.png', image)
@@ -137,7 +141,8 @@ def deliver_packet(model, sender, receiver, folder, packet_raw, cost, metrics, a
 
 def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
            actual=False, core_comparison=False, detailed_attributes=False, condition_snr=None,
-           paths=('finite_noiseless', 'awgn'), frozen_rows=None, q2_proxies=None):
+           paths=('finite_noiseless', 'awgn'), frozen_rows=None, q2_proxies=None,
+           paired_reconstruction=False):
     if frozen_rows and (scope != 'validation' or actual or core_comparison or detailed_attributes):
         raise ValueError('frozen-prefix reuse is only supported for staged validation')
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
@@ -146,12 +151,15 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
     identity = model.identity()
     record_symbols = getattr(args, 'record_symbol_diagnostics', False)
     record_attributes = args.grouped_attribute_supervision or record_symbols or detailed_attributes
+    if paired_reconstruction and (frozen_rows or paths != ('finite_noiseless', 'awgn')):
+        raise ValueError('paired reconstruction requires both receive paths in order')
     device = next(model.parameters()).device
     # Only frozen semantics can reuse a clean render across optimizer updates.
     clean_cache = getattr(scene, '_progressive_clean_metrics', {})
     frozen_semantics = not any(p.requires_grad for p in model.semantic.parameters())
     clean_metrics = clean_cache.get(scope) if frozen_semantics else None
-    if clean_metrics is None or (detailed_attributes and
+    clean_raw = None
+    if clean_metrics is None or paired_reconstruction or (detailed_attributes and
                                  'details' not in clean_metrics.get('attribute_errors', {})):
         clean, _ = decode_cached(model, scene, cached, layout_for(scene, 1, args.seed), args.snr,
                                  args.seed+1000, clean=True)
@@ -162,6 +170,8 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
         if frozen_semantics:
             clean_cache[scope] = clean_metrics
             scene._progressive_clean_metrics = clean_cache
+        if paired_reconstruction:
+            clean_raw = clean
         del clean
     json_write(out/'clean.json', dict(scene=scene.name, scope=scope, **clean_metrics))
     for layer in layers:
@@ -172,6 +182,7 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
             # The compressed metadata includes the full model ID and the mixed-neighbor flag.
             qs = torch.full((len(scene.raw),), layer, dtype=torch.long)
             metadata = packet_metadata(model, scene, qs, condition_snr, cached[0].shape[0], identity)
+        finite_raw = None
         for path in paths:
             trials = 1 if path == 'finite_noiseless' else args.trials
             for trial in range(trials):
@@ -185,7 +196,8 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                     condition = args.snr if condition_snr is None else condition_snr
                     if (row['codec_id'] != identity or row['snr_db'] != args.snr or
                             row.get('condition_snr_db', row['snr_db']) != condition or
-                            actual and path == 'awgn' and 'actual_delivery' not in row):
+                            actual and path == 'awgn' and 'actual_delivery' not in row or
+                            paired_reconstruction and 'versus_clean_mse' not in row):
                         raise ValueError('evaluation resume model, SNR or delivery mode changed')
                     if detailed_attributes and 'details' not in row.get('attribute_errors', {}):
                         # Old checkpoints may have completed this trial before detailed logging was added.
@@ -202,7 +214,10 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                             row['attribute_errors'] = measured_attrs
                         json_write(result, row)
                         del raw
-                    rows.append(row); continue
+                if paired_reconstruction and path == 'finite_noiseless':
+                    finite_raw, _ = decode_cached(model, scene, cached, layouts, args.snr, seed,
+                        noiseless=True, condition_snr=condition_snr, q2_proxies=q2_proxies)
+                rows.append(row); continue
                 if previous:
                     old = previous[path, trial]
                     measured = dict(old['packet_measured'], metadata_bytes=len(metadata))
@@ -222,12 +237,20 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                                                   q2_proxies=q2_proxies)
                     packet_raw = receive_packet(model, sender)
                     torch.testing.assert_close(packet_raw, raw, atol=2e-5, rtol=1e-5)
+                    extra = {}
+                    if paired_reconstruction:
+                        extra['versus_clean'] = clean_raw
+                        if path == 'finite_noiseless':
+                            finite_raw = packet_raw
+                        else:
+                            extra['versus_finite'] = finite_raw
                     row = dict(scene=scene.name, scope=scope, layer=layer, path=path, trial=trial,
                         seed=seed, snr_db=args.snr, codec_id=identity, diagnostics=diagnostics,
                         accounting=cost, packet_measured=measured,
                         packet_max_error=float((packet_raw-raw).abs().max()),
                         **render_metrics(packet_raw, model, scene, cameras, perceptual,
-                            folder/'images' if scope == 'test' and trial == 0 and path == 'awgn' else None))
+                            folder/'images' if scope == 'test' and trial == 0 and path == 'awgn' else None,
+                            **({'extra_references': extra} if extra else {})))
                     if record_attributes:
                         row['attribute_errors'] = assess_attributes(packet_raw, scene.raw, cameras, device,
                                                                     detailed=detailed_attributes)
