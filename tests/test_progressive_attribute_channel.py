@@ -44,6 +44,30 @@ def fixture(arm='split128', rates=EIGHT_RATES):
     return model, geometry, f, y, active
 
 
+def test_segment_restoration_removes_only_the_selected_noise():
+    from gaussian_jscc.progressive_segment_noise_check import decode_variants, encode_batches, received_variants
+    model, geometry, features, latent, active = fixture(PRIVATE_ONLY, THREE_RATES)
+    model.eval()
+    q = 3 * active.long()
+    scene = SimpleNamespace(geometry=geometry)
+    cached = [torch.cat((features, latent), -1)]
+    batches = encode_batches(model, scene, cached, [q], 10.)
+    signal = batches[0][0]
+    seed = 1042
+    noise = model.transmit(torch.zeros_like(signal), 10., generator=torch.Generator().manual_seed(seed))
+    variants = dict(received_variants(signal, noise, model.prefix_widths))
+    full = model.transmit(signal, 10., generator=torch.Generator().manual_seed(seed))
+    torch.testing.assert_close(variants['full_awgn'], full, atol=0, rtol=0)
+    for level, (a, b) in enumerate(zip(model.prefix_widths, model.prefix_widths[1:]), 1):
+        fixed = variants[f'restore_segment_{level}']
+        assert torch.equal(fixed[..., a:b], signal[..., a:b])
+        assert torch.equal(fixed[..., :a], full[..., :a])
+        assert torch.equal(fixed[..., b:], full[..., b:])
+    expected, _ = decode_cached(model, scene, cached, [q], 10., seed)
+    actual = decode_variants(model, scene, batches, 10., seed)
+    torch.testing.assert_close(actual['full_awgn'], expected, atol=0, rtol=0)
+
+
 def test_extra_eight_symbols_freeze_prefix_and_use_real_wire_budget(tmp_path):
     from dataclasses import replace
     from gaussian_jscc.progressive_rate_extension import check_prefix, extend_codec
