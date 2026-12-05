@@ -68,6 +68,37 @@ def test_segment_restoration_removes_only_the_selected_noise():
     torch.testing.assert_close(actual['full_awgn'], expected, atol=0, rtol=0)
 
 
+def test_finite_anchor_accumulates_weighted_render_gradient_without_drawing_noise():
+    from gaussian_jscc.progressive_q3_finite_anchor import finite_update, q3_gradient
+    model, geometry, features, latent, active = fixture(PRIVATE_ONLY, THREE_RATES)
+    configure_stage(model, 3, 1e-4)
+    ids = torch.arange(active.numel()).reshape_as(active).masked_fill(~active, -1)
+    raw = to_raw(features[active], geometry, model)
+    scene = SimpleNamespace(geometry=geometry, groups=[features], group_ids=[ids], raw=raw,
+                            degree=3, white_background=False)
+    settings = SimpleNamespace(snr=10., seed=42)
+    window = cameras('tiny')[:2]
+    reference = Reference(raw)
+    weight = 0.3
+    q = 3 * active.long()
+    pred, _, _ = model.forward_cached(features, latent, q, 10., noiseless=True)
+    reconstruction = to_raw(pred[active], geometry, model)
+    terms = [(synthetic_render(reconstruction, c)-reference.get(c, 'cpu')).square().mean() for c in window]
+    expected_loss = torch.stack(terms).mean() * weight
+    expected_loss.backward()
+    expected = q3_gradient(model)
+    for parameter in model.parameters():
+        if parameter.grad is not None:
+            parameter.grad.mul_(2)
+    rng = torch.get_rng_state()
+    with patch('gaussian_jscc.rendering.render', side_effect=synthetic_render):
+        actual, unweighted = finite_update(model, scene, window, settings, [(latent, None)], reference, weight)
+    assert torch.equal(torch.get_rng_state(), rng)
+    assert actual == pytest.approx(float(expected_loss.detach()))
+    assert actual == pytest.approx(weight*unweighted)
+    torch.testing.assert_close(q3_gradient(model), expected*3, rtol=2e-5, atol=1e-8)
+
+
 def test_extra_eight_symbols_freeze_prefix_and_use_real_wire_budget(tmp_path):
     from dataclasses import replace
     from gaussian_jscc.progressive_rate_extension import check_prefix, extend_codec

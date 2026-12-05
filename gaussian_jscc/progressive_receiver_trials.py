@@ -3,6 +3,7 @@ import argparse
 import gc
 import hashlib
 import json
+import math
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -14,16 +15,21 @@ from .budgeted_allocation_kernel import rng_state, set_rng
 from .cli import device_for, seed_all
 from .modular_checkpoint import restore_rng
 from .modular_experiment import json_write
+from .optimization import preserved_rng
 from .perceptual_metrics import LPIPSEvaluator
 from .progressive_attribute_channel import LayeredAttributeCodec, configure_stage, frozen_digest, load_semantic_slot, state_digest
-from .progressive_attribute_evaluation import assess
+from .progressive_attribute_evaluation import assess, decode_cached, layout_for, render_metrics
 from .progressive_attribute_experiment import save
 from .progressive_attribute_joint import cache_frozen_inputs, update, validation_batches
-from .progressive_attribute_snr_check import endpoint_scene
+from .progressive_attribute_snr_check import endpoint_scene, load_endpoint
 from .progressive_photo_transfer import read, stage
 from .progressive_q2_proxy import archived_updates, receiver_offsets
+from .progressive_q3_finite_anchor import calibrate, clean_target, finite_update, monitor, q3_gradient
 from .render_objective import image_distortion
 from .render_validation import append_json
+
+
+ARMS = ('q3_photo', 'q3_finite_anchor', 'q1_pointwise', 'q1_spatial')
 
 
 def checkpoint(run, label):
@@ -50,13 +56,13 @@ def trainable_parameters(model, tier, lr):
 
 
 def prepare(run, arm):
-    if arm not in ('q3_photo', 'q1_pointwise', 'q1_spatial'):
+    if arm not in ARMS:
         raise ValueError(f'unknown trial {arm}')
     model, parent, final_step = stage(run, 'mixed')
     final = read(run/'complete.json')
     if final['step'] != final_step or final['codec_id'] != model.identity() or not parent.get('clean_photo_supervision'):
         raise ValueError('expected a completed clean-photo alternating endpoint')
-    tier = 3 if arm == 'q3_photo' else 1
+    tier = 3 if arm.startswith('q3_') else 1
     phase = next(p for p in parent['alternating_schedule'] if p['name'] == f'q{tier}_pass_2')
     start_phase = next(p for p in parent['alternating_schedule'] if p['end_step'] == phase['start_step'])
     start = checkpoint(run, start_phase['name']+'_end')
@@ -91,7 +97,7 @@ def prepare(run, arm):
     plan = dict(version='progressive_receiver_trials_v1', arm=arm, tier=tier, source_run=str(run),
                 source_stage=source_stage, source_step=source_step, source_codec_id=source_id,
                 control_codec_id=final['codec_id'], control_stage='final', channel=model.layer_config.to_dict(),
-                training_phase=phase, total_updates=len(history), photo_rgb_weight=0.1 if tier == 3 else 0.,
+                training_phase=phase, total_updates=len(history), photo_rgb_weight=0.1 if arm == 'q3_photo' else 0.,
                 trainable=description, lr=lr, frozen_sha256=frozen_digest(model),
                 schedule_sha256=hashlib.sha256(json.dumps(schedule).encode()).hexdigest(),
                 receiver_rng='archived '+phase['lane']+' stream', **{k: parent[k] for k in (
@@ -100,6 +106,13 @@ def prepare(run, arm):
     if tier == 1:
         plan['initial_receiver_sha256'] = state_digest(model.q1_receiver.state_dict())
         plan['trainable_parameters'] = sum(p.numel() for p in model.q1_receiver.parameters())
+    if arm == 'q3_finite_anchor':
+        if model.layer_config.q2_proxy_samples:
+            raise ValueError('finite anchor requires the deterministic original sender')
+        plan['finite_anchor'] = dict(target='frozen start semantic decoder RGB with delivered XYZ',
+            objective='mean per-camera RGB MSE on the finite-noiseless q3 received packet',
+            codeword='same deterministic transmission as original AWGN update, no optimizer step between branches',
+            gradient_norm_ratio=0.25, calibration_windows=4, monitor_step=125)
     return (model, adam_state, parent, json.loads(json.dumps(plan)), history, start['progress']['noise_states'][phase['lane']],
             end['rng'])
 
@@ -143,16 +156,36 @@ def paired_results(rows, archive, plan, name, names):
 def evaluate(run, out, model, parent, plan, settings, device):
     model.eval().requires_grad_(False)
     perceptual = LPIPSEvaluator(device) if settings.lpips else None
+    paired_clean = 'finite_anchor' in plan
+    control = None
+    if paired_clean:
+        control, _, _, _ = load_endpoint(run)
+        control.to(device).eval().requires_grad_(False)
     for spec in parent['selected_scenes']:
         name = spec['name']
-        scene = endpoint_scene(spec, parent, model, out)
+        scene = endpoint_scene(spec, parent, model, out, stream_images=paired_clean)
         archive = read(run/'evaluation/final'/name/'summary.json')
         # Both semantic endpoints are frozen, so their archived clean render is reusable.
         scene._progressive_clean_metrics = {'test': archive['clean']}
         cached = validation_batches(model, scene, cache_frozen_inputs(model, scene, None))
         rows = assess(model, scene, cached, settings, out/'evaluation/test'/name, scope='test',
-                      layers=(plan['tier'],), actual=True, perceptual=perceptual)
+                      layers=(plan['tier'],), actual=True, perceptual=perceptual, paired_reconstruction=paired_clean)
         result = paired_results(rows, archive, plan, name, scene.record['test_view_names'])
+        if paired_clean:
+            layout = layout_for(scene, 3, settings.seed, layers=3)
+            seed = settings.seed+1000
+            clean, _ = decode_cached(control, scene, cached, layout, settings.snr, seed, clean=True)
+            finite, _ = decode_cached(control, scene, cached, layout, settings.snr, seed, noiseless=True)
+            check = render_metrics(finite, control, scene, scene.test_cameras, None,
+                                   extra_references={'versus_clean': clean})
+            previous = next(r for r in archive['rows'] if r['layer'] == 3 and r['path'] == 'finite_noiseless')
+            if any(abs(check[key]-previous[key]) > 1e-3 for key in ('photo_psnr', 'source_psnr')):
+                raise ValueError('finite control does not reproduce the archived renders')
+            control_mse = check['versus_clean_mse']
+            trial_mse = next(r['versus_clean_mse'] for r in rows if r['path'] == 'finite_noiseless')
+            result['finite_noiseless']['versus_clean_rgb_mse'] = dict(
+                control=control_mse, trial=trial_mse, change=trial_mse-control_mse)
+            del clean, finite
         psnrs = []
         for camera in scene.test_cameras:
             mse = image_distortion(scene.reference.get(camera, device), camera.original_image[:3].to(device))
@@ -187,12 +220,21 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
         raise ValueError('local response teacher differs from the control')
     teacher.to(device)
     train_scenes, inputs, cameras = {}, {}, {}
+    anchor = plan.get('finite_anchor')
+    targets = {}
     for spec in parent['selected_scenes']:
         if spec['role'] == 'train':
-            scene = endpoint_scene(spec, parent, model, out)
+            scene = endpoint_scene(spec, parent, model, out, stream_images=bool(anchor))
             train_scenes[scene.name] = scene
             cameras[scene.name] = {str(c.image_name): c for c in scene.cameras}
             inputs[scene.name] = cache_frozen_inputs(model, scene, teacher)
+            if anchor:
+                # Both training targets come from PLY/clean renders. Photo metrics
+                # only need the separately loaded validation and test images.
+                for camera in scene.cameras:
+                    del camera.original_image
+                targets[scene.name] = clean_target(model, scene, settings, inputs[scene.name])
+                print(f'{scene.name}: cached the frozen clean reconstruction', flush=True)
     log = out/'metrics/loss.jsonl'
     log.parent.mkdir(exist_ok=True)
     if resume:
@@ -213,6 +255,58 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
     else:
         restore_rng(saved['rng'])
     del saved
+
+    def window(row):
+        return [cameras[row['scene']][key] for key in row['views']]
+
+    def awgn(row):
+        name, reference = row['scene'], row['reference_update']
+        model.train()
+        if plan['tier'] == 1:
+            model.neighbor.eval()
+        return update(model, train_scenes[name], plan['tier'], (reference-1)//len(train_scenes)+1,
+            window(row), settings, supervision=plan['attribute_supervision'], teacher=teacher,
+            render_weights=plan['render_weights'], response_weight=plan['local_response']['weight'],
+            response_seed=settings.seed+900001*reference, frozen_inputs=inputs[name], photo_rgb_weight=plan['photo_rgb_weight'])
+
+    def finite(row, weight):
+        name = row['scene']
+        return finite_update(model, train_scenes[name], window(row), settings, inputs[name], targets[name], weight)
+
+    weight = 0.
+    if anchor:
+        calibration_path = out/'finite_anchor_calibration.json'
+        if calibration_path.exists():
+            calibration = read(calibration_path)
+            if calibration['schedule_sha256'] != plan['schedule_sha256']:
+                raise ValueError('calibration belongs to a different training schedule')
+        else:
+            if step:
+                raise ValueError('resuming a finite anchor requires its original calibration')
+            calibration = calibrate(model, optimizer, device, history[:anchor['calibration_windows']],
+                                    awgn, finite, anchor['gradient_norm_ratio'])
+            calibration['schedule_sha256'] = plan['schedule_sha256']
+            json_write(calibration_path, calibration)
+        weight = calibration['weight']
+        if not math.isfinite(weight) or weight <= 0:
+            raise ValueError('finite anchor requires a positive calibrated weight')
+        print(f'finite anchor fixed RGB coefficient {weight:.6g}', flush=True)
+
+    def midpoint():
+        marker = out/'evaluation'/f'monitor_{anchor["monitor_step"]:06d}'/'summary.json'
+        if marker.exists():
+            return
+        with preserved_rng(device):
+            report = {}
+            for name, scene in train_scenes.items():
+                cache = validation_batches(model, scene, inputs[name])
+                archive = read(Path(plan['source_run'])/'evaluation/q3_pass_2_end'/name/'summary.json')
+                report[name] = monitor(model, scene, cache, settings, targets[name], archive)
+        json_write(marker, report)
+        print('finite anchor midpoint validation completed', flush=True)
+
+    if anchor and step == anchor['monitor_step']:
+        midpoint()
     stop = len(history) if through_step is None else min(through_step, len(history))
     for i in range(step, stop):
         started = time.monotonic()
@@ -220,15 +314,17 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
         name, reference = row['scene'], row['reference_update']
         if offsets is not None and torch.cuda.default_generators[index].get_offset() != offsets[i]:
             raise RuntimeError(f'receiver noise differs at update {i+1}')
-        window = [cameras[name][key] for key in row['views']]
-        model.train()
-        if plan['tier'] == 1:
-            model.neighbor.eval()
         optimizer.zero_grad(set_to_none=True)
-        loss, metrics = update(model, train_scenes[name], plan['tier'], (reference-1)//len(train_scenes)+1,
-            window, settings, supervision=plan['attribute_supervision'], teacher=teacher,
-            render_weights=plan['render_weights'], response_weight=plan['local_response']['weight'],
-            response_seed=settings.seed+900001*reference, frozen_inputs=inputs[name], photo_rgb_weight=plan['photo_rgb_weight'])
+        loss, metrics = awgn(row)
+        if anchor:
+            audit_gradient = i == 0 or (i+1) % 25 == 0
+            noisy = q3_gradient(model) if audit_gradient else None
+            added, mse = finite(row, weight)
+            metrics.update(awgn_loss=loss, finite_anchor_rgb_mse=mse, weighted_finite_anchor_loss=added)
+            if noisy is not None:
+                contribution = q3_gradient(model)-noisy
+                metrics['finite_to_awgn_gradient_ratio'] = float(contribution.norm()/noisy.norm().clamp_min(1e-12))
+            loss += added
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float('inf'), error_if_nonfinite=True)
         optimizer.step()
         secs = time.monotonic()-started
@@ -241,6 +337,8 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
             if frozen_digest(model) != plan['frozen_sha256']:
                 raise RuntimeError('frozen model weights changed')
             save(latest, model, optimizer, dict(step=i+1), plan, plan['attribute_supervision']['scales'])
+        if anchor and i+1 == anchor['monitor_step']:
+            midpoint()
         if yielding:
             print(f"Yielding GPU at update {i+1} for {yield_on}", flush=True)
             return
@@ -319,7 +417,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--arm', choices=('q3_photo', 'q1_pointwise', 'q1_spatial'), required=True)
+    parser.add_argument('--arm', choices=ARMS, required=True)
     parser.add_argument('--pointwise-control', type=Path)
     parser.add_argument('--through-step', type=int, help='save and yield the GPU at this optimizer step')
     parser.add_argument('--train-only', action='store_true', help='defer final digital delivery to a resumed run')
