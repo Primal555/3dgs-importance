@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import torch
 
 from .optimization import preserved_rng
+from .position_delivery import delivered_positions
 from .progressive_attribute_evaluation import decode_cached
 from .progressive_attribute_packet import export_packet, receive_packet
 
@@ -28,9 +29,10 @@ def verify_execution(model, scene, cached, args, out, *, max_layer=None):
     y = data[..., 59:].to(device); q_device = q.to(device)
     errors = []
     with preserved_rng(device):
-        full, full_scales = model.encode(y, q_device, args.snr)
+        xyz = delivered_positions(data[..., :3].to(device), q_device, model.cfg)
+        full, full_scales = model.encode(y, q_device, args.snr, xyz=xyz)
         for layer in range(1, layers+1):
-            z, scales = model.encode(y, q_device.clamp_max(layer), args.snr)
+            z, scales = model.encode(y, q_device.clamp_max(layer), args.snr, xyz=xyz)
             prefix = full[..., :model.prefix_widths[layer]]
             torch.testing.assert_close(z, prefix, atol=2e-6, rtol=1e-6)
             torch.testing.assert_close(scales, full_scales[:, :layer], atol=0, rtol=0)

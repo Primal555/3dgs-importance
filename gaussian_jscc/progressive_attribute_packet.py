@@ -9,7 +9,7 @@ import torch
 from comparison_baselines.side_information_accounting import side_information_cost
 from .codec import unpack
 from .data import Geometry, to_raw
-from .position_delivery import encode_positions, decode_positions
+from .position_delivery import delivered_positions, encode_positions, decode_positions
 from .progressive_attribute_channel import sender_batches
 from .successive_delivery_packet import batch_layout, pad_rows
 from .transport import encode_metadata, decode_metadata
@@ -76,7 +76,8 @@ def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=Fa
     frames, payload = [], []
     for data, q, first_block, proxy in sender_batches(cached, layouts, q2_proxies):
         data, q = data.to(device), q.to(device)
-        z, gains = model.encode(data[..., 59:], q, condition, first_block=first_block, q2_proxy=proxy)
+        side = delivered_positions(data[..., :3], q, model.cfg) if model.matcher is not None else None
+        z, gains = model.encode(data[..., 59:], q, condition, first_block=first_block, q2_proxy=proxy, xyz=side)
         if refine_symbols is not None:
             z = refine_symbols(data, q, z, gains, condition, first_block)
         r = model.transmit(z, snr, noiseless=noiseless, generator=generator)

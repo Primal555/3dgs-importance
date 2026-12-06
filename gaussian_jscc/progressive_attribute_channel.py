@@ -12,6 +12,7 @@ from .channel_spatial import ChannelSpatialDenoiser
 from .codec import channel
 from .modular_config import ModularCodecConfig
 from .position_delivery import delivered_positions
+from .progressive_pair_channel import BandMapping, PairMatcher
 from .semantic_attribute_codec import SemanticAttributeCodec
 from .successive_channel import ChannelMapping, normalize_segment
 
@@ -36,6 +37,7 @@ class LayerConfig:
     neighbor_mixed_only: bool = False
     q2_proxy_samples: int = 0
     uniform_q1_receiver: str = 'none'
+    pair_mode: str = 'none'
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
@@ -44,7 +46,9 @@ class LayerConfig:
                 not math.isfinite(self.power_floor) or self.power_floor <= 0 or
                 type(self.neighbor_mixed_only) is not bool or
                 type(self.q2_proxy_samples) is not int or self.q2_proxy_samples < 0 or
-                self.uniform_q1_receiver not in ('none', 'pointwise', 'spatial')):
+                self.uniform_q1_receiver not in ('none', 'pointwise', 'spatial') or
+                self.pair_mode not in ('none', 'random', 'nearest') or
+                (self.pair_mode != 'none' and self.rates != THREE_RATES)):
             raise ValueError('supported progressive rate table and positive channel dimensions required')
 
     def to_dict(self):
@@ -56,6 +60,8 @@ class LayerConfig:
             del config['q2_proxy_samples']
         if self.uniform_q1_receiver == 'none':
             del config['uniform_q1_receiver']
+        if self.pair_mode == 'none':
+            del config['pair_mode']
         return config
 
     def receiver_config(self):
@@ -123,9 +129,14 @@ class LayeredAttributeCodec(nn.Module):
         c, d = self.layer_config, self.cfg.latent_dim
         self.prefix_widths = tuple(2*rate for rate in c.rates)
         self.segment_widths = tuple(b-a for a, b in zip(self.prefix_widths, self.prefix_widths[1:]))
-        self.encoders = nn.ModuleList(ChannelMapping(d if j == 0 else 2*d, width, c.hidden)
+        if c.pair_mode != 'none' and (self.cfg.position_delivery != 'quantized' or self.cfg.position_bits != 16):
+            raise ValueError('q3 pair topology requires shared XYZ16')
+        self.matcher = PairMatcher(c.pair_mode) if c.pair_mode != 'none' else None
+        mappings = [BandMapping if self.matcher and j == 2 else ChannelMapping
+                    for j in range(len(self.segment_widths))]
+        self.encoders = nn.ModuleList(mappings[j](d if j == 0 else 2*d, width, c.hidden)
                                       for j, width in enumerate(self.segment_widths))
-        self.decoders = nn.ModuleList(ChannelMapping(2*rate+j+(d if j > 1 else 0),
+        self.decoders = nn.ModuleList(mappings[j-1](2*rate+j+(d if j > 1 else 0),
             d, c.hidden, residual=j > 1) for j, rate in enumerate(c.rates[1:], 1))
         spatial = SimpleNamespace(latent_dim=d, rates=c.rates, channel_denoiser_mode='spatial',
             channel_denoiser_neighbors=c.neighbors, channel_denoiser_hidden=c.neighbor_hidden)
@@ -157,6 +168,8 @@ class LayeredAttributeCodec(nn.Module):
         return self
 
     def set_scene_geometry(self, geometry):
+        if self.matcher is not None:
+            self.matcher.set_geometry(geometry)
         self.semantic.set_scene_geometry(geometry)
         self.neighbor.set_scene_geometry(geometry)
         if self.q1_receiver is not None:
@@ -166,14 +179,23 @@ class LayeredAttributeCodec(nn.Module):
         spec = dict(semantic=self.cfg.to_dict(), arm=self.semantic.arm, channel=self.layer_config.to_dict())
         return hashlib.sha256((json.dumps(spec, sort_keys=True)+state_digest(self.state_dict())).encode()).hexdigest()
 
-    def advance(self, layer, received, scales, previous, active, snr):
+    def advance(self, layer, received, scales, previous, active, snr, *, pair=None):
         prefix = received[..., :self.prefix_widths[layer]]
         gains = torch.cat([scales[:, j:j+1].expand(-1, width)
                            for j, width in enumerate(self.segment_widths[:layer])], dim=1)
-        inputs = [prefix*gains[:, None], scales[:, None, :layer].log2().expand(-1, active.shape[1], -1)]
+        raw = prefix*gains[:, None]
+        if pair is not None:
+            # The newly received suffix is already in subband coordinates.
+            cut = self.prefix_widths[layer-1]
+            raw = torch.cat((pair.transform(raw[..., :cut]), raw[..., cut:]), dim=-1)
+        inputs = [raw, scales[:, None, :layer].log2().expand(-1, active.shape[1], -1)]
         if layer > 1:
-            inputs.append(previous)
-        delta = self.decoders[layer-1](torch.cat(inputs, -1), snr)
+            inputs.append(previous if pair is None else pair.transform(previous))
+        value = torch.cat(inputs, -1)
+        if pair is None:
+            delta = self.decoders[layer-1](value, snr)
+        else:
+            delta = pair.transform(self.decoders[layer-1](value, snr, pair.high))
         return previous + delta.masked_fill(~active[..., None], 0)
 
     @torch.no_grad()
@@ -195,7 +217,7 @@ class LayeredAttributeCodec(nn.Module):
             total.add_(self.advance(1, signal + sample, scales, previous, active, snr))
         return total / samples
 
-    def encode(self, y, q, snr, *, first_block=0, q2_proxy=None):
+    def encode(self, y, q, snr, *, first_block=0, q2_proxy=None, xyz=None):
         """Encode a fixed delivery plan; each layer uses its actual donors.
 
         Progressive reception caps this plan at a layer boundary. It preserves
@@ -220,8 +242,12 @@ class LayeredAttributeCodec(nn.Module):
             donors = q >= j
             estimate = q2_proxy if j == 2 and q2_proxy is not None else proxy
             inputs = y if j == 1 else torch.cat((y, (y-estimate).detach()), -1)
-            signal, gain = normalize_segment(self.encoders[j-1](inputs, snr), donors,
-                                             self.layer_config.power_floor)
+            if j == 3 and self.matcher is not None:
+                pair = self.matcher.layout(xyz, q)
+                raw = self.encoders[j-1](pair.transform(inputs), snr, pair.high)
+            else:
+                raw = self.encoders[j-1](inputs, snr)
+            signal, gain = normalize_segment(raw, donors, self.layer_config.power_floor)
             segments.append(signal)
             scales.append(gain)
             if j < highest:
@@ -253,7 +279,8 @@ class LayeredAttributeCodec(nn.Module):
         signal = received.masked_fill(~available, 0)
         previous = signal.new_zeros(*q.shape, self.cfg.latent_dim)
         for j in range(1, highest+1):
-            previous = self.advance(j, signal, scales, previous, q >= j, snr)
+            pair = self.matcher.layout(xyz, q) if j == 3 and self.matcher is not None else None
+            previous = self.advance(j, signal, scales, previous, q >= j, snr, pair=pair)
         core = previous
         if neighbor and self.q1_receiver is not None:
             # Select by original block so batching a uniform and a mixed block cannot change either.
@@ -296,7 +323,8 @@ class LayeredAttributeCodec(nn.Module):
     def forward_cached(self, features, y, q, snr, *, noiseless=False, generator=None, neighbor=True,
                        condition_snr=None, first_block=0, q2_proxy=None, channel_noise=None):
         condition = snr if condition_snr is None else condition_snr
-        z, scales = self.encode(y, q, condition, first_block=first_block, q2_proxy=q2_proxy)
+        side = delivered_positions(features[..., :3], q, self.cfg)
+        z, scales = self.encode(y, q, condition, first_block=first_block, q2_proxy=q2_proxy, xyz=side)
         if channel_noise is None:
             received = self.transmit(z, snr, noiseless=noiseless, generator=generator)
         else:
@@ -304,7 +332,6 @@ class LayeredAttributeCodec(nn.Module):
                     or channel_noise.shape[-1] < z.shape[-1]):
                 raise ValueError('paired noise must cover the original block and transmitted prefix')
             received = z + channel_noise[..., :z.shape[-1]]
-        side = delivered_positions(features[..., :3], q, self.cfg)
         yh, core = self.receive(received, scales, q, side, condition, neighbor=neighbor)
         pred = self.semantic.decode(yh, q > 0, side)
         mask = self.symbol_mask(q, z.shape[-1])
