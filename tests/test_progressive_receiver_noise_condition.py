@@ -4,12 +4,13 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from comparison_baselines.side_information_accounting import side_information_cost
 from gaussian_jscc.data import to_raw
 from gaussian_jscc.progressive_attribute_channel import THREE_RATES, frozen_digest
 from gaussian_jscc.progressive_attribute_evaluation import decode_cached
 from gaussian_jscc.progressive_attribute_joint import update
 from gaussian_jscc.progressive_attribute_packet import export_packet, receive_packet
-from gaussian_jscc.progressive_receiver_noise_condition import adapted_model, make_schedule
+from gaussian_jscc.progressive_receiver_noise_condition import adapted_model, make_schedule, paired_wire_cost
 from gaussian_jscc.semantic_attribute_codec import PRIVATE_ONLY
 from test_progressive_attribute_channel import fixture
 from test_semantic_attribute_controls import Reference, cameras, synthetic_render
@@ -77,6 +78,24 @@ def test_training_conditions_advance_per_scene():
         assert paths == ['finite_noiseless','awgn']*62+['finite_noiseless']
     assert len({r['seed'] for r in schedule}) == 250
     assert [r['views'] for r in schedule] == [r['views'] for r in history]
+
+
+def test_model_id_can_cross_an_ldpc_metadata_frame_boundary():
+    rows = []
+    for metadata_bytes in (460, 461):  # Plus the 48-byte header, each codeword carries 508 bytes.
+        measured = dict(payload_complex_symbols=96, xyz_bytes=30, scale_stream_bytes=20,
+                        metadata_bytes=metadata_bytes)
+        accounting = side_information_cost(measured)
+        actual = dict(status='failed', total_channel_uses=accounting['total_channel_uses'],
+                      streams={name: {'source_sha256':name} for name in ('xyz.bin', 'scales.bin')})
+        rows.append(dict(path='awgn', trial=2, packet_measured=measured, accounting=accounting, actual_delivery=actual))
+    audit = paired_wire_cost(*rows)
+    assert audit['constant']['metadata_codewords'] == 1
+    assert audit['measured']['metadata_codewords'] == 2
+    assert audit['change_channel_uses'] == 1536
+    rows[1]['actual_delivery']['streams']['scales.bin']['source_sha256'] = 'another file'
+    with pytest.raises(ValueError, match='sender file bytes'):
+        paired_wire_cost(*rows)
 
 
 def test_paired_global_render_step_trains_only_receiver_adapter():

@@ -11,6 +11,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
+from comparison_baselines.side_information_accounting import side_information_cost
 from .budgeted_allocation_kernel import rng_state
 from .cli import device_for, seed_all
 from .modular_experiment import json_write
@@ -145,6 +146,33 @@ def train(out, models, parent, settings, schedule, plan, device, start, optimize
                schedule_sha256=plan['schedule_sha256'], receiver_rng_matched=True))
 
 
+def paired_wire_cost(left, right):
+    """Audit the common sender, retaining the cost of each model-specific metadata file."""
+    if (left['trial'], left['path']) != (right['trial'], right['path']):
+        raise ValueError('unmatched condition or trial in paired delivery')
+    for key in ('payload_complex_symbols', 'xyz_bytes', 'scale_stream_bytes'):
+        if left['packet_measured'][key] != right['packet_measured'][key]:
+            raise ValueError('receiver conditioning changed the sender wire layout')
+    arms = {}
+    for arm, row in zip(ARMS, (left, right)):
+        measured = row['packet_measured']
+        expected = side_information_cost(measured)
+        if row['accounting'] != expected:
+            raise ValueError('serialized-byte ledger differs from billed protocol')
+        metadata = expected['streams']['metadata']
+        arms[arm] = dict(metadata_bytes=measured['metadata_bytes'], metadata_codewords=metadata['codewords'],
+                         total_channel_uses=expected['total_channel_uses'])
+        if row['path'] == 'awgn' and row['actual_delivery']['total_channel_uses'] != expected['total_channel_uses']:
+            raise ValueError('actual billed delivery differs from serialized-byte ledger')
+    if left['path'] == 'awgn':
+        for stream in ('xyz.bin', 'scales.bin'):
+            if (left['actual_delivery']['streams'][stream]['source_sha256'] !=
+                    right['actual_delivery']['streams'][stream]['source_sha256']):
+                raise ValueError('receiver conditioning changed the sender file bytes')
+    return dict(trial=left['trial'], **arms, change_channel_uses=(
+        arms['measured']['total_channel_uses'] - arms['constant']['total_channel_uses']))
+
+
 def evaluate(run, out, models, parent, settings, device):
     ids = [model.eval().requires_grad_(False).identity() for model in models]
     source_id = read(run/'complete.json')['codec_id']
@@ -169,13 +197,8 @@ def evaluate(run, out, models, parent, settings, device):
         pair_plan = dict(tier=3, evaluation=vars(settings), control_codec_id=ids[0])
         comparison[name] = paired_results(rows[1], {'rows': rows[0]}, pair_plan, name, views)
         for left, right in zip(*rows, strict=True):
-            if left['accounting']['total_channel_uses'] != right['accounting']['total_channel_uses']:
-                raise ValueError('paired actual communication cost differs')
-            if left['path'] == 'awgn':
-                for stream in ('xyz.bin', 'scales.bin'):
-                    if (left['actual_delivery']['streams'][stream]['source_sha256'] !=
-                            right['actual_delivery']['streams'][stream]['source_sha256']):
-                        raise ValueError('receiver conditioning changed the sender')
+            comparison[name][left['path']].setdefault('serialized_cost_per_attempt', []).append(
+                paired_wire_cost(left, right))
         for arm, records in zip(ARMS, rows):
             comparison[name][arm+'_vs_endpoint'] = paired_results(
                 records, archive, dict(pair_plan, control_codec_id=source_id), name, views)
