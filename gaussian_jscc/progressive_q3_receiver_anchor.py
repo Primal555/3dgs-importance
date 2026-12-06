@@ -23,7 +23,17 @@ def receiver_adam_state(state, model):
                 param_groups=[dict(group, params=ids)])
 
 
-def calibrate(model, optimizer, device, history, awgn, target_ratio):
+def set_ratio(report, target_ratio):
+    records = report['windows']
+    weight = target_ratio * median(r['awgn_gradient_norm']/r['noisy_anchor_unit_gradient_norm'] for r in records)
+    for row in records:
+        row['weighted_anchor_to_awgn_gradient_ratio'] = (
+            weight*row['noisy_anchor_unit_gradient_norm']/row['awgn_gradient_norm'])
+    report.update(weight=weight, target_ratio=target_ratio)
+    return report
+
+
+def calibrate(model, optimizer, device, history, awgn, target_ratio, semantic_awgn=None):
     """Estimate the added term using exactly the same noisy forward in each pair."""
     records = []
     with preserved_rng(device):
@@ -54,9 +64,27 @@ def calibrate(model, optimizer, device, history, awgn, target_ratio):
                 noisy_anchor_rgb_mse=paired['noisy_anchor_rgb_mse'], awgn_gradient_norm=base_norm,
                 noisy_anchor_unit_gradient_norm=added_norm,
                 gradient_cosine=float(torch.dot(baseline, added))/(base_norm*added_norm)))
+            if semantic_awgn is not None:
+                set_rng(before, device)
+                optimizer.zero_grad(set_to_none=True)
+                semantic_loss, sem = semantic_awgn(row, 1.)
+                if (not torch.equal(rng_state(device), after) or
+                        not math.isclose(semantic_loss-loss, sem['noisy_anchor_rgb_mse'], abs_tol=1e-6, rel_tol=1e-3)):
+                    raise ValueError('semantic teacher changed the paired forward')
+                semantic = q3_gradient(model) - baseline
+                sem_norm = float(semantic.norm())
+                if not math.isfinite(sem_norm) or sem_norm <= 0:
+                    raise ValueError('invalid semantic teacher gradient')
+                records[-1].update(semantic_gradient_norm=sem_norm,
+                    teacher_cosine=float(torch.dot(semantic, added))/(sem_norm*added_norm))
     optimizer.zero_grad(set_to_none=True)
-    weight = target_ratio * median(r['awgn_gradient_norm']/r['noisy_anchor_unit_gradient_norm'] for r in records)
-    for row in records:
-        row['weighted_anchor_to_awgn_gradient_ratio'] = (
-            weight*row['noisy_anchor_unit_gradient_norm']/row['awgn_gradient_norm'])
-    return dict(weight=weight, target_ratio=target_ratio, initial_awgn_forward_matches_archive=True, windows=records)
+    report = set_ratio(dict(initial_awgn_forward_matches_archive=True, windows=records), target_ratio)
+    if semantic_awgn is not None:
+        sem_weight = target_ratio * median(r['awgn_gradient_norm']/r['semantic_gradient_norm'] for r in records)
+        for r in records:
+            r['relative_calibrated_norm'] = (report['weight']*r['noisy_anchor_unit_gradient_norm']
+                                             / (sem_weight*r['semantic_gradient_norm']))
+        # Equivalent gradients must agree in both direction and calibrated size in every paired window.
+        report['equivalent_teachers'] = all(r['teacher_cosine'] >= .98 and
+                                             .90 <= r['relative_calibrated_norm'] <= 1.10 for r in records)
+    return report

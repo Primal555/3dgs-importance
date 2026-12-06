@@ -150,6 +150,35 @@ def test_q3_noisy_anchor_uses_same_packet_and_only_updates_channel_decoder():
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize('semantic_direction,equivalent', [([2., 0.], True), ([0., 1.], False)])
+def test_codeword_teacher_direction_and_shared_strength_calibration(semantic_direction, equivalent):
+    from copy import deepcopy
+    from gaussian_jscc.progressive_q3_receiver_anchor import calibrate, set_ratio
+
+    model = torch.nn.Linear(2, 1, bias=False)
+    optimizer = torch.optim.Adam(model.parameters())
+    device = torch.device('cpu')
+    history = [dict(step=i, scene='truck' if i % 2 == 0 else 'playroom', loss=1., latent_loss=0.)
+               for i in range(4)]
+
+    def replay(row, weight, direction):
+        torch.rand(1)
+        p = model.weight.flatten()
+        delta = p - p.detach()
+        loss = 1. + delta.sum() + weight * (1. + delta @ p.new_tensor(direction))
+        loss.backward()
+        return float(loss.detach()), dict(latent_loss=0., noisy_anchor_rgb_mse=1.)
+
+    before = torch.get_rng_state()
+    report = calibrate(model, optimizer, device, history, lambda r,w: replay(r,w,[1., 0.]), .25,
+                       lambda r,w: replay(r,w,semantic_direction))
+    assert torch.equal(before, torch.get_rng_state())
+    assert report['equivalent_teachers'] is equivalent
+    stronger = set_ratio(deepcopy(report), .50)
+    assert stronger['weight'] == pytest.approx(2*report['weight'])
+    assert all(r['weighted_anchor_to_awgn_gradient_ratio'] == pytest.approx(.50) for r in stronger['windows'])
+
+
 def test_extra_eight_symbols_freeze_prefix_and_use_real_wire_budget(tmp_path):
     from dataclasses import replace
     from gaussian_jscc.progressive_rate_extension import check_prefix, extend_codec
