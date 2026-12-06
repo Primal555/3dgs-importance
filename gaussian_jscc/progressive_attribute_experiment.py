@@ -297,11 +297,13 @@ def clean_response_loss(model, scene, pred, target, centers, seed):
 
 def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tier=None,
                     response_centers=None, response_seed=None, gradient_probe=None, shape_coverage=None,
-                    noiseless=False):
+                    noiseless=False, reconstruction=None):
     from .semantic_attribute_codec import attribute_objective
     latent_end = 59 + model.cfg.latent_dim
     f, y, active = data[..., :59], data[..., 59:latent_end], q > 0
-    pred, yh, wire = model.forward_cached(f, y, q, args.snr, noiseless=noiseless)
+    if reconstruction is None:
+        reconstruction = model.forward_cached(f, y, q, args.snr, noiseless=noiseless)
+    pred, yh, wire = reconstruction
     directions = directions_for(scene, f, active, cameras)
     if grouped_tier is not None:
         raw = to_raw(pred[active], scene.geometry, model)
