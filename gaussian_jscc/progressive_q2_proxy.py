@@ -83,7 +83,8 @@ def receiver_offsets(device, initial, final, train, history):
         strides[name] = generator.get_offset() - before
     offsets = [first]
     for row in history:
-        offsets.append(offsets[-1] + strides[row['scene']])
+        stride = 0 if row.get('path') == 'finite_noiseless' else strides[row['scene']]
+        offsets.append(offsets[-1] + stride)
     generator.set_offset(offsets[-1])
     if not torch.equal(generator.get_state(), final):
         raise ValueError('archived endpoint does not match the paired batch shape and receiver noise schedule')

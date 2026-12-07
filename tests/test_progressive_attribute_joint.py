@@ -707,6 +707,28 @@ def test_paired_q3_photo_replays_archived_updates_and_actual_test_views(tmp_path
         assert paired['awgn']['channel_uses_per_attempt'][0][0] == paired['awgn']['channel_uses_per_attempt'][0][1]
 
 
+def test_q3_path_rotation_resumes_between_paired_source_updates(tmp_path, response_source):
+    from gaussian_jscc import progressive_receiver_trials as trial
+    run, _ = response_source
+    source = tmp_path/'matched_source'
+    args = joint.parser().parse_args(['--run', str(run), '--out', str(source), '--alternate-tiers',
+        '--clean-photo-supervision', '--finite-noiseless-every', '1', '--steps-per-scene', '8', '--device', 'cpu'])
+    joint.main(args)
+    out = tmp_path/'alternating_paths'
+    trial.main(source, out, trial.ALTERNATING_Q3, device_name='cpu', through_step=1)
+    trial.main(source, out, trial.ALTERNATING_Q3, device_name='cpu', resume=True)
+    archived = [json.loads(l) for l in (source/'metrics/loss.jsonl').read_text().splitlines()]
+    archived = [row for row in archived if row['phase'] == 'q3_pass_2']
+    rows = [json.loads(l) for l in (out/'metrics/loss.jsonl').read_text().splitlines()]
+    assert len(rows) == 2*len(archived)
+    for noisy, clean, ref in zip(rows[::2], rows[1::2], archived, strict=True):
+        assert (noisy['path'], clean['path']) == ('awgn', 'finite_noiseless')
+        for field in ('scene', 'reference_update', 'views'):
+            assert noisy[field] == clean[field] == ref[field]
+    assert json.loads((out/'training_verified.json').read_text())['receiver_rng_matches_archive']
+    assert (out/'complete.json').exists()
+
+
 def test_uniform_q1_receiver_trials_share_initialization_noise_and_cameras(tmp_path, response_source):
     from gaussian_jscc import progressive_receiver_trials as trial
     run, _ = response_source

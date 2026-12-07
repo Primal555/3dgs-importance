@@ -33,9 +33,10 @@ from .render_validation import append_json
 
 
 MATURE_ARM = 'q3_rx_mature_codeword25'
+ALTERNATING_Q3 = 'q3_alternating_finite_awgn'
 CODEWORD_ARMS = {'q3_rx_codeword25': .25, 'q3_rx_codeword50': .50, MATURE_ARM: .25}
 Q3_RECEIVER_ARMS = ('q3_rx_control', 'q3_rx_noisy_anchor', *CODEWORD_ARMS)
-ARMS = ('q3_photo', 'q3_finite_anchor', 'q1_pointwise', 'q1_spatial', *Q3_RECEIVER_ARMS)
+ARMS = ('q3_photo', 'q3_finite_anchor', ALTERNATING_Q3, 'q1_pointwise', 'q1_spatial', *Q3_RECEIVER_ARMS)
 
 
 def checkpoint(run, label):
@@ -110,6 +111,9 @@ def prepare(run, arm, mature_teacher_run=None):
     specs = [s for s in parent['selected_scenes'] if s['role'] == 'train']
     history = archived_updates(run, phase, settings, specs, tier=tier)
     schedule = [(r['reference_update'], r['scene'], r['views']) for r in history]
+    if arm == ALTERNATING_Q3:
+        history = [dict(row, path=path) for row in history for path in ('awgn', 'finite_noiseless')]
+        schedule = [(r['reference_update'], r['scene'], r['views'], r['path']) for r in history]
     plan = dict(version='progressive_receiver_trials_v1', arm=arm, tier=tier, source_run=str(run),
                 source_stage=source_stage, source_step=source_step, source_codec_id=source_id,
                 control_codec_id=final['codec_id'], control_stage='final', channel=model.layer_config.to_dict(),
@@ -119,6 +123,11 @@ def prepare(run, arm, mature_teacher_run=None):
                 receiver_rng='archived '+phase['lane']+' stream', **{k: parent[k] for k in (
                     'semantic_slot', 'selected_scenes', 'scene_records', 'evaluation', 'render_weights',
                     'attribute_supervision', 'local_response', 'cost_protocol')})
+    if arm == ALTERNATING_Q3:
+        plan['alternating_paths'] = dict(order=['awgn', 'finite_noiseless'], updates_per_path=len(history)//2,
+                                        monitor_step=len(history)//2, windows='same archived cameras per pair')
+        # Replay the q3 refinement objective for both paths. The semantic endpoints are frozen.
+        plan['attribute_supervision'] = dict(plan['attribute_supervision'], semantic_anchor_weight=0.)
     if tier == 1:
         plan['initial_receiver_sha256'] = state_digest(model.q1_receiver.state_dict())
         plan['trainable_parameters'] = sum(p.numel() for p in model.q1_receiver.parameters())
@@ -195,7 +204,7 @@ def evaluate(run, out, model, parent, plan, settings, device):
     model.eval().requires_grad_(False)
     perceptual = LPIPSEvaluator(device) if settings.lpips else None
     finite_trial = 'finite_anchor' in plan
-    paired_clean = finite_trial or 'receiver_only' in plan
+    paired_clean = finite_trial or 'receiver_only' in plan or 'alternating_paths' in plan
     control = None
     if finite_trial:
         control, _, _, _ = load_endpoint(run)
@@ -278,7 +287,8 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
     train_scenes, inputs, cameras = {}, {}, {}
     anchor = plan.get('finite_anchor')
     noisy_anchor = plan.get('noisy_anchor')
-    monitor_plan = anchor or receiver_only
+    alternating = plan.get('alternating_paths')
+    monitor_plan = anchor or receiver_only or alternating
     targets = {}
     codeword_targets = {}
     comparison_targets = {} if start_teacher is not None else targets
@@ -331,7 +341,7 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
     def window(row):
         return [cameras[row['scene']][key] for key in row['views']]
 
-    def awgn(row, anchor_weight=0., *, comparison=False):
+    def channel_update(row, anchor_weight=0., *, comparison=False):
         name, reference = row['scene'], row['reference_update']
         references = codeword_targets if codeword else targets
         if comparison:
@@ -340,7 +350,7 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
         if plan['tier'] == 1:
             model.neighbor.eval()
         return update(model, train_scenes[name], plan['tier'], (reference-1)//len(train_scenes)+1,
-            window(row), settings, supervision=plan['attribute_supervision'], teacher=teacher,
+            window(row), settings, path=row['path'], supervision=plan['attribute_supervision'], teacher=teacher,
             render_weights=plan['render_weights'], response_weight=plan['local_response']['weight'],
             response_seed=settings.seed+900001*reference, frozen_inputs=inputs[name], photo_rgb_weight=plan['photo_rgb_weight'],
             noisy_anchor=references[name] if anchor_weight else None, noisy_anchor_weight=anchor_weight)
@@ -375,11 +385,11 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
                 calibration['calibration_from'] = str(calibration_from)
             elif anchor:
                 calibration = calibrate(model, optimizer, device, history[:anchor['calibration_windows']],
-                                        awgn, finite, anchor['gradient_norm_ratio'])
+                                        channel_update, finite, anchor['gradient_norm_ratio'])
             else:
                 calibration = calibrate_noisy(model, optimizer, device, history[:noisy_anchor['calibration_windows']],
-                                              awgn, noisy_anchor['gradient_norm_ratio'],
-                                              (lambda r,w: awgn(r,w,comparison=True)) if codeword else None,
+                                              channel_update, noisy_anchor['gradient_norm_ratio'],
+                                              (lambda r,w: channel_update(r,w,comparison=True)) if codeword else None,
                                               reference='start_codeword' if plan['arm'] == MATURE_ARM else 'semantic')
             calibration['schedule_sha256'] = plan['schedule_sha256']
             json_write(calibration_path, calibration)
@@ -416,7 +426,11 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
         if offsets is not None and torch.cuda.default_generators[index].get_offset() != offsets[i]:
             raise RuntimeError(f'receiver noise differs at update {i+1}')
         optimizer.zero_grad(set_to_none=True)
-        loss, metrics = awgn(row, weight if noisy_anchor else 0.)
+        loss, metrics = channel_update(row, weight if noisy_anchor else 0.)
+        if alternating:
+            metrics['path'] = row['path']
+            if i == 0 and not math.isclose(loss, row['loss'], rel_tol=1e-3, abs_tol=1e-7):
+                raise RuntimeError('first AWGN update does not reproduce the archived q3 refinement')
         if noisy_anchor:
             metrics['awgn_loss'] = loss - metrics['weighted_noisy_anchor_loss']
         if anchor:
