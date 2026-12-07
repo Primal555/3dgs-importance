@@ -59,9 +59,17 @@ def parser():
                    help='train and evaluate only q1 from scratch with a transmitter content gate')
     p.add_argument('--q1-shape-supervision', action='store_true',
                    help='train only q1 with visible ellipse coverage and shape-only rendering on its AWGN output')
+    p.add_argument('--symbol-power', choices=('none', 'amplitude', 'matched'), default='none',
+                   help='learn symbol gains with either inverse scaling or a matched linear receiver')
+    p.add_argument('--through-tier', type=int, choices=(1, 2, 3),
+                   help='train and test through this uniform tier in a three-tier scratch run')
     p.add_argument('--bootstrap-steps', type=int,
                    help='total per layer across training scenes (500 eight-tier, 8000 three-tier)')
     p.add_argument('--render-steps', type=int, help='updates per layer (500 for grouped attributes or q1 shape, 250 otherwise)')
+    p.add_argument('--bootstrap-finite-steps', type=int, default=0,
+                   help='additional finite-noiseless updates interleaved into each bootstrap phase')
+    p.add_argument('--render-finite-steps', type=int, default=0,
+                   help='additional finite-noiseless updates interleaved into each render phase')
     p.add_argument('--neighbor-steps', type=int,
                    help='mixed-layout receiver-only updates (200 eight-tier, 0 three-tier)')
     p.add_argument('--bootstrap-lr', type=float, default=1e-4)
@@ -95,14 +103,26 @@ def schedule(args, layers):
     rows = []
     stages = ('joint',) if args.three_tier_joint else range(1, layers+1)
     for layer in stages:
-        rows.extend([dict(stage=layer, phase='bootstrap', steps=args.bootstrap_steps, lr=args.bootstrap_lr),
-                     dict(stage=layer, phase='render', steps=args.render_steps, lr=args.render_lr)])
+        for kind, noisy, clean, lr in (
+                ('bootstrap', args.bootstrap_steps, args.bootstrap_finite_steps, args.bootstrap_lr),
+                ('render', args.render_steps, args.render_finite_steps, args.render_lr)):
+            row = dict(stage=layer, phase=kind, steps=noisy+clean, lr=lr)
+            if clean:
+                row.update(awgn_steps=noisy, finite_noiseless_steps=clean)
+            rows.append(row)
     if args.neighbor_steps:
         rows.append(dict(stage=layers+1, phase='neighbor', steps=args.neighbor_steps, lr=args.neighbor_lr))
     return rows
 
 
 def validate_settings(args):
+    if (args.symbol_power != 'none' or args.through_tier is not None or
+            args.bootstrap_finite_steps or args.render_finite_steps) and (
+            not args.three_tier_scratch or args.neighbor_steps or
+            args.q1_shape_supervision or args.q1_content_gate):
+        raise ValueError('symbol power, tier limits and finite rotation require ordinary three-tier scratch training')
+    if min(args.bootstrap_finite_steps, args.render_finite_steps) < 0:
+        raise ValueError('finite-noiseless budgets must be nonnegative')
     if args.q1_shape_supervision and (not args.three_tier_scratch or args.grouped_attribute_supervision
                                       or args.q1_content_gate or args.neighbor_steps or not args.local_response_weight):
         raise ValueError('q1 shape pilot requires the three-tier scratch local-response baseline')
@@ -140,15 +160,19 @@ def prepare(args):
     if args.save_every is None:
         args.save_every = 250 if three else 50
     validate_settings(args)
-    cfg = LayerConfig(rates=THREE_RATES if three else EIGHT_RATES, hidden=args.hidden)
-    phases = schedule(args, 1 if args.q1_content_gate or args.q1_shape_supervision else cfg.layer_count)
+    cfg = LayerConfig(rates=THREE_RATES if three else EIGHT_RATES, hidden=args.hidden,
+                      symbol_power=args.symbol_power)
+    last_tier = 1 if args.q1_content_gate or args.q1_shape_supervision else args.through_tier or cfg.layer_count
+    phases = schedule(args, last_tier)
     plan = dict(version=cfg.family, channel=cfg.to_dict(), schedule=phases,
         total_updates=sum(phase['steps'] for phase in phases),
         semantic_slot=dict(checkpoint=args.semantic_checkpoint, accepted=['shared128', 'shared256', 'split128', 'split256', 'split_full_geometry128']),
         settings={k: v for k, v in vars(args).items()
                   if k not in ('resume', 'dry_run', 'out', 'device', 'three_tier_scratch', 'three_tier_joint',
                                'grouped_attribute_supervision', 'equal_attribute_weights', 'grouped_latent_supervision',
-                               'q1_content_gate', 'q1_shape_supervision', 'record_symbol_diagnostics', 'local_response_weight')},
+                               'q1_content_gate', 'q1_shape_supervision', 'record_symbol_diagnostics',
+                               'local_response_weight', 'symbol_power', 'through_tier',
+                               'bootstrap_finite_steps', 'render_finite_steps')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -156,6 +180,19 @@ def prepare(args):
         selection='fixed final; validation reports only; tests never select weights',
         cost_protocol='digital_side_file_v1; actual LDPC4096/6144 + 16QAM; no ARQ',
         cache='frozen semantic latents in CPU RAM, rebuilt on resume; never cache noisy receiver outputs')
+    if args.through_tier is not None:
+        plan['trained_rates'] = list(cfg.rates[:last_tier+1])
+    if args.bootstrap_finite_steps or args.render_finite_steps:
+        plan['finite_noiseless_rotation'] = 'interleave evenly per training scene; explicit AWGN budget retained'
+    if args.symbol_power != 'none':
+        plan['power'] = ('per-symbol gains before binary16 block/segment normalization; '
+                         'AWGN fixed at nominal unit complex power')
+        plan['symbol_power_training'] = dict(
+            receive=args.symbol_power, initial_filter_strength=1/(1+math.exp(3)) if args.symbol_power == 'matched' else 0.,
+            prior='training-only EMA of pre-gain first and second moments, rate 0.01'
+                  if args.symbol_power == 'matched' else None,
+            prefix='process each increment with its own receiver; freeze earlier increments',
+            settings='same source, optimizer, cameras, noise and seed in both arms')
     if args.record_symbol_diagnostics:
         plan['record_symbol_diagnostics'] = True
     if args.local_response_weight:
@@ -169,7 +206,8 @@ def prepare(args):
     if three:
         plan['semantic_slot']['accepted'] = [PRIVATE_ONLY]
         plan['bootstrap_validation_steps'] = sorted(
-            {v for v in (500, 2000, 4000, args.bootstrap_steps) if v <= args.bootstrap_steps})
+            {v + v*args.bootstrap_finite_steps//args.bootstrap_steps
+             for v in (500, 2000, 4000, args.bootstrap_steps) if v <= args.bootstrap_steps})
         plan['budget_reference'] = 'old 8/24/48 main had 8000 noisy minibatch updates for each prefix'
         plan['prefix_training'] = 'freeze the semantic model and all channel layers except the current increment'
     if args.grouped_attribute_supervision:
@@ -234,8 +272,9 @@ def prepare(args):
         locations = {s['name']: s for s in manifest(args.manifest)}
         specs = [dict(s, **{k: locations[s['name']][k] for k in ('ply', 'source')}) for s in specs]
     train = [s for s in specs if s['role'] == 'train']
-    if not train or any(row['steps'] % len(train) for row in plan['schedule']):
-        raise ValueError('each phase budget must be divisible by the training scene count')
+    if not train or any(row['steps'] % len(train) or row.get('finite_noiseless_steps', 0) % len(train)
+                        for row in plan['schedule']):
+        raise ValueError('each phase and condition budget must be divisible by the training scene count')
     for spec in specs:
         record = saved['scene_records'][spec['name']]
         if spec['role'] == 'train' and len(record['train_view_names']) < args.views_per_step:
@@ -377,7 +416,8 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         return batch_objective(model, scene, data, q, cameras, scales, args, **options)
     # Auxiliary already contains its explicit latent/attribute weights.
     loss, metrics = full_scene_step(model, list(zip(cache['training_batches'], layouts)), scene.geometry, args.snr,
-        'awgn', task, attr_weight=1., mode='replay', profile=True, **render_geometry_batches(model.semantic, scene, forward))
+        'none' if noiseless else 'awgn', task, attr_weight=1., mode='replay', profile=True,
+        **render_geometry_batches(model.semantic, scene, forward))
     if shape_weight is not None:
         metrics.update(task.metrics)
     return loss, dict(metrics, **probe)
@@ -484,6 +524,10 @@ def main(args, max_updates=None):
     device = device_for(args.device)
     torch.set_num_threads(args.cpu_threads); seed_all(args.seed)
     model = LayeredAttributeCodec(semantic, LayerConfig(**plan['channel']))
+    if model.symbol_power is not None:
+        initial_channel_sha256 = state_digest({
+            k: v for k, v in model.state_dict().items() if k.startswith(('encoders.', 'decoders.'))
+        })
     if args.q1_content_gate:
         # Preserve the ungated run's noise RNG stream when initializing the extra parameters.
         with torch.random.fork_rng(devices=[]):
@@ -491,7 +535,11 @@ def main(args, max_updates=None):
     model.to(device)
     layers = model.layer_config.layer_count
     q1_only = args.q1_content_gate or args.q1_shape_supervision
-    delivery_layers = [1] if q1_only else [*range(1, layers+1), 'mixed']
+    if q1_only or args.through_tier is not None:
+        delivery_layers = list(range(1, (1 if q1_only else args.through_tier)+1))
+    else:
+        delivery_layers = [*range(1, layers+1), 'mixed']
+    paired_power = model.symbol_power is not None
     out.mkdir(parents=True, exist_ok=True); json_write(out/'plan.json', plan)
     if args.grouped_attribute_supervision:
         print(f'Grouped supervision | per tier: {args.bootstrap_steps} attribute + {args.render_steps} render updates; '
@@ -539,10 +587,13 @@ def main(args, max_updates=None):
                 caches[scene.name]['shape_teacher'] = ShapeTeacher.build(model, scene, caches[scene.name],
                     out/'training_cache'/f'{scene.name}_visibility.pt', plan['semantic_slot']['state_sha256'])
     from .progressive_attribute_preflight import verify_execution
-    check_layers = 1 if q1_only else layers
+    check_layers = max(layer for layer in delivery_layers if isinstance(layer, int))
     print(f'Checking {check_layers} prefixes and received-file decoding on {device}', flush=True)
-    json_write(out/'execution_check.json', verify_execution(model, scenes[0],
-               caches[scenes[0].name]['batches'], args, out, max_layer=check_layers))
+    execution_check = verify_execution(model, scenes[0], caches[scenes[0].name]['batches'],
+                                       args, out, max_layer=check_layers)
+    if paired_power:
+        execution_check['initial_channel_sha256'] = initial_channel_sha256
+    json_write(out/'execution_check.json', execution_check)
     from comparison_baselines.run import _execute
     _execute(args.digital_python, 'comparison_baselines.digital_link',
              ['self-test', '--device', args.digital_device, '--snr-db', 30], out/'digital_preflight.log')
@@ -593,6 +644,8 @@ def main(args, max_updates=None):
         joint = phase['stage'] == 'joint'
         tasks = tier_phases[pi]
         optimizer = configure_stage(model, phase['stage'], phase['lr'])
+        power = model.symbol_power[phase['stage']-1] if paired_power else None
+        clean_steps = phase.get('finite_noiseless_steps', 0)
         if saved and saved['optimizer'] is not None and pi == progress['phase_index']:
             optimizer.load_state_dict(saved['optimizer'])
         saved = None
@@ -614,17 +667,21 @@ def main(args, max_updates=None):
         for step in range(progress['phase_step']+1, phase['steps']+1):
             index = (step-1) % len(train_scenes); scene = train_scenes[index]
             visit = (step-1)//len(train_scenes)+1
+            noiseless = visit*clean_steps//phase['steps'] > (visit-1)*clean_steps//phase['steps']
             optimizer.zero_grad(set_to_none=True)
             if device.type == 'cuda':
                 torch.cuda.synchronize(device)
             started = time.perf_counter()
+            if power is not None:
+                power.collecting = power.strength_logit is not None
             results = {}
             for cycle_phase, task in tasks:
                 tier = task['stage']
                 cycle = cycles[f'{cycle_phase}/{scene.name}']
                 cameras = [scene.cameras[i] for i in cycle.next(args.views_per_step)]
                 loss, metrics = train_update(model, scene, caches[scene.name], task, visit, cameras, scales,
-                                             args, index, global_step=progress['step']+1, shape_weight=shape_weight)
+                                             args, index, global_step=progress['step']+1, shape_weight=shape_weight,
+                                             noiseless=noiseless)
                 if not torch.isfinite(loss):
                     raise RuntimeError(f'nonfinite training loss at layer {tier}')
                 results[tier] = dict(loss=float(loss), views=[str(c.image_name) for c in cameras],
@@ -637,14 +694,25 @@ def main(args, max_updates=None):
                 metrics = dict(loss=fmean(r['loss'] for r in results.values()), tier_metrics=results)
             else:
                 metrics = results[phase['stage']]
+            if noiseless and power is not None:
+                for param in power.parameters():
+                    param.grad = None
             norm = torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad],
                                                  float('inf'), error_if_nonfinite=True)
             optimizer.step()
+            if power is not None:
+                power.finish_step()
             if device.type == 'cuda':
                 torch.cuda.synchronize(device)
             progress['step'] += 1; progress['phase_step'] = step
             row = dict(step=progress['step'], phase=phase['phase'], layer=phase['stage'], phase_step=step,
                 scene=scene.name, grad_norm=float(norm), seconds=time.perf_counter()-started, **metrics)
+            if clean_steps:
+                row['path'] = 'finite_noiseless' if noiseless else 'awgn'
+            if power is not None and (step == 1 or step % 250 == 0):
+                row['symbol_gains'] = power.gains().detach()[::2].tolist()
+                if power.strength_logit is not None:
+                    row['filter_strength'] = float(power.strength_logit.detach().sigmoid())
             append_json(out/'metrics/loss.jsonl', row)
             if step == 1 or step % 10 == 0:
                 label = 'joint' if joint else f'layer {phase["stage"]}'
@@ -690,7 +758,7 @@ def main(args, max_updates=None):
         for scene in scenes:
             assess(model, scene, caches[scene.name]['batches'], args, out/'evaluation/final'/scene.name,
                 scope='test', layers=delivery_layers, perceptual=perceptual,
-                actual=True, core_comparison=args.neighbor_steps > 0)
+                actual=True, core_comparison=args.neighbor_steps > 0, paired_reconstruction=paired_power)
     complete = dict(status='complete', version=plan['version'], step=progress['step'], semantic_frozen_verified=True,
                     codec_id=model.identity(), rates=list(model.layer_config.rates), selection='fixed_final')
     if args.three_tier_joint:
@@ -702,6 +770,8 @@ def main(args, max_updates=None):
     if args.q1_shape_supervision:
         complete.update(q1_shape_supervision=True, rates=[0, model.layer_config.rates[1]],
                         shape_calibration=progress['shape_calibration'])
+    if args.through_tier is not None:
+        complete['rates'] = plan['trained_rates']
     json_write(out/'complete.json', complete); write_review(out)
     print(json.dumps(complete), flush=True)
     return complete

@@ -1,6 +1,7 @@
 """Progressive packet boundary and actual three-file digital side accounting."""
 from pathlib import Path
 import json
+import math
 import struct
 
 import numpy as np
@@ -43,7 +44,7 @@ def read_scale_frame(data, q, *, magic=b'SCE8'):
     return result
 
 
-def packet_metadata(model, scene, qs, condition, blocks_per_batch, identity):
+def packet_metadata(model, scene, qs, condition, blocks_per_batch, identity, *, noise_variance=None):
     cfg = model.layer_config
     header = dict(packet_protocol=cfg.family, model_id=identity,
         config=dict(rates=list(model.layer_config.rates)),
@@ -52,6 +53,8 @@ def packet_metadata(model, scene, qs, condition, blocks_per_batch, identity):
         geometry=scene.geometry.to_dict(), snr_db=float(condition),
         neighbor=bool(model.neighbor_enabled), block_size=model.cfg.block_size,
         blocks_per_batch=blocks_per_batch)
+    if model.symbol_power is not None:
+        header['noise_variance'] = (10**(-condition/10)/2 if noise_variance is None else noise_variance)
     return encode_metadata(header, qs.numpy())
 
 
@@ -70,7 +73,9 @@ def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=Fa
     cfg = model.layer_config
     magic = f'SCE{cfg.layer_count}'.encode('ascii')
     condition = snr if condition_snr is None else condition_snr
-    (out/'metadata.bin').write_bytes(packet_metadata(model, scene, qs, condition, cached[0].shape[0], model.identity()))
+    (out/'metadata.bin').write_bytes(packet_metadata(
+        model, scene, qs, condition, cached[0].shape[0], model.identity(),
+        noise_variance=0. if noiseless else 10**(-snr/10)/2))
     (out/'xyz.bin').write_bytes(encode_positions(units, qs.to(device), model.cfg))
     generator = torch.Generator(device=device).manual_seed(seed)
     frames, payload = [], []
@@ -105,6 +110,12 @@ def receive_packet(model, packet, *, filter_received=None):
             h['arm'] != model.semantic.arm or h['neighbor'] != bool(model.neighbor_enabled) or
             h['block_size'] != model.cfg.block_size):
         raise ValueError('receiver model/packet identity mismatch')
+    receiver_options = {}
+    if model.symbol_power is not None:
+        noise = h['noise_variance']
+        if not math.isfinite(noise) or noise < 0:
+            raise ValueError('invalid per-real-component noise variance')
+        receiver_options['noise_variance'] = noise
     device = next(model.parameters()).device
     geometry = Geometry(**h['geometry'])
     model.eval(); model.set_scene_geometry(geometry)
@@ -129,7 +140,7 @@ def receive_packet(model, packet, *, filter_received=None):
         signal = signal[..., :model.prefix_widths[int(tiers.max())]]
         if filter_received is not None:
             signal = filter_received(signal, tiers)
-        y, _ = model.receive(signal, gains, tiers, xyz, h['snr_db'])
+        y, _ = model.receive(signal, gains, tiers, xyz, h['snr_db'], **receiver_options)
         pred = model.semantic.decode(y, tiers > 0, xyz)
         rows.append(to_raw(pred[tiers > 0], geometry, model).cpu())
         offset += n; symbol_offset += count; scale_offset += length

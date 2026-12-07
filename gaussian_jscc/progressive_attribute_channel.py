@@ -10,6 +10,7 @@ from torch import nn
 
 from .channel_spatial import ChannelSpatialDenoiser
 from .codec import channel
+from .matched_symbol_power import SymbolPower
 from .modular_config import ModularCodecConfig
 from .position_delivery import delivered_positions
 from .progressive_pair_channel import BandMapping, PairMatcher
@@ -39,6 +40,7 @@ class LayerConfig:
     uniform_q1_receiver: str = 'none'
     pair_mode: str = 'none'
     q3_decoder_extra_hidden: int = 0
+    symbol_power: str = 'none'
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
@@ -51,7 +53,10 @@ class LayerConfig:
                 self.pair_mode not in ('none', 'random', 'nearest') or
                 type(self.q3_decoder_extra_hidden) is not int or self.q3_decoder_extra_hidden < 0 or
                 (self.q3_decoder_extra_hidden and (self.rates != THREE_RATES or self.pair_mode != 'none')) or
-                (self.pair_mode != 'none' and self.rates != THREE_RATES)):
+                (self.pair_mode != 'none' and self.rates != THREE_RATES) or
+                self.symbol_power not in ('none', 'amplitude', 'matched') or
+                (self.symbol_power != 'none' and (self.rates != THREE_RATES or self.pair_mode != 'none'
+                                                 or self.q2_proxy_samples))):
             raise ValueError('supported progressive rate table and positive channel dimensions required')
 
     def to_dict(self):
@@ -67,6 +72,8 @@ class LayerConfig:
             del config['pair_mode']
         if not self.q3_decoder_extra_hidden:
             del config['q3_decoder_extra_hidden']
+        if self.symbol_power == 'none':
+            del config['symbol_power']
         return config
 
     def receiver_config(self):
@@ -153,6 +160,9 @@ class LayeredAttributeCodec(nn.Module):
             spatial.channel_denoiser_mode = c.uniform_q1_receiver
             self.q1_receiver = ChannelSpatialDenoiser(spatial, 1)
         self.register_buffer('neighbor_enabled', torch.tensor(False))
+        self.symbol_power = (nn.ModuleList(SymbolPower(w, matched=c.symbol_power == 'matched')
+                                          for w in self.segment_widths)
+                             if c.symbol_power != 'none' else None)
         self.active_stage = None
         self.train_semantic = False
 
@@ -248,7 +258,7 @@ class LayeredAttributeCodec(nn.Module):
                 raise ValueError('cached q1 estimate does not match the sender')
             q2_proxy = q2_proxy.to(y)
         proxy = torch.zeros_like(y)
-        segments, scales = [], []
+        segments, scales, proxy_segments = [], [], []
         for j in range(1, highest+1):
             donors = q >= j
             estimate = q2_proxy if j == 2 and q2_proxy is not None else proxy
@@ -258,6 +268,9 @@ class LayeredAttributeCodec(nn.Module):
                 raw = self.encoders[j-1](pair.transform(inputs), snr, pair.high)
             else:
                 raw = self.encoders[j-1](inputs, snr)
+            power = self.symbol_power[j-1] if self.symbol_power is not None else None
+            if power is not None:
+                raw = power.amplify(raw, donors)
             signal, gain = normalize_segment(raw, donors, self.layer_config.power_floor)
             segments.append(signal)
             scales.append(gain)
@@ -269,12 +282,15 @@ class LayeredAttributeCodec(nn.Module):
                         if highest == 2:
                             continue
                     # Higher enhancement layers still simulate their noiseless decoder prefix.
-                    proxy = self.sender_advance(j, torch.cat(segments, -1), torch.stack(scales, 1), proxy, donors, snr)
+                    if power is not None:
+                        proxy_segments.append(power.recover(signal, gain, 0.))
+                    prefix = proxy_segments if self.symbol_power is not None else segments
+                    proxy = self.sender_advance(j, torch.cat(prefix, -1), torch.stack(scales, 1), proxy, donors, snr)
         signal = torch.cat(segments, -1)
         gains = torch.stack(scales, 1)
         return signal, gains
 
-    def receive(self, received, scales, q, xyz, snr, *, neighbor=True):
+    def receive(self, received, scales, q, xyz, snr, *, neighbor=True, noise_variance=None):
         validate_tiers(q, self.layer_config.layer_count)
         highest = int(q.max())
         if (received.shape != (*q.shape, self.prefix_widths[highest]) or
@@ -288,6 +304,14 @@ class LayeredAttributeCodec(nn.Module):
         if not torch.isfinite(received[available]).all():
             raise ValueError('nonfinite received symbol')
         signal = received.masked_fill(~available, 0)
+        if self.symbol_power is not None:
+            if noise_variance is None:
+                noise_variance = 10**(-snr/10)/2
+            signal = torch.cat([
+                power.recover(signal[..., lo:hi], scales[:, i], noise_variance)
+                for i, (power, lo, hi) in enumerate(zip(
+                    self.symbol_power[:highest], self.prefix_widths, self.prefix_widths[1:]))
+            ], -1).masked_fill(~available, 0)
         previous = signal.new_zeros(*q.shape, self.cfg.latent_dim)
         for j in range(1, highest+1):
             pair = self.matcher.layout(xyz, q) if j == 3 and self.matcher is not None else None
@@ -343,7 +367,10 @@ class LayeredAttributeCodec(nn.Module):
                     or channel_noise.shape[-1] < z.shape[-1]):
                 raise ValueError('paired noise must cover the original block and transmitted prefix')
             received = z + channel_noise[..., :z.shape[-1]]
-        yh, core = self.receive(received, scales, q, side, condition, neighbor=neighbor)
+        receiver_options = {}
+        if self.symbol_power is not None:
+            receiver_options['noise_variance'] = 0. if noiseless else 10**(-snr/10)/2
+        yh, core = self.receive(received, scales, q, side, condition, neighbor=neighbor, **receiver_options)
         pred = self.semantic.decode(yh, q > 0, side)
         mask = self.symbol_mask(q, z.shape[-1])
         power = z.square().masked_fill(~mask, 0).sum() / (mask.sum()/2).clamp_min(1)
@@ -362,10 +389,14 @@ def configure_stage(model, stage, lr, *, train_semantic=False):
         p.grad = None
     if stage == 'joint':
         modules = (model.encoders, model.decoders)
+        if model.symbol_power is not None:
+            modules += (model.symbol_power,)
     elif stage == neighbor_stage:
         modules = (model.neighbor,)
     else:
         modules = (model.encoders[stage-1], model.decoders[stage-1])
+        if model.symbol_power is not None:
+            modules += (model.symbol_power[stage-1],)
     for module in modules:
         module.requires_grad_(True)
     model.semantic.requires_grad_(train_semantic)
@@ -377,4 +408,8 @@ def configure_stage(model, stage, lr, *, train_semantic=False):
 
 def frozen_digest(model):
     names = {name for name, p in model.named_parameters() if p.requires_grad}
+    if model.symbol_power is not None:
+        for i, power in enumerate(model.symbol_power):
+            if power.strength_logit is not None and power.strength_logit.requires_grad:
+                names.update((f'symbol_power.{i}.mean', f'symbol_power.{i}.second_moment'))
     return state_digest({k: v for k, v in model.state_dict().items() if k not in names and k != 'neighbor_enabled'})

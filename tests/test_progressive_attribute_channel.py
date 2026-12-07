@@ -606,6 +606,48 @@ def test_packet_receiver_and_real_serialized_cost(tmp_path, rates):
             receive_packet(model, root)
 
 
+def test_matched_symbol_power_prefix_packet_and_gradient(tmp_path):
+    base, geometry, f, y, active = fixture(PRIVATE_ONLY, THREE_RATES)
+    cfg = dict(base.layer_config.to_dict(), symbol_power='matched')
+    model = LayeredAttributeCodec(copy.deepcopy(base.semantic), LayerConfig(**cfg))
+    model.load_state_dict(base.state_dict(), strict=False)
+    model.set_scene_geometry(geometry)
+    optimizer = configure_stage(model, 2, 1e-4)
+    with torch.no_grad():
+        for power in model.symbol_power:
+            power.logits.copy_(torch.linspace(-.5, .5, len(power.logits)))
+    lower = frozen_digest(model)
+    q = (torch.arange(16).reshape(2, 8) % 2 + 1) * active
+    data = torch.cat((f, y), -1)
+    ids = torch.arange(16).reshape(2, 8).masked_fill(~active, -1)
+    scene = SimpleNamespace(geometry=geometry, groups=[f], group_ids=[ids],
+                            raw=to_raw(f[active], geometry, model), name='tiny')
+    code, scale = model.encode(y, q, 10.)
+    prefix, prefix_scale = model.encode(y, q.clamp_max(1), 10.)
+    torch.testing.assert_close(prefix, code[..., :16], atol=0, rtol=0)
+    torch.testing.assert_close(prefix_scale, scale[:, :1], atol=0, rtol=0)
+    for noiseless in (True, False):
+        root = tmp_path / str(noiseless)
+        measured, _ = export_packet(model, scene, [data], [q], 10., 101, root,
+                                    noiseless=noiseless, condition_snr=5.)
+        expected, _ = decode_cached(model, scene, [data], [q], 10., 101,
+                                    noiseless=noiseless, condition_snr=5.)
+        torch.testing.assert_close(receive_packet(model, root), expected, atol=0, rtol=0)
+        assert measured['payload_complex_symbols'] == int(torch.tensor(THREE_RATES)[q].sum())
+    model.train()
+    power = model.symbol_power[1]
+    power.collecting = True
+    before = power.second_moment.clone()
+    value, _, _ = model.forward_cached(f, y, q, 10.)
+    value[active].square().mean().backward()
+    assert power.logits.grad.norm() > 0 and power.strength_logit.grad.abs() > 0
+    assert torch.equal(before, power.second_moment)
+    optimizer.step()
+    power.finish_step()
+    assert not torch.equal(before, power.second_moment)
+    assert frozen_digest(model) == lower
+
+
 @pytest.mark.parametrize('grouped', [False, True])
 def test_full_scene_replay_gradient_matches_direct(grouped):
     model, geometry, f, y, active = fixture(PRIVATE_ONLY, THREE_RATES) if grouped else fixture()
@@ -774,7 +816,8 @@ def test_slot_unfilled_plan_and_reject_unfinished(tmp_path):
 
 @pytest.mark.parametrize('mode', ['eight', 'three-tier-scratch', 'three-tier-joint',
                                   'grouped-attribute-supervision', 'equal-attribute-weights',
-                                  'grouped-latent-supervision', 'q1-content-gate', 'local-response', 'q1-shape-supervision'])
+                                  'grouped-latent-supervision', 'q1-content-gate', 'local-response',
+                                  'q1-shape-supervision', 'matched-symbol-power'])
 def test_training_resume_across_layer_transition(tmp_path, mode):
     # Real source loader, semantic weights, optimizer phases and renderer VJPs.
     # Final digital delivery is tested separately; this test avoids subprocesses.
@@ -804,10 +847,13 @@ def test_training_resume_across_layer_transition(tmp_path, mode):
             return []
         def args(name, profile=mode):
             flags = [] if profile == 'eight' else ['--'+profile]
-            if profile in ('local-response', 'q1-shape-supervision'):
+            if profile in ('local-response', 'q1-shape-supervision', 'matched-symbol-power'):
                 flags = ['--three-tier-scratch', '--attribute-weight', '0.02', '--local-response-weight', '0.1']
                 if profile == 'q1-shape-supervision':
                     flags.append('--q1-shape-supervision')
+                if profile == 'matched-symbol-power':
+                    flags += ['--symbol-power', 'matched', '--through-tier', '2',
+                              '--bootstrap-finite-steps', '2', '--render-finite-steps', '2']
             if profile in ('q1-content-gate', 'equal-attribute-weights', 'grouped-latent-supervision'):
                 flags.append('--grouped-attribute-supervision')
             if '--grouped-attribute-supervision' in flags:
@@ -820,7 +866,8 @@ def test_training_resume_across_layer_transition(tmp_path, mode):
         with patch.object(entry, 'assess', side_effect=assessment):
             entry.main(args('full'))
             resumed = args('resumed')
-            entry.main(resumed, max_updates=3 if joint or gated or shaped else 5)
+            interrupt = 9 if mode == 'matched-symbol-power' else 3 if joint or gated or shaped else 5
+            entry.main(resumed, max_updates=interrupt)
             resumed.resume = True
             if mode in ('equal-attribute-weights', 'grouped-latent-supervision'):
                 wrong = args('resumed', 'grouped-attribute-supervision')
@@ -835,7 +882,7 @@ def test_training_resume_across_layer_transition(tmp_path, mode):
         expected = {'eight': 34, 'three-tier-scratch': 12, 'three-tier-joint': 4,
                     'grouped-attribute-supervision': 12, 'equal-attribute-weights': 12,
                     'grouped-latent-supervision': 12, 'q1-content-gate': 4, 'local-response': 12,
-                    'q1-shape-supervision': 4}
+                    'q1-shape-supervision': 4, 'matched-symbol-power': 16}
         assert a['progress'] == b['progress'] and a['progress']['step'] == expected[mode]
         if mode == 'local-response':
             rows = [json.loads(line) for line in (tmp_path/'full/metrics/loss.jsonl').read_text().splitlines()]
@@ -879,6 +926,12 @@ def test_training_resume_across_layer_transition(tmp_path, mode):
             for line in (tmp_path/'full/metrics/loss.jsonl').read_text().splitlines():
                 row = json.loads(line)
                 assert row.get('visible_footprint_loss', row.get('shape_render_mse')) > 0
+        elif mode == 'matched-symbol-power':
+            assert a['plan']['trained_rates'] == [0, 8, 24]
+            assert ('truck', 'validation', False, 'layer_02', [1, 2]) in calls
+            assert ('drjohnson', 'test', True, 'final', [1, 2]) in calls
+            rows = list(map(json.loads, (tmp_path/'full/metrics/loss.jsonl').read_text().splitlines()))
+            assert [r['path'] for r in rows] == (['awgn']*2 + ['finite_noiseless']*2)*4
         elif three:
             assert ('truck', 'validation', False, 'layer_02_bootstrap_00002', [2]) in calls
             assert ('truck', 'validation', False, 'layer_03', [2, 3]) in calls
