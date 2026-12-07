@@ -186,7 +186,7 @@ class LayeredAttributeCodec(nn.Module):
         spec = dict(semantic=self.cfg.to_dict(), arm=self.semantic.arm, channel=self.layer_config.to_dict())
         return hashlib.sha256((json.dumps(spec, sort_keys=True)+state_digest(self.state_dict())).encode()).hexdigest()
 
-    def advance(self, layer, received, scales, previous, active, snr, *, pair=None):
+    def advance(self, layer, received, scales, previous, active, snr, *, pair=None, decoder=None):
         prefix = received[..., :self.prefix_widths[layer]]
         gains = torch.cat([scales[:, j:j+1].expand(-1, width)
                            for j, width in enumerate(self.segment_widths[:layer])], dim=1)
@@ -199,11 +199,15 @@ class LayeredAttributeCodec(nn.Module):
         if layer > 1:
             inputs.append(previous if pair is None else pair.transform(previous))
         value = torch.cat(inputs, -1)
+        decoder = self.decoders[layer-1] if decoder is None else decoder
         if pair is None:
-            delta = self.decoders[layer-1](value, snr)
+            delta = decoder(value, snr)
         else:
-            delta = pair.transform(self.decoders[layer-1](value, snr, pair.high))
+            delta = pair.transform(decoder(value, snr, pair.high))
         return previous + delta.masked_fill(~active[..., None], 0)
+
+    def sender_advance(self, *args, **kwargs):
+        return self.advance(*args, **kwargs)
 
     @torch.no_grad()
     def mean_q1_recovery(self, signal, scales, active, snr, first_block):
@@ -265,7 +269,7 @@ class LayeredAttributeCodec(nn.Module):
                         if highest == 2:
                             continue
                     # Higher enhancement layers still simulate their noiseless decoder prefix.
-                    proxy = self.advance(j, torch.cat(segments, -1), torch.stack(scales, 1), proxy, donors, snr)
+                    proxy = self.sender_advance(j, torch.cat(segments, -1), torch.stack(scales, 1), proxy, donors, snr)
         signal = torch.cat(segments, -1)
         gains = torch.stack(scales, 1)
         return signal, gains

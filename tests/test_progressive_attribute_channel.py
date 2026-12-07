@@ -44,6 +44,44 @@ def fixture(arm='split128', rates=EIGHT_RATES):
     return model, geometry, f, y, active
 
 
+@pytest.mark.parametrize('arm', ['amplitude', 'covariance'])
+def test_tier_protection_energy_prefix_and_receiver_adaptation(arm):
+    from gaussian_jscc.progressive_symbol_protection import ProtectedCodec
+    base, geom, features, latent, active = fixture(PRIVATE_ONLY, THREE_RATES)
+    prior = dict(mean=torch.linspace(-.2,.2,96), covariance=torch.eye(96,dtype=torch.double))
+    model = ProtectedCodec(base, arm, prior)
+    model.set_scene_geometry(geom)
+    q = 3*active.long()
+    full, scales = base.encode(latent, q, 10.)
+    if arm == 'amplitude':
+        with torch.no_grad():
+            for param in model.logits:
+                param.copy_(torch.linspace(-.6,.6,len(param)))
+    for tier in (1,2,3):
+        adam = model.optimizer(tier, 1e-5)
+        tiers = q.clamp_max(tier)
+        code, scale = model.encode(latent, tiers, 10.)
+        full_code, _ = model.encode(latent, q, 10.)
+        assert torch.equal(code, full_code[..., :model.prefix_widths[tier]])
+        assert torch.equal(scale,scales[:,:tier])
+        for lo,hi in zip(model.prefix_widths[:tier],model.prefix_widths[1:tier+1]):
+            torch.testing.assert_close(code[...,lo:hi].square().sum((1,2)),
+                                       full[...,lo:hi].square().sum((1,2)))
+        if arm == 'amplitude':
+            torch.testing.assert_close(model.transform_segments(code,tiers,True),full[...,:code.shape[-1]])
+        else:
+            assert torch.equal(code, full[...,:code.shape[-1]])
+        model.path = 'awgn'
+        value, _, _ = model.forward_cached(features,latent,tiers,10.)
+        adam.zero_grad()
+        value.square().mean().backward()
+        assert any(p.grad is not None for p in model.decoders[tier-1].parameters())
+        if arm == 'amplitude':
+            assert model.logits[tier-1].grad.norm() > 0
+        adam.step()
+        assert all(p.grad is None for p in model.sender_prefix.parameters())
+
+
 def test_deeper_q3_preserves_initial_codewords_decoding_and_archived_adam():
     from gaussian_jscc.progressive_receiver_trials import deepen_q3
     base, _, _, y, active = fixture(PRIVATE_ONLY, THREE_RATES)
