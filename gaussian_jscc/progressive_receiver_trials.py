@@ -32,7 +32,8 @@ from .rendering import RenderReference
 from .render_validation import append_json
 
 
-CODEWORD_ARMS = {'q3_rx_codeword25': .25, 'q3_rx_codeword50': .50}
+MATURE_ARM = 'q3_rx_mature_codeword25'
+CODEWORD_ARMS = {'q3_rx_codeword25': .25, 'q3_rx_codeword50': .50, MATURE_ARM: .25}
 Q3_RECEIVER_ARMS = ('q3_rx_control', 'q3_rx_noisy_anchor', *CODEWORD_ARMS)
 ARMS = ('q3_photo', 'q3_finite_anchor', 'q1_pointwise', 'q1_spatial', *Q3_RECEIVER_ARMS)
 
@@ -64,9 +65,11 @@ def trainable_parameters(model, tier, lr, *, receiver_only=False):
     return torch.optim.Adam(model.q1_receiver.parameters(), lr=lr)
 
 
-def prepare(run, arm):
+def prepare(run, arm, mature_teacher_run=None):
     if arm not in ARMS:
         raise ValueError(f'unknown trial {arm}')
+    if (arm == MATURE_ARM) != (mature_teacher_run is not None):
+        raise ValueError('only the mature-codeword trial takes a completed teacher run')
     model, parent, final_step = stage(run, 'mixed')
     final = read(run/'complete.json')
     if final['step'] != final_step or final['codec_id'] != model.identity() or not parent.get('clean_photo_supervision'):
@@ -137,6 +140,17 @@ def prepare(run, arm):
             if arm in CODEWORD_ARMS:
                 plan['noisy_anchor'].update(target='frozen start q3 finite-noiseless render of the same codeword',
                                             gradient_norm_ratio=CODEWORD_ARMS[arm])
+            if arm == MATURE_ARM:
+                root = mature_teacher_run.resolve()
+                archived = read(root/'plan.json')
+                expected = dict(plan, arm='q3_rx_control')
+                expected.pop('noisy_anchor')
+                complete = read(root/'complete.json')
+                if (archived != json.loads(json.dumps(expected)) or complete.get('status') != 'complete'
+                        or complete['arm'] != 'q3_rx_control' or complete['step'] != len(history)):
+                    raise ValueError('mature teacher must be the completed matched receiver-only control')
+                plan['noisy_anchor'].update(target='matched final q3 receiver finite-noiseless RGB of the same codeword',
+                                            teacher_run=str(root), teacher_codec_id=complete['codec_id'])
     return (model, adam_state, parent, json.loads(json.dumps(plan)), history, start['progress']['noise_states'][phase['lane']],
             end['rng'])
 
@@ -234,6 +248,20 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
     saved = checkpoint(out, 'latest') if resume and latest.is_file() else None
     codeword = plan['arm'] in CODEWORD_ARMS
     target_model = deepcopy(model).requires_grad_(False).eval() if codeword else None
+    start_teacher = None
+    if plan['arm'] == MATURE_ARM:
+        start_teacher = target_model
+        spec = plan['noisy_anchor']
+        state = checkpoint(Path(spec['teacher_run']), 'final')
+        target_model = deepcopy(start_teacher)
+        if (state['progress']['step'] != len(history) or state['plan'] != read(Path(spec['teacher_run'])/'plan.json')
+                or any(not torch.equal(v.cpu(), state['state'][k]) for k,v in start_teacher.state_dict().items()
+                       if not k.startswith('decoders.2.'))):
+            raise ValueError('mature receiver changed the sender, semantic endpoints, or prefix decoders')
+        target_model.load_state_dict(state['state'])
+        if target_model.identity() != spec['teacher_codec_id']:
+            raise ValueError('mature teacher checkpoint identity mismatch')
+        del state
     step = 0
     if saved is not None:
         if saved['plan'] != plan:
@@ -253,6 +281,7 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
     monitor_plan = anchor or receiver_only
     targets = {}
     codeword_targets = {}
+    comparison_targets = {} if start_teacher is not None else targets
     for spec in parent['selected_scenes']:
         if spec['role'] == 'train':
             scene = endpoint_scene(spec, parent, model, out, stream_images=bool(monitor_plan))
@@ -271,9 +300,13 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
                     raw, _ = decode_cached(target_model, scene, cached, layout, settings.snr, settings.seed,
                                            noiseless=True)
                     codeword_targets[scene.name] = RenderReference(raw, scene.degree, scene.white_background)
+                    if start_teacher is not None and not (out/'noisy_anchor_calibration.json').exists():
+                        raw, _ = decode_cached(start_teacher, scene, cached, layout, settings.snr, settings.seed,
+                                               noiseless=True)
+                        comparison_targets[scene.name] = RenderReference(raw, scene.degree, scene.white_background)
                     del cached, raw
                 print(f'{scene.name}: cached the frozen clean reconstruction', flush=True)
-    del target_model
+    del target_model, start_teacher
     log = out/'metrics/loss.jsonl'
     log.parent.mkdir(exist_ok=True)
     if resume:
@@ -298,8 +331,11 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
     def window(row):
         return [cameras[row['scene']][key] for key in row['views']]
 
-    def awgn(row, anchor_weight=0., *, semantic_target=False):
+    def awgn(row, anchor_weight=0., *, comparison=False):
         name, reference = row['scene'], row['reference_update']
+        references = codeword_targets if codeword else targets
+        if comparison:
+            references = comparison_targets
         model.train()
         if plan['tier'] == 1:
             model.neighbor.eval()
@@ -307,8 +343,7 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
             window(row), settings, supervision=plan['attribute_supervision'], teacher=teacher,
             render_weights=plan['render_weights'], response_weight=plan['local_response']['weight'],
             response_seed=settings.seed+900001*reference, frozen_inputs=inputs[name], photo_rgb_weight=plan['photo_rgb_weight'],
-            noisy_anchor=(codeword_targets if codeword and not semantic_target else targets)[name]
-                         if anchor_weight else None, noisy_anchor_weight=anchor_weight)
+            noisy_anchor=references[name] if anchor_weight else None, noisy_anchor_weight=anchor_weight)
 
     def finite(row, weight):
         name = row['scene']
@@ -344,9 +379,12 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
             else:
                 calibration = calibrate_noisy(model, optimizer, device, history[:noisy_anchor['calibration_windows']],
                                               awgn, noisy_anchor['gradient_norm_ratio'],
-                                              (lambda r,w: awgn(r,w,semantic_target=True)) if codeword else None)
+                                              (lambda r,w: awgn(r,w,comparison=True)) if codeword else None,
+                                              reference='start_codeword' if plan['arm'] == MATURE_ARM else 'semantic')
             calibration['schedule_sha256'] = plan['schedule_sha256']
             json_write(calibration_path, calibration)
+        if plan['arm'] == MATURE_ARM:
+            comparison_targets.clear()
         weight = calibration['weight']
         if codeword and calibration['equivalent_teachers']:
             print('Teachers equivalent across all calibration windows; stopping before optimization.', flush=True)
@@ -417,7 +455,7 @@ def train(out, model, adam_state, parent, plan, history, initial_noise, end_rng,
 
 
 def main(run, out, arm, *, resume=False, device_name='cuda', through_step=None, train_only=False, yield_on=None,
-         calibration_from=None):
+         calibration_from=None, mature_teacher_run=None):
     run, out = run.resolve(), out.resolve()
     if run.is_relative_to(out) or out.is_relative_to(run):
         raise ValueError('experiment and source directories must be separate')
@@ -425,7 +463,7 @@ def main(run, out, arm, *, resume=False, device_name='cuda', through_step=None, 
         raise ValueError('checkpoint boundary must be positive')
     if yield_on is not None and yield_on.exists():
         return
-    model, adam_state, parent, plan, history, initial_noise, end_rng = prepare(run, arm)
+    model, adam_state, parent, plan, history, initial_noise, end_rng = prepare(run, arm, mature_teacher_run)
     if resume:
         if read(out/'plan.json') != plan:
             raise ValueError('resume plan mismatch')
@@ -529,6 +567,7 @@ if __name__ == '__main__':
     parser.add_argument('--pointwise-control', type=Path)
     parser.add_argument('--receiver-control', type=Path, action='append', help='completed matched q3 receiver run')
     parser.add_argument('--calibration-from', type=Path, help='reuse matched 25% codeword calibration for 50%')
+    parser.add_argument('--mature-teacher-run', type=Path, help='completed decoder-only control used as frozen teacher')
     parser.add_argument('--through-step', type=int, help='save and yield the GPU at this optimizer step')
     parser.add_argument('--train-only', action='store_true', help='defer final digital delivery to a resumed run')
     parser.add_argument('--yield-on', type=Path, help='checkpoint and release the GPU when this file appears')
@@ -541,7 +580,8 @@ if __name__ == '__main__':
     if args.calibration_from and args.arm != 'q3_rx_codeword50':
         parser.error('--calibration-from requires q3_rx_codeword50')
     main(args.run, args.out, args.arm, resume=args.resume, through_step=args.through_step,
-         train_only=args.train_only, yield_on=args.yield_on, calibration_from=args.calibration_from)
+         train_only=args.train_only, yield_on=args.yield_on, calibration_from=args.calibration_from,
+         mature_teacher_run=args.mature_teacher_run)
     if args.pointwise_control and (args.out/'complete.json').exists():
         compare_receivers(args.pointwise_control, args.out)
     if args.receiver_control and (args.out/'complete.json').exists():

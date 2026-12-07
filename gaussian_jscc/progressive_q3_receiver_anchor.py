@@ -33,7 +33,7 @@ def set_ratio(report, target_ratio):
     return report
 
 
-def calibrate(model, optimizer, device, history, awgn, target_ratio, semantic_awgn=None):
+def calibrate(model, optimizer, device, history, awgn, target_ratio, reference_awgn=None, *, reference='semantic'):
     """Estimate the added term using exactly the same noisy forward in each pair."""
     records = []
     with preserved_rng(device):
@@ -64,26 +64,29 @@ def calibrate(model, optimizer, device, history, awgn, target_ratio, semantic_aw
                 noisy_anchor_rgb_mse=paired['noisy_anchor_rgb_mse'], awgn_gradient_norm=base_norm,
                 noisy_anchor_unit_gradient_norm=added_norm,
                 gradient_cosine=float(torch.dot(baseline, added))/(base_norm*added_norm)))
-            if semantic_awgn is not None:
+            if reference_awgn is not None:
                 set_rng(before, device)
                 optimizer.zero_grad(set_to_none=True)
-                semantic_loss, sem = semantic_awgn(row, 1.)
+                reference_loss, ref_metrics = reference_awgn(row, 1.)
                 if (not torch.equal(rng_state(device), after) or
-                        not math.isclose(semantic_loss-loss, sem['noisy_anchor_rgb_mse'], abs_tol=1e-6, rel_tol=1e-3)):
-                    raise ValueError('semantic teacher changed the paired forward')
-                semantic = q3_gradient(model) - baseline
-                sem_norm = float(semantic.norm())
-                if not math.isfinite(sem_norm) or sem_norm <= 0:
-                    raise ValueError('invalid semantic teacher gradient')
-                records[-1].update(semantic_gradient_norm=sem_norm,
-                    teacher_cosine=float(torch.dot(semantic, added))/(sem_norm*added_norm))
+                        not math.isclose(reference_loss-loss, ref_metrics['noisy_anchor_rgb_mse'], abs_tol=1e-6, rel_tol=1e-3)):
+                    raise ValueError('comparison teacher changed the paired forward')
+                ref_gradient = q3_gradient(model) - baseline
+                ref_norm = float(ref_gradient.norm())
+                if not math.isfinite(ref_norm) or ref_norm <= 0:
+                    raise ValueError('invalid comparison teacher gradient')
+                records[-1][reference+'_gradient_norm'] = ref_norm
+                records[-1]['reference_main_cosine'] = float(torch.dot(baseline,ref_gradient))/(base_norm*ref_norm)
+                records[-1]['teacher_cosine'] = float(torch.dot(ref_gradient, added))/(ref_norm*added_norm)
     optimizer.zero_grad(set_to_none=True)
     report = set_ratio(dict(initial_awgn_forward_matches_archive=True, windows=records), target_ratio)
-    if semantic_awgn is not None:
-        sem_weight = target_ratio * median(r['awgn_gradient_norm']/r['semantic_gradient_norm'] for r in records)
+    if reference_awgn is not None:
+        report['comparison_teacher'] = reference
+        ref_norm_key = reference+'_gradient_norm'
+        ref_weight = target_ratio * median(r['awgn_gradient_norm']/r[ref_norm_key] for r in records)
         for r in records:
             r['relative_calibrated_norm'] = (report['weight']*r['noisy_anchor_unit_gradient_norm']
-                                             / (sem_weight*r['semantic_gradient_norm']))
+                                             / (ref_weight*r[ref_norm_key]))
         # Equivalent gradients must agree in both direction and calibrated size in every paired window.
         report['equivalent_teachers'] = all(r['teacher_cosine'] >= .98 and
                                              .90 <= r['relative_calibrated_norm'] <= 1.10 for r in records)
