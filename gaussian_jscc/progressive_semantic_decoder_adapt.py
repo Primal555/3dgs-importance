@@ -264,6 +264,7 @@ def run(args):
     optimizer = torch.optim.Adam(decoder.parameters(), lr=args.lr)
     latest = out/'checkpoints/latest.pt'
     log = out/'metrics/loss.jsonl'
+    log.parent.mkdir(exist_ok=True)
     progress = dict(step=0, cycles={})
     if args.resume and latest.exists():
         saved = torch.load(latest, map_location='cpu', weights_only=True)
