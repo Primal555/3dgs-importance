@@ -97,7 +97,7 @@ def evaluate_tier(model, scene, cached, cfg, tier, prior, dest, scratch, archive
         return receive_packet(model, packet, filter_received=partial(
             filter_symbols, mode=mode, coeff=coeff, noiseless=noiseless))
     with TemporaryDirectory(dir=scratch) as tmp:
-        packet = Path(tmp)
+        packet = Path(tmp)/'finite'
         export_packet(model, scene, cached, layouts, cfg.snr, first_seed, packet, noiseless=True)
         finite = receive_packet(model, packet)
         for mode in MODES[1:]:
