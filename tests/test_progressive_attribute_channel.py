@@ -44,7 +44,7 @@ def fixture(arm='split128', rates=EIGHT_RATES):
     return model, geometry, f, y, active
 
 
-@pytest.mark.parametrize('arm', ['amplitude', 'covariance'])
+@pytest.mark.parametrize('arm', ['amplitude', 'covariance', 'combined'])
 def test_tier_protection_energy_prefix_and_receiver_adaptation(arm):
     from gaussian_jscc.progressive_symbol_protection import ProtectedCodec
     base, geom, features, latent, active = fixture(PRIVATE_ONLY, THREE_RATES)
@@ -53,7 +53,7 @@ def test_tier_protection_energy_prefix_and_receiver_adaptation(arm):
     model.set_scene_geometry(geom)
     q = 3*active.long()
     full, scales = base.encode(latent, q, 10.)
-    if arm == 'amplitude':
+    if arm in ('amplitude', 'combined'):
         with torch.no_grad():
             for param in model.logits:
                 param.copy_(torch.linspace(-.6,.6,len(param)))
@@ -67,7 +67,7 @@ def test_tier_protection_energy_prefix_and_receiver_adaptation(arm):
         for lo,hi in zip(model.prefix_widths[:tier],model.prefix_widths[1:tier+1]):
             torch.testing.assert_close(code[...,lo:hi].square().sum((1,2)),
                                        full[...,lo:hi].square().sum((1,2)))
-        if arm == 'amplitude':
+        if arm in ('amplitude', 'combined'):
             torch.testing.assert_close(model.transform_segments(code,tiers,True),full[...,:code.shape[-1]])
         else:
             assert torch.equal(code, full[...,:code.shape[-1]])
@@ -76,10 +76,52 @@ def test_tier_protection_energy_prefix_and_receiver_adaptation(arm):
         adam.zero_grad()
         value.square().mean().backward()
         assert any(p.grad is not None for p in model.decoders[tier-1].parameters())
-        if arm == 'amplitude':
+        if arm in ('amplitude', 'combined'):
             assert model.logits[tier-1].grad.norm() > 0
         adam.step()
         assert all(p.grad is None for p in model.sender_prefix.parameters())
+
+
+def test_combined_prior_and_receive_order_match_direct_shaped_codewords():
+    from gaussian_jscc.progressive_covariance_receiver import coefficients
+    from gaussian_jscc.progressive_symbol_protection import ProtectedCodec, refresh_filter
+    base, geom, features, latent, active = fixture(PRIVATE_ONLY, THREE_RATES)
+    model = ProtectedCodec(base,'combined',dict(mean=torch.zeros(96),covariance=torch.eye(96)))
+    model.set_scene_geometry(geom)
+    q = 3*active.long()
+    with torch.no_grad():
+        for param in model.logits:
+            param.copy_(torch.linspace(-.9,.9,len(param)))
+        signal, scales = base.encode(latent,q,10.)
+        shaped, _ = model.encode(latent,q,10.)
+        # Use unequal scene sizes (last block is padded) and equal scene weights.
+        bank, means, seconds = [], [], []
+        for code, wire, mask in zip(signal.double(),shaped.double(),active,strict=True):
+            x = code[mask]
+            bank.append((x.sum(0)[None], (x.T @ x)[None], len(x)))
+            z = wire[mask]
+            means.append(z.mean(0))
+            seconds.append(z.T @ z / len(z))
+        mean = torch.stack(means).mean(0)
+        prior = dict(mean=mean,covariance=torch.stack(seconds).mean(0)-torch.outer(mean,mean))
+        for tier,width in enumerate(model.prefix_widths[1:],1):
+            refresh_filter(model,bank,tier,10.)
+            mu,_,matrix = coefficients(prior,width,.05,'cpu')
+            torch.testing.assert_close(getattr(model,f'mean_{tier}'),mu,atol=1e-6,rtol=1e-6)
+            torch.testing.assert_close(getattr(model,f'filter_{tier}'),matrix,atol=2e-6,rtol=1e-5)
+            tiers = q.clamp_max(tier)
+            xyz = delivered_positions(features[...,:3],tiers,model.cfg)
+            noisy = shaped[...,:width]+torch.randn_like(shaped[...,:width])*.2
+            filtered = ((noisy-mu) @ matrix+mu).masked_fill(~active[...,None],0.)
+            expected = model.transform_segments(filtered,tiers,True)
+            model.path = 'awgn'
+            got,_ = model.receive(noisy,scales[:,:tier],tiers,xyz,10.)
+            ref,_ = base.receive(expected,scales[:,:tier],tiers,xyz,10.)
+            torch.testing.assert_close(got,ref)
+            model.path = 'finite_noiseless'
+            got,_ = model.receive(shaped[...,:width],scales[:,:tier],tiers,xyz,10.)
+            ref,_ = base.receive(signal[...,:width],scales[:,:tier],tiers,xyz,10.)
+            torch.testing.assert_close(got,ref)
 
 
 def test_deeper_q3_preserves_initial_codewords_decoding_and_archived_adam():

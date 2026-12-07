@@ -28,6 +28,8 @@ from .render_validation import append_json
 
 
 PATHS = ('awgn', 'finite_noiseless')
+GAIN_ARMS = ('amplitude', 'combined')
+FILTER_ARMS = ('covariance', 'combined')
 
 
 def radial_scale(signal, gain, active):
@@ -50,15 +52,15 @@ class ProtectedCodec(LayeredAttributeCodec):
         # Higher-tier frozen encoders use the original sender-side decoder copies.
         self.sender_prefix = deepcopy(self.decoders[:2]).requires_grad_(False)
         self.path = None
-        if arm == 'amplitude':
+        if arm not in (*GAIN_ARMS, 'covariance') or (arm in FILTER_ARMS and prior is None):
+            raise ValueError('unknown arm or missing shared prior')
+        if arm in GAIN_ARMS:
             self.logits = nn.ParameterList(nn.Parameter(torch.zeros(w//2)) for w in self.segment_widths)
-        elif arm == 'covariance' and prior is not None:
+        if arm in FILTER_ARMS:
             for tier, width in enumerate(self.prefix_widths[1:], 1):
                 mean, _, matrix = coefficients(prior, width, 10**(-snr/10)/2, 'cpu')
                 self.register_buffer(f'mean_{tier}', mean)
                 self.register_buffer(f'filter_{tier}', matrix)
-        else:
-            raise ValueError('unknown arm or missing shared prior')
         self.eval().requires_grad_(False)
 
     def sender_advance(self, layer, *args, **kwargs):
@@ -78,16 +80,14 @@ class ProtectedCodec(LayeredAttributeCodec):
 
     def encode(self, y, q, snr, **kwargs):
         signal, scales = super().encode(y, q, snr, **kwargs)
-        if self.arm == 'amplitude':
+        if self.arm in GAIN_ARMS:
             signal = self.transform_segments(signal, q, False)
         return signal, scales
 
     def receive(self, received, scales, q, xyz, snr, **kwargs):
-        if self.arm == 'amplitude':
-            received = self.transform_segments(received, q, True)
-        elif self.path not in PATHS:
+        if self.arm in FILTER_ARMS and self.path not in PATHS:
             raise ValueError('receiver needs its local physical channel condition')
-        elif self.path == 'awgn':
+        if self.arm in FILTER_ARMS and self.path == 'awgn':
             filtered = torch.zeros_like(received)
             for tier, width in enumerate(self.prefix_widths[1:], 1):
                 mask = q == tier
@@ -96,13 +96,15 @@ class ProtectedCodec(LayeredAttributeCodec):
                     values = received[..., :width][mask]
                     filtered[..., :width][mask] = (values-mean) @ getattr(self, f'filter_{tier}') + mean
             received = filtered
+        if self.arm in GAIN_ARMS:
+            received = self.transform_segments(received, q, True)
         return super().receive(received, scales, q, xyz, snr, **kwargs)
 
     def optimizer(self, tier, lr):
         self.eval().requires_grad_(False)
         decoder = self.decoders[tier-1].train().requires_grad_(True)
         groups = [dict(params=decoder.parameters(), lr=lr)]
-        if self.arm == 'amplitude':
+        if self.arm in GAIN_ARMS:
             groups.append(dict(params=[self.logits[tier-1].requires_grad_(True)], lr=1e-3))
         return torch.optim.Adam(groups)
 
@@ -128,7 +130,7 @@ def check_wire(model, scene, fixed, cfg, tier):
     old, scales = LayeredAttributeCodec.encode(model,y,q,cfg.snr)
     wire, delivered_scales = model.encode(y,q,cfg.snr)
     assert torch.equal(delivered_scales,scales)
-    restored = model.transform_segments(wire,q,True) if model.arm=='amplitude' else wire
+    restored = model.transform_segments(wire,q,True) if model.arm in GAIN_ARMS else wire
     torch.testing.assert_close(restored,old,rtol=2e-6,atol=2e-6)
     errors = []
     for lo,hi in zip(model.prefix_widths[:tier],model.prefix_widths[1:tier+1]):
@@ -137,6 +139,63 @@ def check_wire(model, scene, fixed, cfg, tier):
         torch.testing.assert_close(initial,transmitted,rtol=2e-6,atol=1e-6)
         errors.append(float(((initial-transmitted).abs()/initial.clamp_min(1e-20)).max()))
     return dict(blocks=len(q),relative_energy_errors=errors,clean_inverse_error=float((restored-old).abs().max()))
+
+
+@torch.no_grad()
+def training_wire_moments(model, scenes, fixed, snr):
+    """Cache per-block sums and Gram matrices of the original, frozen sender."""
+    device = next(model.parameters()).device
+    bank = []
+    for name, scene in scenes.items():
+        sums, grams, count = [], [], 0
+        for ids, (latent, _) in zip(scene.group_ids, fixed[name], strict=True):
+            active = (ids >= 0).to(device)
+            code, _ = LayeredAttributeCodec.encode(model, latent.to(device), 3*active.long(), snr)
+            code = code.masked_fill(~active[..., None], 0.).double()
+            sums.append(code.sum(1))
+            grams.append(code.transpose(1, 2) @ code)
+            count += int((ids >= 0).sum())
+        bank.append((torch.cat(sums), torch.cat(grams), count))
+    return bank
+
+
+@torch.no_grad()
+def refresh_filter(model, bank, tier, snr):
+    """Fit the current shaped prefix exactly, with equal weight per training scene."""
+    width = model.prefix_widths[tier]
+    means, seconds = [], []
+    gains = [model.gain(i).repeat_interleave(2).double() for i in range(1, tier+1)]
+    for sums, grams, count in bank:
+        total = sums.new_zeros(width)
+        second = sums.new_zeros(width, width)
+        for block_sum, gram in zip(sums.split(256), grams.split(256), strict=True):
+            gram = gram[:, :width, :width]
+            energies = gram.diagonal(dim1=1, dim2=2)
+            factors = []
+            for i, gain in enumerate(gains):
+                energy = energies[:, model.prefix_widths[i]:model.prefix_widths[i+1]]
+                # This is the norm correction used by radial_scale for this block/segment.
+                factor = (energy.sum(1).clamp_min(1e-30) /
+                          (energy * gain.square()).sum(1).clamp_min(1e-30)).sqrt()
+                factors.append(factor[:, None] * gain)
+            scale = torch.cat(factors, dim=1)
+            total += (block_sum[:, :width] * scale).sum(0)
+            second += (gram * scale[:, None, :] * scale[:, :, None]).sum(0)
+        means.append(total/count)
+        seconds.append(second/count)
+    mean = torch.stack(means).mean(0)
+    covariance = torch.stack(seconds).mean(0) - torch.outer(mean, mean)
+    mu, _, filt = coefficients(dict(mean=mean, covariance=covariance), width, 10**(-snr/10)/2, mean.device)
+    getattr(model, f'mean_{tier}').copy_(mu)
+    getattr(model, f'filter_{tier}').copy_(filt)
+
+
+def fixed_stage_digest(model, tier):
+    if model.arm != 'combined':
+        return frozen_digest(model)
+    mutable = {name for name, p in model.named_parameters() if p.requires_grad}
+    mutable.update(('neighbor_enabled', f'mean_{tier}', f'filter_{tier}'))
+    return state_digest({name: t for name, t in model.state_dict().items() if name not in mutable})
 
 
 def train(model, parent, cfg, plan, history, out):
@@ -169,6 +228,7 @@ def train(model, parent, cfg, plan, history, out):
             tmp.write_bytes(b''.join(lines[:start]))
             tmp.replace(log)
     supervision = dict(parent['attribute_supervision'], semantic_anchor_weight=0.)
+    bank = training_wire_moments(model, scenes, fixed, cfg.snr) if model.arm == 'combined' else None
     for tier in (1, 2, 3):
         offset = (tier-1)*500
         if start >= offset+500:
@@ -176,7 +236,12 @@ def train(model, parent, cfg, plan, history, out):
         adam = model.optimizer(tier, plan['decoder_lr'])
         if start > offset:
             adam.load_state_dict(saved['optimizer'])
-        digest = frozen_digest(model)
+        if bank is not None:
+            previous = getattr(model, f'filter_{tier}').clone()
+            refresh_filter(model, bank, tier, cfg.snr)
+            if tier == 1 and start == 0:
+                torch.testing.assert_close(model.filter_1, previous, atol=1e-5, rtol=1e-5)
+        digest = fixed_stage_digest(model, tier)
         for i in range(max(offset,start),offset+500):
             row = history[i//2]
             name = row['scene']
@@ -192,7 +257,7 @@ def train(model, parent, cfg, plan, history, out):
             norm = torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad],
                                                   float('inf'), error_if_nonfinite=True)
             details = {}
-            if model.arm == 'amplitude':
+            if model.arm in GAIN_ARMS:
                 param = model.logits[tier-1]
                 if path == 'finite_noiseless':
                     param.grad = None  # The exact inverse cancels the clean gain gradient.
@@ -200,14 +265,18 @@ def train(model, parent, cfg, plan, history, out):
                     details['gain_gradient_norm'] = float(param.grad.norm())
             adam.step()
             step = i+1
-            if model.arm == 'amplitude':
+            if bank is not None and path == 'awgn':
+                before_fit = getattr(model, f'filter_{tier}').clone()
+                refresh_filter(model, bank, tier, cfg.snr)
+                details['filter_update_norm'] = float((getattr(model, f'filter_{tier}')-before_fit).norm())
+            if model.arm in GAIN_ARMS:
                 details['amplitude'] = model.gain(tier).detach().cpu().tolist()
             append_json(log, dict(step=step, tier=tier, path=path, scene=name, loss=loss,
                 views=row['views'], seed=cfg.seed+2000003+i//2, grad_norm=float(norm), **details, **metrics))
             if step == 1 or step%10 == 0:
                 print(f'{model.arm} {step}/1500 q{tier} {path} {name} loss={loss:.8f}', flush=True)
             if step%250 == 0:
-                if frozen_digest(model) != digest:
+                if fixed_stage_digest(model, tier) != digest:
                     raise ValueError('frozen parameters changed')
                 report = {n:monitor(model, s, validation_batches(model,s,fixed[n]), cfg,tier)
                           for n,s in scenes.items()}
@@ -267,7 +336,7 @@ def final_test(model, run, parent, cfg, plan, out, scratch):
             delivered = [r for r in rows if r['path']=='awgn' and r['actual_delivery']['status']=='success']
             if len(delivered)==previous['successes']==cfg.trials:
                 means = {k:fmean(r[k] for r in delivered) for k in ('source_psnr','photo_psnr','versus_finite_mse')}
-                modes = ['baseline','covariance'] if model.arm=='covariance' else ['baseline']
+                modes = ['baseline','covariance'] if model.arm in FILTER_ARMS else ['baseline']
                 summary[name][tier]['delivered_change'] = {
                     mode:{k:value-previous['means'][mode][k] for k,value in means.items()} for mode in modes}
             json_write(out/'paired.json',summary)
@@ -296,7 +365,7 @@ def main(args):
             or meta['snr_db'] != cfg.snr or meta['trials'] != cfg.trials):
         raise ValueError('historical receiver reference differs')
     prior_file = args.reference/'prior.pt'
-    prior = torch.load(prior_file,map_location='cpu',weights_only=True) if args.arm=='covariance' else None
+    prior = torch.load(prior_file,map_location='cpu',weights_only=True) if args.arm in FILTER_ARMS else None
     model = ProtectedCodec(base,args.arm,prior,cfg.snr).cuda()
     del base
     specs = [s for s in parent['selected_scenes'] if s['role']=='train']
@@ -308,10 +377,13 @@ def main(args):
             raise ValueError('expected 250 paired views per tier')
         history.extend(rows)
     plan = dict(version='progressive_symbol_protection_v1',arm=args.arm,source=str(run),source_id=end['codec_id'],
-                parent_run=str(parent_run),decoder_lr=pl['lr'],gain_lr=1e-3 if args.arm=='amplitude' else None,
+                parent_run=str(parent_run),decoder_lr=pl['lr'],gain_lr=1e-3 if args.arm in GAIN_ARMS else None,
                 reference=str(args.reference.resolve()),prior_sha256=sha256(prior_file.read_bytes()).hexdigest() if prior else None,
                 updates_per_tier=500, conditions=list(PATHS),evaluation=vars(cfg),cost_protocol=pl['cost_protocol'],
                 schedule_sha256=sha256(json.dumps([(r['reference_update'],r['scene'],r['views']) for r in history]).encode()).hexdigest())
+    if args.arm == 'combined':
+        plan['receiver_order'] = ['covariance_filter_on_awgn', 'inverse_segment_amplitude', 'channel_decoder']
+        plan['filter_fit'] = 'all active clean transmitted training codewords, equal scene mass, refit after each gain update; no gradient through fit'
     if out.exists() and read(out/'plan.json')!=plan:
         raise ValueError('existing output has a different plan')
     json_write(out/'plan.json',plan)
@@ -329,7 +401,7 @@ def main(args):
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run',type=Path,required=True)
-    parser.add_argument('--arm',choices=('amplitude','covariance'),required=True)
+    parser.add_argument('--arm',choices=('amplitude','covariance','combined'),required=True)
     parser.add_argument('--out',type=Path,required=True)
     parser.add_argument('--reference',type=Path,required=True)
     parser.add_argument('--scratch',type=Path,default=Path('/tmp'))
