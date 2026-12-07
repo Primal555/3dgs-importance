@@ -79,6 +79,25 @@ def test_deeper_q3_preserves_initial_codewords_decoding_and_archived_adam():
     assert torch.count_nonzero(deep.decoders[2].extra_block[-1].weight.grad) > 0
 
 
+def test_received_covariance_uses_marginal_prefix_and_bypasses_noiseless():
+    from gaussian_jscc.progressive_covariance_receiver import coefficients, filter_symbols
+    cov = torch.tensor([[2., 1., 1.5], [1., 2., -.5], [1.5, -.5, 6.]], dtype=torch.double)
+    prior = dict(mean=torch.tensor([1., -1., 5.]), covariance=cov)
+    coeff = coefficients(prior, 2, 1., 'cpu')
+    mean, scalar, matrix = coeff
+    assert torch.allclose(scalar, torch.tensor(2./3))
+    expected = cov[:2,:2] @ torch.linalg.inv(cov[:2,:2]+torch.eye(2))
+    torch.testing.assert_close(matrix, expected.float())
+    signal = torch.tensor([[[2., 3.], [0., 0.]]])
+    q = torch.tensor([[1, 0]])
+    for mode in ('scalar', 'covariance'):
+        assert filter_symbols(signal,q,mode=mode,coeff=coeff,noiseless=True) is signal
+        out = filter_symbols(signal,q,mode=mode,coeff=coeff,noiseless=False)
+        assert not out[0,1].any()
+        truth = (signal[0,0]-mean) @ matrix if mode=='covariance' else (signal[0,0]-mean)*scalar
+        torch.testing.assert_close(out[0,0], mean+truth)
+
+
 def test_segment_restoration_removes_only_the_selected_noise():
     from gaussian_jscc.progressive_segment_noise_check import decode_variants, encode_batches, received_variants
     model, geometry, features, latent, active = fixture(PRIVATE_ONLY, THREE_RATES)

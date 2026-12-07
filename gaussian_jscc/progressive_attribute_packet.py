@@ -93,7 +93,7 @@ def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=Fa
 
 
 @torch.no_grad()
-def receive_packet(model, packet):
+def receive_packet(model, packet, *, filter_received=None):
     """The receiver accepts only shared weights and the received packet files."""
     packet = Path(packet)
     h, q = decode_metadata((packet/'metadata.bin').read_bytes())
@@ -126,7 +126,10 @@ def receive_packet(model, packet):
         gains = read_scale_frame(scales[scale_offset:scale_offset+length], tiers, magic=magic)
         z = torch.from_numpy(np.array(symbols[symbol_offset:symbol_offset+count], copy=True)).to(device)
         signal = unpack(z, tiers.flatten(), cfg.rates).reshape(*tiers.shape, model.prefix_widths[-1])
-        y, _ = model.receive(signal[..., :model.prefix_widths[int(tiers.max())]], gains, tiers, xyz, h['snr_db'])
+        signal = signal[..., :model.prefix_widths[int(tiers.max())]]
+        if filter_received is not None:
+            signal = filter_received(signal, tiers)
+        y, _ = model.receive(signal, gains, tiers, xyz, h['snr_db'])
         pred = model.semantic.decode(y, tiers > 0, xyz)
         rows.append(to_raw(pred[tiers > 0], geometry, model).cpu())
         offset += n; symbol_offset += count; scale_offset += length
