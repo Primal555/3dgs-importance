@@ -727,6 +727,12 @@ def test_q3_path_rotation_resumes_between_paired_source_updates(tmp_path, respon
             assert noisy[field] == clean[field] == ref[field]
     assert json.loads((out/'training_verified.json').read_text())['receiver_rng_matches_archive']
     assert (out/'complete.json').exists()
+    deep = tmp_path/'deep'
+    trial.main(source, deep, trial.DEEP_Q3, device_name='cpu', through_step=1)
+    trial.main(source, deep, trial.DEEP_Q3, device_name='cpu', resume=True)
+    trial.compare_q3_receivers(out, deep, depth=True)
+    report = json.loads((deep/'paired_vs_500_step_control.json').read_text())
+    assert report['scenes']['truck']['awgn']['paired_delivered_photo_changes_db']
 
 
 def test_uniform_q1_receiver_trials_share_initialization_noise_and_cameras(tmp_path, response_source):

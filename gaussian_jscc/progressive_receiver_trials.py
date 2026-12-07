@@ -34,9 +34,10 @@ from .render_validation import append_json
 
 MATURE_ARM = 'q3_rx_mature_codeword25'
 ALTERNATING_Q3 = 'q3_alternating_finite_awgn'
+DEEP_Q3 = 'q3_alternating_finite_awgn_deep'
 CODEWORD_ARMS = {'q3_rx_codeword25': .25, 'q3_rx_codeword50': .50, MATURE_ARM: .25}
 Q3_RECEIVER_ARMS = ('q3_rx_control', 'q3_rx_noisy_anchor', *CODEWORD_ARMS)
-ARMS = ('q3_photo', 'q3_finite_anchor', ALTERNATING_Q3, 'q1_pointwise', 'q1_spatial', *Q3_RECEIVER_ARMS)
+ARMS = ('q3_photo', 'q3_finite_anchor', ALTERNATING_Q3, DEEP_Q3, 'q1_pointwise', 'q1_spatial', *Q3_RECEIVER_ARMS)
 
 
 def checkpoint(run, label):
@@ -52,6 +53,30 @@ def q1_model(base, mode, seed):
     if extra or set(missing) != {'q1_receiver.'+k for k in model.q1_receiver.state_dict()}:
         raise ValueError('uniform q1 initialization changed the source model structure')
     return model.eval()
+
+
+def deepen_q3(base, adam_state, seed, lr):
+    """Keep the original receive function and carry Adam moments by parameter name."""
+    config = replace(base.layer_config, q3_decoder_extra_hidden=64)
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(seed)
+        model = LayeredAttributeCodec(base.semantic, config)
+    missing, unexpected = model.load_state_dict(base.state_dict(), strict=False)
+    added = {'decoders.2.extra_block.' + k for k in model.decoders[2].extra_block.state_dict()}
+    if set(missing) != added or unexpected:
+        raise ValueError('q3 depth trial requires the original shallow decoder')
+    names = []
+    for codec in (base, model):
+        configure_stage(codec, 3, lr)
+        names.append([n for n, p in codec.named_parameters() if p.requires_grad])
+    old_names, new_names = names
+    group, = adam_state['param_groups']
+    if set(new_names) != set(old_names) | added:
+        raise ValueError('q3 depth trial changed the original trainable parameters')
+    new_ids = {name: i for i, name in enumerate(new_names)}
+    by_id = dict(zip(group['params'], old_names, strict=True))
+    state = {new_ids[by_id[i]]: slot for i, slot in adam_state['state'].items()}
+    return model, dict(state=state, param_groups=[dict(group, params=list(range(len(new_names))))])
 
 
 def trainable_parameters(model, tier, lr, *, receiver_only=False):
@@ -98,6 +123,8 @@ def prepare(run, arm, mature_teacher_run=None):
         lr = parent['lr']
         adam_state = start['progress']['paused_adam'][phase['lane']]
         description = 'q3 channel encoder and decoder'
+        if arm == DEEP_Q3:
+            model, adam_state = deepen_q3(model, adam_state, settings.seed, lr)
     else:
         source_stage, source_step, source_id = 'final', final_step, final['codec_id']
         model = q1_model(model, arm.removeprefix('q1_'), settings.seed)
@@ -111,7 +138,7 @@ def prepare(run, arm, mature_teacher_run=None):
     specs = [s for s in parent['selected_scenes'] if s['role'] == 'train']
     history = archived_updates(run, phase, settings, specs, tier=tier)
     schedule = [(r['reference_update'], r['scene'], r['views']) for r in history]
-    if arm == ALTERNATING_Q3:
+    if arm in (ALTERNATING_Q3, DEEP_Q3):
         history = [dict(row, path=path) for row in history for path in ('awgn', 'finite_noiseless')]
         schedule = [(r['reference_update'], r['scene'], r['views'], r['path']) for r in history]
     plan = dict(version='progressive_receiver_trials_v1', arm=arm, tier=tier, source_run=str(run),
@@ -123,7 +150,7 @@ def prepare(run, arm, mature_teacher_run=None):
                 receiver_rng='archived '+phase['lane']+' stream', **{k: parent[k] for k in (
                     'semantic_slot', 'selected_scenes', 'scene_records', 'evaluation', 'render_weights',
                     'attribute_supervision', 'local_response', 'cost_protocol')})
-    if arm == ALTERNATING_Q3:
+    if arm in (ALTERNATING_Q3, DEEP_Q3):
         plan['alternating_paths'] = dict(order=['awgn', 'finite_noiseless'], updates_per_path=len(history)//2,
                                         monitor_step=len(history)//2, windows='same archived cameras per pair')
         # Replay the q3 refinement objective for both paths. The semantic endpoints are frozen.
@@ -531,14 +558,20 @@ def compare_receivers(pointwise, spatial):
     json_write(spatial/'paired_self_vs_spatial.json', results)
 
 
-def compare_q3_receivers(control, trial):
+def compare_q3_receivers(control, trial, *, depth=False):
     a, b = [read(run/'plan.json') for run in (control, trial)]
     control_arm, trial_arm = a.pop('arm'), b.pop('arm')
-    if control_arm not in Q3_RECEIVER_ARMS or trial_arm not in Q3_RECEIVER_ARMS[1:] or control_arm == trial_arm:
-        raise ValueError('expected distinct q3 decoder-only trials')
-    a.pop('noisy_anchor', None)
-    if not b.pop('noisy_anchor', None) or a != b:
-        raise ValueError('q3 receiver pair differs beyond the noisy anchor')
+    if depth:
+        if (control_arm, trial_arm) != (ALTERNATING_Q3, DEEP_Q3) or b['channel'].pop('q3_decoder_extra_hidden', 0) != 64:
+            raise ValueError('expected matched shallow and deep q3 alternating runs')
+    else:
+        if control_arm not in Q3_RECEIVER_ARMS or trial_arm not in Q3_RECEIVER_ARMS[1:] or control_arm == trial_arm:
+            raise ValueError('expected distinct q3 decoder-only trials')
+        a.pop('noisy_anchor', None)
+        if not b.pop('noisy_anchor', None):
+            raise ValueError('missing q3 receiver supervision')
+    if a != b:
+        raise ValueError('q3 comparison has unmatched plans')
     endpoints = [read(run/'complete.json') for run in (control, trial)]
     differences = {}
     for spec in a['selected_scenes']:
@@ -555,7 +588,7 @@ def compare_q3_receivers(control, trial):
             for key in ('payload_complex_symbols', 'xyz_bytes', 'scale_stream_bytes'):
                 if original['packet_measured'][key] != anchored['packet_measured'][key]:
                     raise ValueError('receiver-only trial changed the sender wire layout')
-            if original['path'] == 'awgn':
+            if original['path'] == 'awgn' and not depth:
                 for key in ('xyz.bin', 'scales.bin'):
                     left, right = [row['actual_delivery']['streams'][key]['source_sha256']
                                    for row in (original, anchored)]
@@ -568,6 +601,8 @@ def compare_q3_receivers(control, trial):
                 matched[path][key] = dict(control=v0, trial=v1, change=v1-v0)
         differences[name] = matched
     filename = 'paired_q3_receivers.json' if control_arm == 'q3_rx_control' else f'paired_vs_{control_arm}.json'
+    if depth:
+        filename = 'paired_vs_500_step_control.json'
     json_write(trial/filename, dict(
         control=str(control), trial=str(trial), frozen_sha256=a['frozen_sha256'],
         control_id=endpoints[0]['codec_id'], trial_id=endpoints[1]['codec_id'], scenes=differences))
@@ -580,6 +615,7 @@ if __name__ == '__main__':
     parser.add_argument('--arm', choices=ARMS, required=True)
     parser.add_argument('--pointwise-control', type=Path)
     parser.add_argument('--receiver-control', type=Path, action='append', help='completed matched q3 receiver run')
+    parser.add_argument('--depth-control', type=Path, help='completed shallow alternating q3 run')
     parser.add_argument('--calibration-from', type=Path, help='reuse matched 25% codeword calibration for 50%')
     parser.add_argument('--mature-teacher-run', type=Path, help='completed decoder-only control used as frozen teacher')
     parser.add_argument('--through-step', type=int, help='save and yield the GPU at this optimizer step')
@@ -587,6 +623,8 @@ if __name__ == '__main__':
     parser.add_argument('--yield-on', type=Path, help='checkpoint and release the GPU when this file appears')
     parser.add_argument('--resume', action='store_true')
     args = parser.parse_args()
+    if args.depth_control and args.arm != DEEP_Q3:
+        parser.error('--depth-control requires the deep q3 alternating run')
     if args.pointwise_control and args.arm != 'q1_spatial':
         parser.error('--pointwise-control belongs to q1_spatial')
     if args.receiver_control and args.arm not in Q3_RECEIVER_ARMS[1:]:
@@ -598,6 +636,8 @@ if __name__ == '__main__':
          mature_teacher_run=args.mature_teacher_run)
     if args.pointwise_control and (args.out/'complete.json').exists():
         compare_receivers(args.pointwise_control, args.out)
+    if args.depth_control and (args.out/'complete.json').exists():
+        compare_q3_receivers(args.depth_control, args.out, depth=True)
     if args.receiver_control and (args.out/'complete.json').exists():
         for control in args.receiver_control:
             compare_q3_receivers(control, args.out)

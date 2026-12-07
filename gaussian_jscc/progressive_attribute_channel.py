@@ -38,6 +38,7 @@ class LayerConfig:
     q2_proxy_samples: int = 0
     uniform_q1_receiver: str = 'none'
     pair_mode: str = 'none'
+    q3_decoder_extra_hidden: int = 0
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
@@ -48,6 +49,8 @@ class LayerConfig:
                 type(self.q2_proxy_samples) is not int or self.q2_proxy_samples < 0 or
                 self.uniform_q1_receiver not in ('none', 'pointwise', 'spatial') or
                 self.pair_mode not in ('none', 'random', 'nearest') or
+                type(self.q3_decoder_extra_hidden) is not int or self.q3_decoder_extra_hidden < 0 or
+                (self.q3_decoder_extra_hidden and (self.rates != THREE_RATES or self.pair_mode != 'none')) or
                 (self.pair_mode != 'none' and self.rates != THREE_RATES)):
             raise ValueError('supported progressive rate table and positive channel dimensions required')
 
@@ -62,6 +65,8 @@ class LayerConfig:
             del config['uniform_q1_receiver']
         if self.pair_mode == 'none':
             del config['pair_mode']
+        if not self.q3_decoder_extra_hidden:
+            del config['q3_decoder_extra_hidden']
         return config
 
     def receiver_config(self):
@@ -137,7 +142,9 @@ class LayeredAttributeCodec(nn.Module):
         self.encoders = nn.ModuleList(mappings[j](d if j == 0 else 2*d, width, c.hidden)
                                       for j, width in enumerate(self.segment_widths))
         self.decoders = nn.ModuleList(mappings[j-1](2*rate+j+(d if j > 1 else 0),
-            d, c.hidden, residual=j > 1) for j, rate in enumerate(c.rates[1:], 1))
+            d, c.hidden, residual=j > 1,
+            **({'extra_hidden': c.q3_decoder_extra_hidden} if j == 3 and c.q3_decoder_extra_hidden else {}))
+            for j, rate in enumerate(c.rates[1:], 1))
         spatial = SimpleNamespace(latent_dim=d, rates=c.rates, channel_denoiser_mode='spatial',
             channel_denoiser_neighbors=c.neighbors, channel_denoiser_hidden=c.neighbor_hidden)
         self.neighbor = ChannelSpatialDenoiser(spatial, c.layer_count)

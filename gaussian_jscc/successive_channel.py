@@ -67,7 +67,7 @@ def decode_scales(data,q,*,dtype=torch.float32):
 
 
 class ChannelMapping(nn.Module):
-    def __init__(self,inputs,outputs,hidden,*,residual=False,adapter_hidden=0):
+    def __init__(self,inputs,outputs,hidden,*,residual=False,adapter_hidden=0,extra_hidden=0):
         super().__init__()
         self.input=nn.Linear(inputs,hidden)
         self.snr=nn.Sequential(nn.Linear(1,hidden),nn.GELU(),nn.Linear(hidden,hidden))
@@ -79,6 +79,11 @@ class ChannelMapping(nn.Module):
         if adapter_hidden:
             from .snr_adapter import AnchoredSNRAdapter
             self.snr_adapter=AnchoredSNRAdapter(adapter_hidden,hidden)
+        if extra_hidden:
+            self.extra_block = nn.Sequential(nn.Linear(hidden, extra_hidden), nn.GELU(),
+                                             nn.Linear(extra_hidden, hidden))
+            nn.init.zeros_(self.extra_block[-1].weight)
+            nn.init.zeros_(self.extra_block[-1].bias)
 
     def forward(self,value,snr):
         if not math.isfinite(float(snr)):raise ValueError('finite SNR required')
@@ -87,6 +92,8 @@ class ChannelMapping(nn.Module):
         if hasattr(self,'snr_adapter'): condition=condition+self.snr_adapter(snr)
         hidden=self.input(value)+condition
         for block in self.blocks:hidden=block(hidden,condition)
+        if hasattr(self, 'extra_block'):
+            hidden = hidden + self.extra_block(hidden)
         return self.readout(hidden)
 
 

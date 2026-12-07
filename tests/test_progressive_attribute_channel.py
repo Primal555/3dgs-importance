@@ -44,6 +44,41 @@ def fixture(arm='split128', rates=EIGHT_RATES):
     return model, geometry, f, y, active
 
 
+def test_deeper_q3_preserves_initial_codewords_decoding_and_archived_adam():
+    from gaussian_jscc.progressive_receiver_trials import deepen_q3
+    base, _, _, y, active = fixture(PRIVATE_ONLY, THREE_RATES)
+    optim = configure_stage(base, 3, 1e-4)
+    for param in (p for p in base.parameters() if p.requires_grad):
+        param.grad = torch.randn_like(param)
+    optim.step()
+    rng = torch.get_rng_state()
+    deep, state = deepen_q3(base, optim.state_dict(), seed=42, lr=1e-4)
+    assert torch.equal(torch.get_rng_state(), rng)
+    assert 'q3_decoder_extra_hidden' not in base.layer_config.receiver_config()
+    assert LayerConfig(**deep.layer_config.receiver_config()) == deep.layer_config
+    restored = configure_stage(deep, 3, 1e-4)
+    restored.load_state_dict(state)
+    original = dict(base.named_parameters())
+    for name, param in deep.named_parameters():
+        if name in original and param.requires_grad:
+            for key, moment in optim.state[original[name]].items():
+                assert torch.equal(restored.state[param][key], moment)
+        else:
+            assert param not in restored.state
+    for tier in (1, 2, 3):
+        q = tier * active.long()
+        symbols, scales = base.encode(y, q, 10.)
+        new_symbols, new_scales = deep.encode(y, q, 10.)
+        assert torch.equal(new_symbols, symbols) and torch.equal(new_scales, scales)
+        for noiseless in (True, False):
+            received = base.transmit(symbols, 10., noiseless=noiseless)
+            before, _ = base.receive(received, scales, q, None, 10.)
+            after, _ = deep.receive(received, scales, q, None, 10.)
+            assert torch.equal(before, after)
+    after.square().mean().backward()
+    assert torch.count_nonzero(deep.decoders[2].extra_block[-1].weight.grad) > 0
+
+
 def test_segment_restoration_removes_only_the_selected_noise():
     from gaussian_jscc.progressive_segment_noise_check import decode_variants, encode_batches, received_variants
     model, geometry, features, latent, active = fixture(PRIVATE_ONLY, THREE_RATES)
