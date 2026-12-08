@@ -61,6 +61,8 @@ def parser():
                    help='train only q1 with visible ellipse coverage and shape-only rendering on its AWGN output')
     p.add_argument('--symbol-power', choices=('none', 'amplitude', 'matched'), default='none',
                    help='learn symbol gains with either inverse scaling or a matched linear receiver')
+    p.add_argument('--wire-repair', action='store_true',
+                   help='jointly train the current transmitter, receiver and pre-decoder symbol repair')
     p.add_argument('--through-tier', type=int, choices=(1, 2, 3),
                    help='train and test through this uniform tier in a three-tier scratch run')
     p.add_argument('--bootstrap-steps', type=int,
@@ -121,6 +123,9 @@ def validate_settings(args):
             not args.three_tier_scratch or args.neighbor_steps or
             args.q1_shape_supervision or args.q1_content_gate):
         raise ValueError('symbol power, tier limits and finite rotation require ordinary three-tier scratch training')
+    if args.wire_repair and (not args.three_tier_scratch or args.neighbor_steps or args.grouped_attribute_supervision
+                             or args.q1_content_gate or args.q1_shape_supervision or args.symbol_power != 'none'):
+        raise ValueError('wire repair requires the ordinary three-tier scratch channel')
     if min(args.bootstrap_finite_steps, args.render_finite_steps) < 0:
         raise ValueError('finite-noiseless budgets must be nonnegative')
     if args.q1_shape_supervision and (not args.three_tier_scratch or args.grouped_attribute_supervision
@@ -161,7 +166,7 @@ def prepare(args):
         args.save_every = 250 if three else 50
     validate_settings(args)
     cfg = LayerConfig(rates=THREE_RATES if three else EIGHT_RATES, hidden=args.hidden,
-                      symbol_power=args.symbol_power)
+                      symbol_power=args.symbol_power, wire_repair=args.wire_repair)
     last_tier = 1 if args.q1_content_gate or args.q1_shape_supervision else args.through_tier or cfg.layer_count
     phases = schedule(args, last_tier)
     plan = dict(version=cfg.family, channel=cfg.to_dict(), schedule=phases,
@@ -171,7 +176,7 @@ def prepare(args):
                   if k not in ('resume', 'dry_run', 'out', 'device', 'three_tier_scratch', 'three_tier_joint',
                                'grouped_attribute_supervision', 'equal_attribute_weights', 'grouped_latent_supervision',
                                'q1_content_gate', 'q1_shape_supervision', 'record_symbol_diagnostics',
-                               'local_response_weight', 'symbol_power', 'through_tier',
+                               'local_response_weight', 'symbol_power', 'wire_repair', 'through_tier',
                                'bootstrap_finite_steps', 'render_finite_steps')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -180,6 +185,13 @@ def prepare(args):
         selection='fixed final; validation reports only; tests never select weights',
         cost_protocol='digital_side_file_v1; actual LDPC4096/6144 + 16QAM; no ARQ',
         cache='frozen semantic latents in CPU RAM, rebuilt on resume; never cache noisy receiver outputs')
+    if args.wire_repair:
+        plan['wire_repair'] = dict(gradient_ratio=.1, calibration='two bootstrap batches per training scene per tier',
+            train='current transmitter, channel decoder, pointwise and neighborhood symbol recovery',
+            auxiliary='current normalized transmitted increment, detached target and receiver inputs',
+            donor_censor=.2, query_dropout=.1, finite='identity', snr_db=args.snr)
+        for key in ('objective', 'bootstrap_objective'):
+            plan[key] += ' + AWGN-only calibrated symbol reconstruction MSE'
     if args.through_tier is not None:
         plan['trained_rates'] = list(cfg.rates[:last_tier+1])
     if args.bootstrap_finite_steps or args.render_finite_steps:
@@ -370,6 +382,9 @@ def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tie
                 gradient_probe[key+'_latent_grad_norm'] = float(grad.detach().norm())
         auxiliary = auxiliary + weighted
         terms['local_response'] = response
+    if 'wire_loss' in wire:
+        terms['wire_mse'] = wire['wire_loss']
+        auxiliary = auxiliary + getattr(model, 'wire_weight', 0.)*wire['wire_loss']
     raw = to_raw(pred[active], scene.geometry, model)
     if shape_coverage is not None:
         teacher, blocks, weight = shape_coverage
@@ -421,6 +436,31 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
     if shape_weight is not None:
         metrics.update(task.metrics)
     return loss, dict(metrics, **probe)
+
+
+def calibrate_wire_weight(model, scenes, caches, tier, scales, args):
+    device = next(model.parameters()).device
+    parameters = tuple(model.wire_repair.layers[tier-1].parameters())
+    records = []
+    model.train()
+    with preserved_rng(device):
+        for i, scene in enumerate(scenes):
+            model.set_scene_geometry(scene.geometry)
+            cameras = [scene.cameras[k] for k in spaced_indices(len(scene.cameras), args.views_per_step)]
+            centers = torch.stack([camera.camera_center for camera in scene.cameras]).to(device)
+            for visit in (1, 2):
+                data, active = sample_blocks(caches[scene.name]['blocks'], scene.record['blocks_per_batch'],
+                                             visit, args.seed+i*1009+tier*100003)
+                _, main, terms = batch_objective(model, scene, data.to(device), active.to(device).long()*tier,
+                    cameras, scales, args, response_centers=centers, response_seed=args.seed+visit)
+                norms = []
+                for loss in (main, terms['wire_mse']):
+                    grads = torch.autograd.grad(loss, parameters, retain_graph=True)
+                    norms.append(float(torch.stack([g.detach().norm() for g in grads]).norm()))
+                if not all(math.isfinite(v) and v > 0 for v in norms):
+                    raise ValueError(f'invalid wire calibration on {scene.name}: {norms}')
+                records.append(dict(scene=scene.name, visit=visit, main=norms[0], wire=norms[1]))
+    return dict(weight=.1*median(r['main']/r['wire'] for r in records), records=records)
 
 
 def calibrate_shape_weight(model, scenes, caches, phase, scales, args, ratio):
@@ -628,7 +668,9 @@ def main(args, max_updates=None):
         with preserved_rng(device):
             for scene in train_scenes:
                 rows = assess(model, scene, caches[scene.name]['batches'], args, out/'evaluation'/label/scene.name,
-                              scope='validation', layers=layers, perceptual=perceptual)
+                              scope='validation', layers=layers, perceptual=perceptual,
+                              wire_ablation=args.wire_repair and any(label.endswith(f'_bootstrap_{n:05d}')
+                                  for n in (2400, 4800, 9600)))
                 if (args.three_tier_scratch or args.three_tier_joint) and rows:
                     awgn = {j: fmean(r['source_psnr'] for r in rows if r['path'] == 'awgn' and r['layer'] == j)
                             for j in layers}
@@ -653,6 +695,15 @@ def main(args, max_updates=None):
             progress['frozen'] = frozen_digest(model)
         if progress['frozen'] != frozen_digest(model):
             raise RuntimeError('frozen modules changed at resume/stage transition')
+        if args.wire_repair:
+            tier = phase['stage']
+            cal = progress.setdefault('wire_calibration', {})
+            if str(tier) not in cal:
+                model.wire_weight = 0.
+                cal[str(tier)] = calibrate_wire_weight(model, train_scenes, caches, tier, scales, args)
+                json_write(out/'wire_calibration.json', cal)
+                checkpoint()
+            model.wire_weight = cal[str(tier)]['weight']
         shape_weight = None
         if args.q1_shape_supervision:
             calibration = progress.setdefault('shape_calibration', {})
@@ -758,7 +809,8 @@ def main(args, max_updates=None):
         for scene in scenes:
             assess(model, scene, caches[scene.name]['batches'], args, out/'evaluation/final'/scene.name,
                 scope='test', layers=delivery_layers, perceptual=perceptual,
-                actual=True, core_comparison=args.neighbor_steps > 0, paired_reconstruction=paired_power)
+                actual=True, core_comparison=args.neighbor_steps > 0, paired_reconstruction=paired_power,
+                wire_ablation=args.wire_repair)
     complete = dict(status='complete', version=plan['version'], step=progress['step'], semantic_frozen_verified=True,
                     codec_id=model.identity(), rates=list(model.layer_config.rates), selection='fixed_final')
     if args.three_tier_joint:

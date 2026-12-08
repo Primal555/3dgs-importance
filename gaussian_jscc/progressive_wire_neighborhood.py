@@ -11,7 +11,7 @@ from .cli import device_for, seed_all
 from .data import to_raw
 from .modular_experiment import json_write
 from .multiscene import manifest
-from .pointnet_context import gather
+from .progressive_wire_repair import WireAttention
 from .progressive_attribute_channel import LayeredAttributeCodec, state_digest
 from .progressive_attribute_evaluation import layout_for, render_metrics
 from .progressive_attribute_experiment import cache_scene, save
@@ -28,42 +28,6 @@ FAMILY = 'progressive_wire_neighborhood_v1'
 DONOR_CENSOR = .2
 QUERY_DROPOUT = .1
 METRICS = ('source_psnr', 'photo_psnr')
-
-
-class WireAttention(nn.Module):
-    def __init__(self, prefix_width, segment_width, tier, hidden=64):
-        super().__init__()
-        self.input = nn.Sequential(nn.Linear(2*prefix_width+tier+1, hidden), nn.SiLU())
-        self.query = nn.Linear(hidden, hidden, bias=False)
-        self.key = nn.Linear(hidden, hidden, bias=False)
-        self.value = nn.Linear(hidden, hidden)
-        self.relative = nn.Linear(4, hidden, bias=False)
-        self.readout = nn.Sequential(nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, segment_width))
-        nn.init.zeros_(self.readout[-1].weight)
-        nn.init.zeros_(self.readout[-1].bias)
-
-    def tokens(self, prefix, available, scales, noise_std):
-        values = prefix.masked_fill(~available, 0.)
-        side = scales[:, None].expand(-1, prefix.shape[1], -1)
-        noise = prefix.new_full((*prefix.shape[:-1], 1), noise_std)
-        return self.input(torch.cat((values, available.to(prefix), side, noise), -1))
-
-    def forward(self, prefix, available, scales, noise_std, geometry, *, donor_mask=None, skip_queries=None):
-        ids, valid, relative = geometry
-        own = self.tokens(prefix, available, scales, noise_std)
-        donors = own if donor_mask is None else self.tokens(prefix, donor_mask, scales, noise_std)
-        if donor_mask is not None:
-            valid = valid & gather(donor_mask.any(-1), ids)
-        if skip_queries is not None:
-            valid = valid & ~skip_queries[..., None]
-        offset = self.relative(relative)
-        keys = gather(self.key(donors), ids) + offset
-        logits = (self.query(own)[:, :, None]*keys).sum(-1) / (own.shape[-1]**.5)
-        weights = logits.masked_fill(~valid, torch.finfo(logits.dtype).min).softmax(-1) * valid
-        values = gather(self.value(donors), ids) + offset
-        context = (values*weights[..., None]).sum(2)
-        correction = self.readout(context)
-        return correction.masked_fill(~valid.any(-1)[..., None], 0.)
 
 
 class NeighborhoodReceiver(RestoredReceiver):

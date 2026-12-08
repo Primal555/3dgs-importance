@@ -53,7 +53,7 @@ def packet_metadata(model, scene, qs, condition, blocks_per_batch, identity, *, 
         geometry=scene.geometry.to_dict(), snr_db=float(condition),
         neighbor=bool(model.neighbor_enabled), block_size=model.cfg.block_size,
         blocks_per_batch=blocks_per_batch)
-    if model.symbol_power is not None:
+    if model.symbol_power is not None or model.wire_repair is not None:
         header['noise_variance'] = (10**(-condition/10)/2 if noise_variance is None else noise_variance)
     return encode_metadata(header, qs.numpy())
 
@@ -111,7 +111,7 @@ def receive_packet(model, packet, *, filter_received=None):
             h['block_size'] != model.cfg.block_size):
         raise ValueError('receiver model/packet identity mismatch')
     receiver_options = {}
-    if model.symbol_power is not None:
+    if model.symbol_power is not None or model.wire_repair is not None:
         noise = h['noise_variance']
         if not math.isfinite(noise) or noise < 0:
             raise ValueError('invalid per-real-component noise variance')

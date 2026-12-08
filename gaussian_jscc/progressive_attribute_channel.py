@@ -14,6 +14,7 @@ from .matched_symbol_power import SymbolPower
 from .modular_config import ModularCodecConfig
 from .position_delivery import delivered_positions
 from .progressive_pair_channel import BandMapping, PairMatcher
+from .progressive_wire_repair import ProgressiveWireRepair
 from .semantic_attribute_codec import SemanticAttributeCodec
 from .successive_channel import ChannelMapping, normalize_segment
 
@@ -41,6 +42,7 @@ class LayerConfig:
     pair_mode: str = 'none'
     q3_decoder_extra_hidden: int = 0
     symbol_power: str = 'none'
+    wire_repair: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
@@ -54,6 +56,9 @@ class LayerConfig:
                 type(self.q3_decoder_extra_hidden) is not int or self.q3_decoder_extra_hidden < 0 or
                 (self.q3_decoder_extra_hidden and (self.rates != THREE_RATES or self.pair_mode != 'none')) or
                 (self.pair_mode != 'none' and self.rates != THREE_RATES) or
+                type(self.wire_repair) is not bool or
+                (self.wire_repair and (self.rates != THREE_RATES or self.symbol_power != 'none' or
+                                       self.pair_mode != 'none' or self.q2_proxy_samples)) or
                 self.symbol_power not in ('none', 'amplitude', 'matched') or
                 (self.symbol_power != 'none' and (self.rates != THREE_RATES or self.pair_mode != 'none'
                                                  or self.q2_proxy_samples))):
@@ -74,6 +79,8 @@ class LayerConfig:
             del config['q3_decoder_extra_hidden']
         if self.symbol_power == 'none':
             del config['symbol_power']
+        if not self.wire_repair:
+            del config['wire_repair']
         return config
 
     def receiver_config(self):
@@ -163,6 +170,10 @@ class LayeredAttributeCodec(nn.Module):
         self.symbol_power = (nn.ModuleList(SymbolPower(w, matched=c.symbol_power == 'matched')
                                           for w in self.segment_widths)
                              if c.symbol_power != 'none' else None)
+        self.wire_repair = None
+        if c.wire_repair:
+            with torch.random.fork_rng(devices=[]):
+                self.wire_repair = ProgressiveWireRepair(self.prefix_widths)
         self.active_stage = None
         self.train_semantic = False
 
@@ -290,7 +301,7 @@ class LayeredAttributeCodec(nn.Module):
         gains = torch.stack(scales, 1)
         return signal, gains
 
-    def receive(self, received, scales, q, xyz, snr, *, neighbor=True, noise_variance=None):
+    def receive(self, received, scales, q, xyz, snr, *, neighbor=True, noise_variance=None, wire_target=None, wire_details=None):
         validate_tiers(q, self.layer_config.layer_count)
         highest = int(q.max())
         if (received.shape != (*q.shape, self.prefix_widths[highest]) or
@@ -312,6 +323,11 @@ class LayeredAttributeCodec(nn.Module):
                 for i, (power, lo, hi) in enumerate(zip(
                     self.symbol_power[:highest], self.prefix_widths, self.prefix_widths[1:]))
             ], -1).masked_fill(~available, 0)
+        if self.wire_repair is not None:
+            variance = 10**(-snr/10)/2 if noise_variance is None else noise_variance
+            signal = self.wire_repair(self, signal, scales, q, xyz, math.sqrt(variance), wire_target, wire_details)
+            if wire_details is not None:
+                wire_details['restored'] = signal
         previous = signal.new_zeros(*q.shape, self.cfg.latent_dim)
         for j in range(1, highest+1):
             pair = self.matcher.layout(xyz, q) if j == 3 and self.matcher is not None else None
@@ -368,13 +384,17 @@ class LayeredAttributeCodec(nn.Module):
                 raise ValueError('paired noise must cover the original block and transmitted prefix')
             received = z + channel_noise[..., :z.shape[-1]]
         receiver_options = {}
-        if self.symbol_power is not None:
+        details = {}
+        if self.wire_repair is not None:
+            receiver_options.update(wire_target=z, wire_details=details)
+            details['transmitted'] = z
+        if self.symbol_power is not None or self.wire_repair is not None:
             receiver_options['noise_variance'] = 0. if noiseless else 10**(-snr/10)/2
         yh, core = self.receive(received, scales, q, side, condition, neighbor=neighbor, **receiver_options)
         pred = self.semantic.decode(yh, q > 0, side)
         mask = self.symbol_mask(q, z.shape[-1])
         power = z.square().masked_fill(~mask, 0).sum() / (mask.sum()/2).clamp_min(1)
-        return pred, yh, dict(core=core, scales=scales, received=received, transmitted_power=power)
+        return pred, yh, dict(core=core, scales=scales, received=received, transmitted_power=power, **details)
 
 
 def configure_stage(model, stage, lr, *, train_semantic=False):
@@ -397,6 +417,8 @@ def configure_stage(model, stage, lr, *, train_semantic=False):
         modules = (model.encoders[stage-1], model.decoders[stage-1])
         if model.symbol_power is not None:
             modules += (model.symbol_power[stage-1],)
+    if model.wire_repair is not None and stage != neighbor_stage:
+        modules += (model.wire_repair.layers if stage == 'joint' else model.wire_repair.layers[stage-1],)
     for module in modules:
         module.requires_grad_(True)
     model.semantic.requires_grad_(train_semantic)

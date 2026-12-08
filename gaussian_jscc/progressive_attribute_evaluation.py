@@ -44,6 +44,7 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
     generator = torch.Generator(device=device).manual_seed(seed)
     model.eval(); model.set_scene_geometry(scene.geometry)
     rows, squared, count, energy, symbols = [], 0., 0, 0., 0
+    wire_sse, wire_count = 0., 0
     symbol_sum, symbol_products, symbol_points = 0., 0., 0
     rates = torch.as_tensor(model.layer_config.rates, device=device)
     for data, q, first_block, proxy in sender_batches(cached, layouts, q2_proxies):
@@ -58,6 +59,13 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
                                                   first_block=first_block, q2_proxy=proxy)
             n = int(rates[q].sum())
             energy += float(wire['transmitted_power'])*n; symbols += n
+            if 'restored' in wire:
+                tier = int(q.max())
+                lo, hi = model.prefix_widths[tier-1:tier+1] if tier else (0, 0)
+                active_segment = q == tier
+                diff = (wire['restored'][..., lo:hi]-wire['transmitted'][..., lo:hi])[active_segment]
+                wire_sse += float(diff.square().sum())
+                wire_count += diff.numel()
             if record_symbols:
                 z = wire['received'][active].double()
                 if z.numel() != 2*n:
@@ -68,6 +76,8 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
         squared += float((yh[active]-y[active]).square().sum()); count += int(active.sum())*y.shape[-1]
         rows.append(to_raw(pred[active], scene.geometry, model).cpu())
     diagnostics = dict(latent_mse=squared/max(1, count), transmitted_power=energy/max(1, symbols))
+    if wire_count:
+        diagnostics['increment_wire_mse'] = wire_sse/wire_count
     if record_symbols:
         # Every consecutive pair belongs to one transmitted complex symbol.
         mean = symbol_sum.cpu()/symbol_points
@@ -142,7 +152,7 @@ def deliver_packet(model, sender, receiver, folder, packet_raw, cost, metrics, a
 def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
            actual=False, core_comparison=False, detailed_attributes=False, condition_snr=None,
            paths=('finite_noiseless', 'awgn'), frozen_rows=None, q2_proxies=None,
-           paired_reconstruction=False):
+           paired_reconstruction=False, wire_ablation=False):
     if frozen_rows and (scope != 'validation' or actual or core_comparison or detailed_attributes):
         raise ValueError('frozen-prefix reuse is only supported for staged validation')
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
@@ -252,6 +262,18 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                         **render_metrics(packet_raw, model, scene, cameras, perceptual,
                             folder/'images' if scope == 'test' and trial == 0 and path == 'awgn' else None,
                             **({'extra_references': extra} if extra else {})))
+                    if wire_ablation and path == 'awgn':
+                        row['wire_ablation'] = {}
+                        try:
+                            for mode in ('raw', 'pointwise'):
+                                model.wire_repair.mode = mode
+                                alternative, diag = decode_cached(model, scene, cached, layouts, args.snr, seed,
+                                                                  condition_snr=condition_snr)
+                                quality = render_metrics(alternative, model, scene, cameras, None)
+                                row['wire_ablation'][mode] = dict(diagnostics=diag, source_psnr=quality['source_psnr'],
+                                                                  photo_psnr=quality['photo_psnr'])
+                        finally:
+                            model.wire_repair.mode = 'full'
                     if record_attributes:
                         row['attribute_errors'] = assess_attributes(packet_raw, scene.raw, cameras, device,
                                                                     detailed=detailed_attributes)
