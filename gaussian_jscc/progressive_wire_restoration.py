@@ -57,7 +57,7 @@ class RestoredReceiver(LayeredAttributeCodec):
         features = torch.cat((received[..., :hi], side, noise), -1)
         return received[..., lo:hi] + noise_std*self.wire_restorers[tier-1](features)
 
-    def restore(self, received, scales, q, noise_std):
+    def restore(self, received, scales, q, noise_std, *, xyz=None):
         if noise_std == 0.:
             return received
         parts = []
@@ -70,7 +70,7 @@ class RestoredReceiver(LayeredAttributeCodec):
         if self.path not in PATHS:
             raise ValueError('set the receiver physical path before decoding')
         noise_std = 0. if self.path == 'finite_noiseless' else (10**(-snr/10)/2)**.5
-        restored = self.restore(received, scales, q, noise_std)
+        restored = self.restore(received, scales, q, noise_std, xyz=xyz)
         return super().receive(restored, scales, q, xyz, snr, **kwargs)
 
     def optimizer(self, phase, tier, lr):
