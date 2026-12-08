@@ -297,7 +297,8 @@ def validation_batches(model, scene, frozen_inputs=None):
 
 def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervision=None, teacher=None,
            render_weights=None, response_weight=0., response_seed=None, clean_photo=False, frozen_inputs=None,
-           q2_proxies=None, photo_rgb_weight=0., noisy_anchor=None, noisy_anchor_weight=0.):
+           q2_proxies=None, photo_rgb_weight=0., noisy_anchor=None, noisy_anchor_weight=0.,
+           channel_forward=None):
     if photo_rgb_weight and not render_weights:
         raise ValueError('photo RGB weighting requires a channel render objective')
     if noisy_anchor is not None and (path != 'awgn' or not render_weights):
@@ -316,12 +317,14 @@ def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervi
     else:
         task = MultiViewRenderTask(cameras, scene.reference, scene.degree, scene.white_background)
 
+    decode = model.forward_cached if channel_forward is None else channel_forward
+
     def forward(features, q, cached=None, first_block=0, proxy=None):
         active = q > 0
         y = model.semantic.encode(features, active) if cached is None else cached[0].to(features.device)
-        pred, recovered, _ = model.forward_cached(features, y, q, settings.snr,
-                                                  noiseless=path == 'finite_noiseless', first_block=first_block,
-                                                  q2_proxy=proxy)
+        pred, recovered, _ = decode(features, y, q, settings.snr,
+                                    noiseless=path == 'finite_noiseless', first_block=first_block,
+                                    q2_proxy=proxy)
         target = y[active].detach()
         mse = (recovered[active]-target).square().mean()
         aux = render_weights['latent_weight']*mse if render_weights else mse
@@ -357,7 +360,7 @@ def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervi
         return to_raw(pred[active], scene.geometry, model), aux, metrics
 
     batch_forward, contexts = forward, frozen_inputs
-    if model.layer_config.q2_proxy_samples:
+    if model.layer_config.q2_proxy_samples or channel_forward is not None:
         inputs = frozen_inputs if frozen_inputs is not None else [None] * len(layouts)
         contexts = [(cached, first, proxy) for cached, _, first, proxy in sender_batches(inputs, layouts, q2_proxies)]
 
