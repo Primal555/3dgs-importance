@@ -139,11 +139,11 @@ def change(a, b):
     return dict(before=a, after=b, change=b-a)
 
 
-def paired(before, after, scope, scene, settings, source_id):
+def paired(before, after, scope, scene, settings, source_id, *, layouts=TIERS):
     before_clean, before_rows = before['clean'], before['rows']
     after_clean, after_rows = after['clean'], after['rows']
     result = dict(clean={key: change(before_clean[key], after_clean[key]) for key in METRICS}, tiers={})
-    for tier in TIERS:
+    for tier in layouts:
         cells = {}
         for path, count in ((FINITE, 1), (AWGN, settings.trials)):
             groups = [{r['trial']: r for r in rows if r['layer'] == tier and r['path'] == path}

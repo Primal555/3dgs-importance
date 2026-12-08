@@ -52,12 +52,12 @@ def rotation_visit(visit, finite_every):
     return 'awgn', visit
 
 
-def set_rotation_layout(model, layout):
+def set_rotation_layout(model, layout, *, train_channel=True):
     """Keep the optimizer's parameter groups fixed along the layout cycle."""
     model.train()
     model.semantic.semantic_encoder.eval().requires_grad_(False)
     model.semantic.semantic_decoder.train().requires_grad_(True)
-    active = rotation_channel_tiers(layout)
+    active = rotation_channel_tiers(layout) if train_channel else ()
     for tier, (encoder, decoder) in enumerate(zip(model.encoders, model.decoders), 1):
         enabled = tier in active
         encoder.train(enabled).requires_grad_(enabled)
