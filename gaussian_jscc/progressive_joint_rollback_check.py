@@ -1,5 +1,6 @@
 """Factorial q1-prefix and semantic-decoder rollback on fixed joint checkpoints."""
 import argparse
+import json
 from pathlib import Path
 from statistics import fmean
 
