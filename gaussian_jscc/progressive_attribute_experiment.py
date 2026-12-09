@@ -11,6 +11,7 @@ import time
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
+from .attribute_context_layout import context_visits, masked_batch, sample_layout, scene_layout
 from .channel_supervision_controls import color_directions
 from .cli import device_for, seed_all
 from .data import read_ply, to_raw
@@ -44,6 +45,9 @@ def parser():
     p.add_argument('--semantic-checkpoint', help='completed semantic attribute codec final.pt; required to train')
     p.add_argument('--out', required=True)
     p.add_argument('--manifest', help='relocated PLY/photo paths; scene fingerprints and camera split must match')
+    p.add_argument('--train-scenes', nargs='+', help='ordered subset of training scenes from the semantic checkpoint')
+    p.add_argument('--attribute-context', action='store_true',
+                   help='train per-attribute transmitter/receiver context on uniform and masked mixed layouts')
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--three-tier-scratch', action='store_true',
                    help='8/24/48 symbols with frozen prefixes and a completed private128 semantic checkpoint')
@@ -111,6 +115,15 @@ def schedule(args, layers):
             row = dict(stage=layer, phase=kind, steps=noisy+clean, lr=lr)
             if clean:
                 row.update(awgn_steps=noisy, finite_noiseless_steps=clean)
+            if args.attribute_context:
+                n = len(args.train_scenes)
+                if noisy % n or clean % n:
+                    raise ValueError('uniform budgets must divide evenly among the selected scenes')
+                visits = context_visits(noisy//n, clean//n)
+                row.update(steps=n*len(visits), uniform_awgn_steps=noisy, uniform_finite_steps=clean,
+                           mixed_awgn_steps=n*((noisy//n)//4), mixed_finite_steps=n*((clean//n)//4))
+                row['awgn_steps'] = noisy + row['mixed_awgn_steps']
+                row['finite_noiseless_steps'] = clean + row['mixed_finite_steps']
             rows.append(row)
     if args.neighbor_steps:
         rows.append(dict(stage=layers+1, phase='neighbor', steps=args.neighbor_steps, lr=args.neighbor_lr))
@@ -118,6 +131,11 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if args.train_scenes and len(set(args.train_scenes)) != len(args.train_scenes):
+        raise ValueError('training scene names must be unique')
+    if args.attribute_context and (not args.three_tier_scratch or not args.wire_repair or not args.train_scenes or args.neighbor_steps
+            or args.grouped_attribute_supervision or args.q1_shape_supervision or args.symbol_power != 'none'):
+        raise ValueError('attribute context requires --wire-repair, --three-tier-scratch and named training scenes')
     if (args.symbol_power != 'none' or args.through_tier is not None or
             args.bootstrap_finite_steps or args.render_finite_steps) and (
             not args.three_tier_scratch or args.neighbor_steps or
@@ -166,7 +184,7 @@ def prepare(args):
         args.save_every = 250 if three else 50
     validate_settings(args)
     cfg = LayerConfig(rates=THREE_RATES if three else EIGHT_RATES, hidden=args.hidden,
-                      symbol_power=args.symbol_power, wire_repair=args.wire_repair)
+                      symbol_power=args.symbol_power, wire_repair=args.wire_repair, attribute_context=args.attribute_context)
     last_tier = 1 if args.q1_content_gate or args.q1_shape_supervision else args.through_tier or cfg.layer_count
     phases = schedule(args, last_tier)
     plan = dict(version=cfg.family, channel=cfg.to_dict(), schedule=phases,
@@ -177,7 +195,7 @@ def prepare(args):
                                'grouped_attribute_supervision', 'equal_attribute_weights', 'grouped_latent_supervision',
                                'q1_content_gate', 'q1_shape_supervision', 'record_symbol_diagnostics',
                                'local_response_weight', 'symbol_power', 'wire_repair', 'through_tier',
-                               'bootstrap_finite_steps', 'render_finite_steps')},
+                               'bootstrap_finite_steps', 'render_finite_steps', 'attribute_context', 'train_scenes')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -185,6 +203,18 @@ def prepare(args):
         selection='fixed final; validation reports only; tests never select weights',
         cost_protocol='digital_side_file_v1; actual LDPC4096/6144 + 16QAM; no ARQ',
         cache='frozen semantic latents in CPU RAM, rebuilt on resume; never cache noisy receiver outputs')
+    if args.train_scenes:
+        plan['settings']['train_scenes'] = args.train_scenes
+    if args.attribute_context:
+        plan['attribute_context'] = dict(groups=['geometry_opacity_40', 'dc_16', 'sh_72'],
+            layouts='per scene and condition, add one mixed/retention update per four uniform updates',
+            candidates='16 nearest in original Morton block including self; exclude self and q0 from donor edges',
+            keep='recompute frozen source and clean response on the current retained set',
+            decoder='common-prefix affinity, own base plus gated messages, synchronous at every prefix arrival',
+            paired='one selected donor per recipient; higher donor capped to recipient tier, lower donor off / q1 carried / full',
+            readout='identical packet and wire repair in all attribute interventions; hold nonrecipient rendered attributes fixed',
+            strata='source DC and log-shape differences: both below median, or each above its upper quartile; evaluation only',
+            supervision='retained-point losses and source render, current channel increment and its spatial modules')
     if args.wire_repair:
         plan['wire_repair'] = dict(gradient_ratio=.1, calibration='two bootstrap batches per training scene per tier',
             train='current transmitter, channel decoder, pointwise and neighborhood symbol recovery',
@@ -280,6 +310,11 @@ def prepare(args):
         config=semantic.cfg.to_dict(), sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
         state_sha256=state_digest(semantic.state_dict()))
     specs = saved['plan']['selected_scenes']+[saved['plan']['heldout_scene']]
+    if args.train_scenes:
+        lookup = {s['name']: s for s in saved['plan']['selected_scenes'] if s['role'] == 'train'}
+        if any(name not in lookup for name in args.train_scenes):
+            raise ValueError('a requested scene was not in the semantic training split')
+        specs = [lookup[name] for name in args.train_scenes] + [saved['plan']['heldout_scene']]
     if args.manifest:
         locations = {s['name']: s for s in manifest(args.manifest)}
         specs = [dict(s, **{k: locations[s['name']][k] for k in ('ply', 'source')}) for s in specs]
@@ -376,7 +411,7 @@ def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tie
         target = data[..., latent_end:][active]
         response = clean_response_loss(model, scene, pred[active], target, response_centers, response_seed)
         weighted = args.local_response_weight*response
-        if gradient_probe is not None and not gradient_probe and torch.is_grad_enabled():
+        if gradient_probe is not None and 'baseline_latent_grad_norm' not in gradient_probe and torch.is_grad_enabled():
             for key, objective in [('baseline', auxiliary), ('response', weighted)]:
                 grad, = torch.autograd.grad(objective, yh, retain_graph=True)
                 gradient_probe[key+'_latent_grad_norm'] = float(grad.detach().norm())
@@ -399,7 +434,7 @@ def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tie
 
 
 def train_update(model, scene, cache, phase, visit, cameras, scales, args, index, *, global_step=None,
-                 shape_weight=None, noiseless=False):
+                 shape_weight=None, noiseless=False, mixed=False):
     device = next(model.parameters()).device
     model.train(); model.set_scene_geometry(scene.geometry)
     layer = phase['stage']
@@ -418,11 +453,25 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         if shape_weight is not None:
             options['shape_coverage'] = (cache['shape_teacher'], sample[2], shape_weight)
         q = active.long()*layer
+        if mixed:
+            generator = torch.Generator().manual_seed(args.seed + 1009*visit + 100003*layer + index)
+            q = sample_layout(data, active, layer, scene.geometry.span, generator)
+            data = masked_batch(model, data, q, local_response=bool(args.local_response_weight))
+            probe['tier_counts'] = torch.bincount(q[active], minlength=4).tolist()
         _, loss, terms = batch_objective(model, scene, data.to(device), q.to(device), cameras, scales, args,
                                         **options)
         loss.backward()
         return loss.detach(), {**{k+'_loss': float(v.detach()) for k, v in terms.items()}, **probe}
-    layouts = layout_for(scene, layout, args.seed+visit*1009+index, layers=model.layer_config.layer_count)
+    layout_seed = args.seed+visit*1009+index
+    batches = cache['training_batches']
+    if mixed:
+        layouts = scene_layout(scene, layer, layout_seed)
+        batches = [masked_batch(model, data, q, local_response=bool(args.local_response_weight))
+                   for data, q in zip(batches, layouts)]
+        counts = sum(torch.bincount(q[ids >= 0], minlength=4) for q, ids in zip(layouts, scene.group_ids))
+        probe['tier_counts'] = counts.tolist()
+    else:
+        layouts = layout_for(scene, layout, layout_seed, layers=model.layer_config.layer_count)
     objective = PerceptualImageObjective('mse_ssim', args.ssim_weight, device)
     task = PerceptualMultiViewRenderTask(cameras, scene.reference, scene.degree, scene.white_background, objective)
     if shape_weight is not None:
@@ -430,7 +479,7 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
     def forward(data, q):
         return batch_objective(model, scene, data, q, cameras, scales, args, **options)
     # Auxiliary already contains its explicit latent/attribute weights.
-    loss, metrics = full_scene_step(model, list(zip(cache['training_batches'], layouts)), scene.geometry, args.snr,
+    loss, metrics = full_scene_step(model, list(zip(batches, layouts)), scene.geometry, args.snr,
         'none' if noiseless else 'awgn', task, attr_weight=1., mode='replay', profile=True,
         **render_geometry_batches(model.semantic, scene, forward))
     if shape_weight is not None:
@@ -577,6 +626,8 @@ def main(args, max_updates=None):
     q1_only = args.q1_content_gate or args.q1_shape_supervision
     if q1_only or args.through_tier is not None:
         delivery_layers = list(range(1, (1 if q1_only else args.through_tier)+1))
+        if args.attribute_context:
+            delivery_layers.append('mixed')
     else:
         delivery_layers = [*range(1, layers+1), 'mixed']
     paired_power = model.symbol_power is not None
@@ -660,7 +711,7 @@ def main(args, max_updates=None):
     def checkpoint(label='latest'):
         progress['cycles'] = {k: v.state_dict() for k, v in cycles.items()}
         save(out/'checkpoints'/f'{label}.pt', model, optimizer, progress, plan, scales)
-    def validation(label, layers):
+    def validation(label, layers, mixed_cap=None):
         if label in progress['evaluated']:
             return
         if args.three_tier_scratch or args.three_tier_joint:
@@ -669,6 +720,7 @@ def main(args, max_updates=None):
             for scene in train_scenes:
                 rows = assess(model, scene, caches[scene.name]['batches'], args, out/'evaluation'/label/scene.name,
                               scope='validation', layers=layers, perceptual=perceptual,
+                              mixed_cap=mixed_cap,
                               wire_ablation=args.wire_repair and any(label.endswith(f'_bootstrap_{n:05d}')
                                   for n in (2400, 4800, 9600)))
                 if (args.three_tier_scratch or args.three_tier_joint) and rows:
@@ -678,7 +730,8 @@ def main(args, max_updates=None):
                         f'{j if j == "mixed" else model.layer_config.rates[j]}={value:.3f} dB'
                         for j, value in awgn.items())
                     gain = ''.join(f' | paired {model.layer_config.rates[a]}->{model.layer_config.rates[b]} '
-                                   f'{awgn[b]-awgn[a]:+.3f} dB' for a, b in zip(layers, layers[1:]))
+                                   f'{awgn[b]-awgn[a]:+.3f} dB' for a, b in zip(layers, layers[1:])
+                                   if isinstance(a, int) and isinstance(b, int))
                     print(f'{label} {scene.name} | AWGN mean PSNR {details}{gain}', flush=True)
         progress['evaluated'].append(label); checkpoint()
     for pi in range(progress['phase_index'], len(plan['schedule'])):
@@ -688,6 +741,8 @@ def main(args, max_updates=None):
         optimizer = configure_stage(model, phase['stage'], phase['lr'])
         power = model.symbol_power[phase['stage']-1] if paired_power else None
         clean_steps = phase.get('finite_noiseless_steps', 0)
+        visits = (context_visits(phase['uniform_awgn_steps']//len(train_scenes),
+                                 phase['uniform_finite_steps']//len(train_scenes)) if args.attribute_context else None)
         if saved and saved['optimizer'] is not None and pi == progress['phase_index']:
             optimizer.load_state_dict(saved['optimizer'])
         saved = None
@@ -719,6 +774,9 @@ def main(args, max_updates=None):
             index = (step-1) % len(train_scenes); scene = train_scenes[index]
             visit = (step-1)//len(train_scenes)+1
             noiseless = visit*clean_steps//phase['steps'] > (visit-1)*clean_steps//phase['steps']
+            mixed = False
+            if visits is not None:
+                noiseless, mixed = visits[visit-1]
             optimizer.zero_grad(set_to_none=True)
             if device.type == 'cuda':
                 torch.cuda.synchronize(device)
@@ -732,7 +790,7 @@ def main(args, max_updates=None):
                 cameras = [scene.cameras[i] for i in cycle.next(args.views_per_step)]
                 loss, metrics = train_update(model, scene, caches[scene.name], task, visit, cameras, scales,
                                              args, index, global_step=progress['step']+1, shape_weight=shape_weight,
-                                             noiseless=noiseless)
+                                             noiseless=noiseless, mixed=mixed)
                 if not torch.isfinite(loss):
                     raise RuntimeError(f'nonfinite training loss at layer {tier}')
                 results[tier] = dict(loss=float(loss), views=[str(c.image_name) for c in cameras],
@@ -760,6 +818,8 @@ def main(args, max_updates=None):
                 scene=scene.name, grad_norm=float(norm), seconds=time.perf_counter()-started, **metrics)
             if clean_steps:
                 row['path'] = 'finite_noiseless' if noiseless else 'awgn'
+            if visits is not None:
+                row['layout'] = ('retention' if phase['stage'] == 1 else 'mixed') if mixed else 'uniform'
             if power is not None and (step == 1 or step % 250 == 0):
                 row['symbol_gains'] = power.gains().detach()[::2].tolist()
                 if power.strength_logit is not None:
@@ -784,9 +844,12 @@ def main(args, max_updates=None):
             if phase['phase'] != 'bootstrap' and step % args.validate_every == 0 and step != phase['steps']:
                 validation(f'monitor_{progress["step"]:06d}',
                            ['mixed'] if phase['phase'] == 'neighbor' else list(results))
-            if phase['phase'] == 'bootstrap' and step in plan.get('bootstrap_validation_steps', ()):
+            if phase['phase'] == 'bootstrap' and (step in plan.get('bootstrap_validation_steps', ()) or
+                    (args.attribute_context and step == phase['steps'])):
                 label = 'joint' if joint else f'layer_{phase["stage"]:02d}'
-                validation(f'{label}_bootstrap_{step:05d}', list(results))
+                check_mixed = args.attribute_context and step == phase['steps']
+                validation(f'{label}_bootstrap_{step:05d}', list(results)+(['mixed'] if check_mixed else []),
+                           phase['stage'] if check_mixed else None)
             executed += 1
             if max_updates is not None and executed >= max_updates:
                 checkpoint(); return dict(status='interrupted', step=progress['step'])
@@ -799,7 +862,8 @@ def main(args, max_updates=None):
             checked = ['mixed'] if phase['phase'] == 'neighbor' else [task['stage'] for _, task in tasks]
             if args.three_tier_scratch and phase['phase'] == 'render' and stage > 1:
                 checked = [stage-1, stage]
-            validation(label, checked)
+            validation(label, checked+(['mixed'] if args.attribute_context else []),
+                       stage if args.attribute_context else None)
         progress.update(phase_index=pi+1, phase_step=0, frozen=None)
         optimizer = None; checkpoint()
     if state_digest(model.semantic.state_dict()) != plan['semantic_slot']['state_sha256']:
@@ -810,6 +874,7 @@ def main(args, max_updates=None):
             assess(model, scene, caches[scene.name]['batches'], args, out/'evaluation/final'/scene.name,
                 scope='test', layers=delivery_layers, perceptual=perceptual,
                 actual=True, core_comparison=args.neighbor_steps > 0, paired_reconstruction=paired_power,
+                mixed_cap=check_layers if args.attribute_context else None,
                 wire_ablation=args.wire_repair)
     complete = dict(status='complete', version=plan['version'], step=progress['step'], semantic_frozen_verified=True,
                     codec_id=model.identity(), rates=list(model.layer_config.rates), selection='fixed_final')

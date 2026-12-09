@@ -22,8 +22,13 @@ def verify_execution(model, scene, cached, args, out, *, max_layer=None):
     q = torch.zeros_like(ids)
     # Even a tiny fixture must exercise the highest stage.
     q[active] = torch.arange(int(active.sum())) % layers+1
+    if model.layer_config.attribute_context:
+        from .attribute_context_layout import masked_batch
+        q[active & (torch.arange(q.shape[1])[None] % 7 == 2)] = 0
     last_row, last_col = active.nonzero()[-1]
     q[last_row, last_col] = layers
+    if model.layer_config.attribute_context:
+        data = masked_batch(model, data, q)
     sample = SimpleNamespace(groups=[data[..., :59]], group_ids=[ids], geometry=scene.geometry,
                              raw=scene.raw[:int(active.sum())], name=scene.name)
     y = data[..., 59:].to(device); q_device = q.to(device)

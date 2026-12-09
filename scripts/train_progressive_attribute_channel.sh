@@ -10,6 +10,10 @@ INIT=()
 if [[ "${RESUME:-0}" == 1 ]]; then INIT=(--resume); fi
 echo "GPU $CUDA_VISIBLE_DEVICES | frozen semantic checkpoint $SEMANTIC | output $OUT"
 case " $* " in
+  *" --attribute-context "*)
+    echo '保留接收端逐点和邻域码字修复。按属性训练双向邻域恢复，冻结语义两端。'
+    echo '每个场景、每种信道条件各保留原单档步数，每四次额外加入一次缺邻居或混档更新。'
+    ;;
   *" --q1-shape-supervision "*)
     echo 'Train q1 at 8 complex symbols with visible footprint supervision, then shape-only multiview rendering.'
     echo 'Default 8000 bootstrap and 500 render updates with frozen private128 semantics.'

@@ -53,7 +53,7 @@ def packet_metadata(model, scene, qs, condition, blocks_per_batch, identity, *, 
         geometry=scene.geometry.to_dict(), snr_db=float(condition),
         neighbor=bool(model.neighbor_enabled), block_size=model.cfg.block_size,
         blocks_per_batch=blocks_per_batch)
-    if model.symbol_power is not None or model.wire_repair is not None:
+    if model.symbol_power is not None or model.wire_repair is not None or model.layer_config.attribute_context:
         header['noise_variance'] = (10**(-condition/10)/2 if noise_variance is None else noise_variance)
     return encode_metadata(header, qs.numpy())
 
@@ -81,7 +81,8 @@ def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=Fa
     frames, payload = [], []
     for data, q, first_block, proxy in sender_batches(cached, layouts, q2_proxies):
         data, q = data.to(device), q.to(device)
-        side = delivered_positions(data[..., :3], q, model.cfg) if model.matcher is not None else None
+        use_xyz = model.matcher is not None or model.layer_config.attribute_context
+        side = delivered_positions(data[..., :3], q, model.cfg) if use_xyz else None
         z, gains = model.encode(data[..., 59:], q, condition, first_block=first_block, q2_proxy=proxy, xyz=side)
         if refine_symbols is not None:
             z = refine_symbols(data, q, z, gains, condition, first_block)
@@ -98,7 +99,7 @@ def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=Fa
 
 
 @torch.no_grad()
-def receive_packet(model, packet, *, filter_received=None):
+def receive_packet(model, packet, *, filter_received=None, context_mode='full', context_focus=None):
     """The receiver accepts only shared weights and the received packet files."""
     packet = Path(packet)
     h, q = decode_metadata((packet/'metadata.bin').read_bytes())
@@ -111,7 +112,11 @@ def receive_packet(model, packet, *, filter_received=None):
             h['block_size'] != model.cfg.block_size):
         raise ValueError('receiver model/packet identity mismatch')
     receiver_options = {}
-    if model.symbol_power is not None or model.wire_repair is not None:
+    if context_mode == 'self':
+        receiver_options['neighbor'] = False
+    elif context_mode != 'full':
+        receiver_options.update(context_mode=context_mode, context_focus=context_focus)
+    if model.symbol_power is not None or model.wire_repair is not None or model.layer_config.attribute_context:
         noise = h['noise_variance']
         if not math.isfinite(noise) or noise < 0:
             raise ValueError('invalid per-real-component noise variance')

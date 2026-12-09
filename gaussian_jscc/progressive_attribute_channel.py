@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
+from .attribute_neighborhood import AttributeContextLayer, neighborhood, received_context
 from .channel_spatial import ChannelSpatialDenoiser
 from .codec import channel
 from .matched_symbol_power import SymbolPower
@@ -43,6 +44,7 @@ class LayerConfig:
     q3_decoder_extra_hidden: int = 0
     symbol_power: str = 'none'
     wire_repair: bool = False
+    attribute_context: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
@@ -57,6 +59,9 @@ class LayerConfig:
                 (self.q3_decoder_extra_hidden and (self.rates != THREE_RATES or self.pair_mode != 'none')) or
                 (self.pair_mode != 'none' and self.rates != THREE_RATES) or
                 type(self.wire_repair) is not bool or
+                type(self.attribute_context) is not bool or
+                (self.attribute_context and (self.rates != THREE_RATES or self.pair_mode != 'none'
+                 or self.symbol_power != 'none' or self.q2_proxy_samples or self.uniform_q1_receiver != 'none')) or
                 (self.wire_repair and (self.rates != THREE_RATES or self.symbol_power != 'none' or
                                        self.pair_mode != 'none' or self.q2_proxy_samples)) or
                 self.symbol_power not in ('none', 'amplitude', 'matched') or
@@ -81,6 +86,8 @@ class LayerConfig:
             del config['symbol_power']
         if not self.wire_repair:
             del config['wire_repair']
+        if not self.attribute_context:
+            del config['attribute_context']
         return config
 
     def receiver_config(self):
@@ -174,6 +181,13 @@ class LayeredAttributeCodec(nn.Module):
         if c.wire_repair:
             with torch.random.fork_rng(devices=[]):
                 self.wire_repair = ProgressiveWireRepair(self.prefix_widths)
+        self.attribute_context = None
+        if c.attribute_context:
+            from .semantic_attribute_codec import PRIVATE_ONLY
+            if semantic.arm != PRIVATE_ONLY or self.cfg.position_bits != 16 or self.cfg.position_delivery != 'quantized':
+                raise ValueError('attribute context requires the private 40/16/72 semantic model and XYZ16')
+            with torch.random.fork_rng(devices=[]):
+                self.attribute_context = nn.ModuleList(AttributeContextLayer() for _ in self.segment_widths)
         self.active_stage = None
         self.train_semantic = False
 
@@ -269,11 +283,22 @@ class LayeredAttributeCodec(nn.Module):
                 raise ValueError('cached q1 estimate does not match the sender')
             q2_proxy = q2_proxy.to(y)
         proxy = torch.zeros_like(y)
+        states = []
+        graph = neighborhood(self.neighbor, xyz, active) if self.attribute_context is not None else None
         segments, scales, proxy_segments = [], [], []
         for j in range(1, highest+1):
             donors = q >= j
             estimate = q2_proxy if j == 2 and q2_proxy is not None else proxy
-            inputs = y if j == 1 else torch.cat((y, (y-estimate).detach()), -1)
+            if graph is None:
+                inputs = y if j == 1 else torch.cat((y, (y-estimate).detach()), -1)
+            else:
+                sender = self.attribute_context[j-1].sender
+                if j == 1:
+                    inputs = y + sender([y], active.long(), graph, 10**(-snr/20)/math.sqrt(2))
+                else:
+                    prior = q.clamp_max(j-1)
+                    prediction = estimate + sender(states, prior, graph, 0.)
+                    inputs = torch.cat((y, y - prediction), -1)
             if j == 3 and self.matcher is not None:
                 pair = self.matcher.layout(xyz, q)
                 raw = self.encoders[j-1](pair.transform(inputs), snr, pair.high)
@@ -296,12 +321,17 @@ class LayeredAttributeCodec(nn.Module):
                     if power is not None:
                         proxy_segments.append(power.recover(signal, gain, 0.))
                     prefix = proxy_segments if self.symbol_power is not None else segments
-                    proxy = self.sender_advance(j, torch.cat(prefix, -1), torch.stack(scales, 1), proxy, donors, snr)
+                    previous = states[-1] if states else proxy
+                    proxy = self.sender_advance(j, torch.cat(prefix, -1), torch.stack(scales, 1), previous, donors, snr)
+                    if graph is not None:
+                        states.append(proxy)
+                        proxy = received_context(self.attribute_context, states, q.clamp_max(j), graph, 0.)
         signal = torch.cat(segments, -1)
         gains = torch.stack(scales, 1)
         return signal, gains
 
-    def receive(self, received, scales, q, xyz, snr, *, neighbor=True, noise_variance=None, wire_target=None, wire_details=None):
+    def receive(self, received, scales, q, xyz, snr, *, neighbor=True, noise_variance=None, wire_target=None,
+                wire_details=None, context_mode='full', context_focus=None):
         validate_tiers(q, self.layer_config.layer_count)
         highest = int(q.max())
         if (received.shape != (*q.shape, self.prefix_widths[highest]) or
@@ -329,10 +359,18 @@ class LayeredAttributeCodec(nn.Module):
             if wire_details is not None:
                 wire_details['restored'] = signal
         previous = signal.new_zeros(*q.shape, self.cfg.latent_dim)
+        states = []
         for j in range(1, highest+1):
             pair = self.matcher.layout(xyz, q) if j == 3 and self.matcher is not None else None
             previous = self.advance(j, signal, scales, previous, q >= j, snr, pair=pair)
+            if self.attribute_context is not None:
+                states.append(previous)
         core = previous
+        if neighbor and self.attribute_context is not None:
+            graph = neighborhood(self.neighbor, xyz, q > 0)
+            variance = 10**(-snr/10)/2 if noise_variance is None else noise_variance
+            previous = received_context(self.attribute_context, states, q, graph, math.sqrt(variance),
+                                        mode=context_mode, focus=context_focus)
         if neighbor and self.q1_receiver is not None:
             # Select by original block so batching a uniform and a mixed block cannot change either.
             ids = (q.amax(1) == 1).nonzero(as_tuple=True)[0]
@@ -388,7 +426,7 @@ class LayeredAttributeCodec(nn.Module):
         if self.wire_repair is not None:
             receiver_options.update(wire_target=z, wire_details=details)
             details['transmitted'] = z
-        if self.symbol_power is not None or self.wire_repair is not None:
+        if self.symbol_power is not None or self.wire_repair is not None or self.attribute_context is not None:
             receiver_options['noise_variance'] = 0. if noiseless else 10**(-snr/10)/2
         yh, core = self.receive(received, scales, q, side, condition, neighbor=neighbor, **receiver_options)
         pred = self.semantic.decode(yh, q > 0, side)
@@ -419,6 +457,8 @@ def configure_stage(model, stage, lr, *, train_semantic=False):
             modules += (model.symbol_power[stage-1],)
     if model.wire_repair is not None and stage != neighbor_stage:
         modules += (model.wire_repair.layers if stage == 'joint' else model.wire_repair.layers[stage-1],)
+    if model.attribute_context is not None and stage != neighbor_stage:
+        modules += (model.attribute_context if stage == 'joint' else model.attribute_context[stage-1],)
     for module in modules:
         module.requires_grad_(True)
     model.semantic.requires_grad_(train_semantic)

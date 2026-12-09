@@ -1,0 +1,9 @@
+{
+  "root": "..",
+  "scenes": [
+    {"name": "truck", "role": "train", "source": "data/tandt_db/tandt/truck", "ply": "output/maskgaussian_three_20261010_190401/truck/point_cloud/iteration_35000/point_cloud.ply"},
+    {"name": "playroom", "role": "train", "source": "data/tandt_db/db/playroom", "ply": "output/maskgaussian_three_20261010_190401/playroom/point_cloud/iteration_35000/point_cloud.ply"},
+    {"name": "bonsai", "role": "train", "source": "data/mipnerf360/bonsai", "ply": "output/successive_mip360_gpu1_20261023_142948/preprocessing/pass_000/bonsai/point_cloud/iteration_35000/point_cloud.ply"},
+    {"name": "drjohnson", "role": "heldout", "source": "data/tandt_db/db/drjohnson", "ply": "data/pretrained_3dgs/drjohnson/point_cloud/iteration_30000/point_cloud.ply"}
+  ]
+}

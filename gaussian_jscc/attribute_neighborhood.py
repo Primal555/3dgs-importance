@@ -1,0 +1,130 @@
+"""Progressive, attribute-specific context on the coordinates in the packet."""
+from dataclasses import dataclass
+
+import torch
+from torch import nn
+
+from .pointnet_context import gather, metric_coordinates
+from .semantic_attribute_codec import PRIVATE_ONLY, SPLIT128_LAYOUTS
+
+
+@dataclass
+class Neighborhood:
+    ids: torch.Tensor
+    valid: torch.Tensor
+    position: torch.Tensor
+
+
+@torch.no_grad()
+def neighborhood(search, xyz, active):
+    ids, valid, relative = search.neighborhood(xyz, active)
+    self_ids = torch.arange(active.shape[1], device=active.device)[None, :, None]
+    valid = valid & (ids != self_ids)
+    coords = metric_coordinates(xyz, search.scene_span, active)
+    distance = (gather(coords, ids) - coords[:, :, None]).norm(dim=-1)
+    nearest = distance.masked_fill(~valid | (distance <= 1e-8), torch.inf).amin(-1)
+    spacing = nearest.masked_fill(~nearest.isfinite(), torch.nan).nanmedian(-1).values
+    spacing = spacing.nan_to_num(nan=1e-6).clamp_min(1e-6)
+    gap = torch.log1p(distance / spacing[:, None, None])
+    return Neighborhood(ids, valid, torch.cat((relative, gap[..., None]), -1))
+
+
+class AttributeMessages(nn.Module):
+    """Match at the common prefix, read delivered values, gate the entire residual."""
+
+    def __init__(self, width, hidden):
+        super().__init__()
+        self.query = nn.Linear(width, hidden, bias=False)
+        self.key = nn.Linear(width, hidden, bias=False)
+        self.value = nn.Linear(2*width, hidden)
+        self.position = nn.Linear(5, hidden)
+        self.score = nn.Linear(hidden + 2, 1)
+        self.gate = nn.Linear(2*hidden + 2, 1)
+        self.output = nn.Linear(hidden, width, bias=False)
+        nn.init.zeros_(self.output.weight)
+
+    def forward(self, states, tiers, donor_tiers, graph, valid, noise_std):
+        common = tiers[..., None].minimum(donor_tiers)
+        agreement = torch.zeros_like(common, dtype=states[0].dtype)
+        for level, state in enumerate(states, 1):
+            query = self.query(state)[:, :, None]
+            key = gather(self.key(state), graph.ids)
+            match = (query * key).sum(-1) / (key.shape[-1]**.5)
+            agreement = torch.where(common == level, match, agreement)
+        # Diagnostic caps apply on individual edges; the donor's own decode stays intact.
+        values = None
+        for level, state in enumerate(states, 1):
+            value = self.value(torch.cat((states[0], state - states[0]), -1))
+            candidates = gather(value, graph.ids)
+            if values is None:
+                values = torch.zeros_like(candidates)
+            values = torch.where((donor_tiers == level)[..., None], candidates, values)
+        relative = self.position(graph.position)
+        edge = torch.cat((relative, common[..., None] / 3., donor_tiers[..., None] / 3.), -1)
+        logits = agreement + self.score(edge).squeeze(-1)
+        weights = logits.masked_fill(~valid, torch.finfo(logits.dtype).min).softmax(-1) * valid
+        context = (weights[..., None] * (values + relative)).sum(2)
+        own = self.query(states[-1])
+        gate = self.gate(torch.cat((own, context, tiers[..., None] / 3.,
+                                   context.new_full((*tiers.shape, 1), noise_std)), -1)).sigmoid()
+        return (gate * self.output(context)).masked_fill(~valid.any(-1)[..., None], 0.)
+
+
+class GroupedContext(nn.Module):
+    def __init__(self, hidden):
+        super().__init__()
+        self.slices = tuple(SPLIT128_LAYOUTS[PRIVATE_ONLY].values())
+        self.groups = nn.ModuleList(AttributeMessages(end-start, hidden) for start, end in self.slices)
+
+    def forward(self, states, tiers, graph, noise_std, *, valid=None, donor_tiers=None):
+        if donor_tiers is None:
+            donor_tiers = gather(tiers, graph.ids)
+        return torch.cat([group([s[..., start:end] for s in states], tiers, donor_tiers, graph,
+                                graph.valid if valid is None else valid, noise_std)
+                          for (start, end), group in zip(self.slices, self.groups)], -1)
+
+
+class AttributeContextLayer(nn.Module):
+    def __init__(self, hidden=12):
+        super().__init__()
+        self.sender = GroupedContext(hidden)
+        self.receiver = GroupedContext(hidden)
+
+
+def diagnostic_edge(q, ids, valid, focus, *, lower):
+    """Pick one other-tier donor per recipient, preferring q1 below or the highest tier above."""
+    donor = gather(q, ids)
+    eligible = valid & (q == focus)[..., None] & ((donor < focus) if lower else (donor > focus))
+    priority = donor if lower else -donor
+    preferred = priority.masked_fill(~eligible, 10).amin(-1, keepdim=True)
+    options = eligible & (priority == preferred)
+    # Candidates already follow world distance. Break equal-tier matches by this order.
+    return options & (options.long().cumsum(-1) == 1)
+
+
+def received_context(layers, states, q, graph, sigma, *, mode='full', focus=None):
+    """One synchronous read per arrival. Replace the old correction only where a prefix arrived."""
+    correction = torch.zeros_like(states[0])
+    base_difference = None
+    donor_q = gather(q, graph.ids)
+    edge = None
+    if mode != 'full':
+        if focus not in (1, 2, 3) or mode not in ('low_off', 'low_base', 'high_base'):
+            raise ValueError('invalid receiver context diagnostic')
+        edge = diagnostic_edge(q, graph.ids, graph.valid, focus, lower=mode != 'high_base')
+    for level, layer in enumerate(layers[:len(states)], 1):
+        tiers = q.clamp_max(level)
+        donors = donor_q.clamp_max(level)
+        valid = graph.valid
+        if mode in ('low_off', 'low_base'):
+            valid = valid & ~edge
+        elif mode == 'high_base':
+            donors = torch.where(edge, donors.clamp_max(focus), donors)
+        current = layer.receiver(states[:level], tiers, graph, sigma, valid=valid, donor_tiers=donors)
+        if mode == 'low_base':
+            if level == 1:
+                base_difference = layer.receiver(states[:1], tiers, graph, sigma) - current
+            current = current + base_difference
+        arrived = (q >= level) | (valid & (donors >= level)).any(-1)
+        correction = torch.where(arrived[..., None], current, correction)
+    return states[-1] + correction

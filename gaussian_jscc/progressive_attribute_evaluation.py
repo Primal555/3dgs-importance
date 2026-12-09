@@ -7,6 +7,8 @@ import tempfile
 
 import torch
 
+from .attribute_context_layout import masked_batch, scene_layout
+from .attribute_context_diagnostics import cohort_errors, edge_cohorts
 from comparison_baselines.digital_link import LinkConfig
 from comparison_baselines.side_information_accounting import side_information_cost
 from comparison_baselines.run import _execute
@@ -149,15 +151,39 @@ def deliver_packet(model, sender, receiver, folder, packet_raw, cost, metrics, a
     return delivered
 
 
+@torch.no_grad()
+def context_readouts(model, packet, baseline, target, cohorts, scene, cameras, full_quality):
+    """Same received packet, changing only the recipients in the rendered scene."""
+    device = next(model.parameters()).device
+    reports = {}
+    for (tier, lower), (recipients, donor_counts, strata) in cohorts.items():
+        modes = ('low_off', 'low_base') if lower else ('high_base',)
+        report = dict(recipients=len(recipients), donor_tier_counts=donor_counts, full=dict(
+            attributes=cohort_errors(baseline, target, strata, cameras, device),
+            source_psnr=full_quality['source_psnr'], photo_psnr=full_quality['photo_psnr']))
+        for mode in modes:
+            recovered = receive_packet(model, packet, context_mode=mode, context_focus=tier)
+            # The frozen semantic decoder also has spatial context. Hold other rendered points fixed.
+            patched = baseline.clone()
+            patched[recipients] = recovered[recipients]
+            quality = render_metrics(patched, model, scene, cameras, None)
+            report[mode] = dict(attributes=cohort_errors(recovered, target, strata, cameras, device),
+                                source_psnr=quality['source_psnr'], photo_psnr=quality['photo_psnr'])
+        reports[f'q{tier}_from_{"lower" if lower else "higher"}'] = report
+    return reports
+
+
 def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
            actual=False, core_comparison=False, detailed_attributes=False, condition_snr=None,
            paths=('finite_noiseless', 'awgn'), frozen_rows=None, q2_proxies=None,
-           paired_reconstruction=False, wire_ablation=False):
+           paired_reconstruction=False, wire_ablation=False, mixed_cap=None):
     if frozen_rows and (scope != 'validation' or actual or core_comparison or detailed_attributes):
         raise ValueError('frozen-prefix reuse is only supported for staged validation')
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
     cameras = scene.val_cameras if scope == 'validation' else scene.test_cameras
     rows = []
+    model.eval()
+    model.set_scene_geometry(scene.geometry)
     identity = model.identity()
     record_symbols = getattr(args, 'record_symbol_diagnostics', False)
     record_attributes = args.grouped_attribute_supervision or record_symbols or detailed_attributes
@@ -184,8 +210,26 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
             clean_raw = clean
         del clean
     json_write(out/'clean.json', dict(scene=scene.name, scope=scope, **clean_metrics))
+    full_cache = cached
     for layer in layers:
-        layouts = layout_for(scene, layer, args.seed+700001, layers=model.layer_config.layer_count)
+        use_mixed = layer == 'mixed' and model.layer_config.attribute_context
+        source_raw = scene.raw
+        cached = full_cache
+        if use_mixed:
+            cap = mixed_cap or model.layer_config.layer_count
+            layouts = scene_layout(scene, cap, args.seed+700001)
+            original_q = torch.cat([q[ids >= 0] for q, ids in zip(layouts, scene.group_ids)])
+            retained_q = original_q[original_q > 0]
+            source_raw = scene.raw[original_q > 0]
+            cached = [masked_batch(model, f, q) for f, q in zip(full_cache, layouts)]
+            cohorts = edge_cohorts(model, scene, layouts, cap, source_raw, retained_q) if cap > 1 else {}
+            clean_retained, _ = decode_cached(model, scene, cached, layouts, args.snr, args.seed+1000, clean=True)
+            clean_quality = render_metrics(clean_retained, model, scene, cameras, None)
+            json_write(out/'mixed_clean.json', dict(tier_counts=torch.bincount(original_q, minlength=4).tolist(),
+                max_tier=cap, source_psnr=clean_quality['source_psnr'], photo_psnr=clean_quality['photo_psnr']))
+            del clean_retained
+        else:
+            layouts = layout_for(scene, layer, args.seed+700001, layers=model.layer_config.layer_count)
         symbols = layer if layer == 'mixed' else model.layer_config.rates[layer]
         previous = frozen_rows.get(layer) if frozen_rows else None
         if previous:
@@ -217,7 +261,7 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                                           noiseless=path == 'finite_noiseless', condition_snr=condition_snr,
                                           q2_proxies=q2_proxies)
                             raw = receive_packet(model, packet)
-                        measured_attrs = assess_attributes(raw, scene.raw, cameras, device, detailed=True)
+                        measured_attrs = assess_attributes(raw, source_raw, cameras, device, detailed=True)
                         if 'attribute_errors' in row:
                             row['attribute_errors']['details'] = measured_attrs['details']
                         else:
@@ -262,6 +306,19 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                         **render_metrics(packet_raw, model, scene, cameras, perceptual,
                             folder/'images' if scope == 'test' and trial == 0 and path == 'awgn' else None,
                             **({'extra_references': extra} if extra else {})))
+                    if use_mixed:
+                        row.update(tier_counts=torch.bincount(original_q, minlength=4).tolist(),
+                                   max_tier=cap, layout='mixed_retained_xyz16', same_keep_clean={
+                                       k: clean_quality[k] for k in ('source_psnr', 'photo_psnr')})
+                        if cap > 1 and (actual or trial == 0):
+                            row['attribute_context_readouts'] = context_readouts(
+                                model, sender, packet_raw, source_raw, cohorts, scene, cameras, row)
+                    if model.layer_config.attribute_context and (actual or mixed_cap) and (actual or trial == 0):
+                        own = receive_packet(model, sender, context_mode='self')
+                        quality = render_metrics(own, model, scene, cameras, None)
+                        row['without_attribute_receiver_context'] = dict(
+                            source_psnr=quality['source_psnr'], photo_psnr=quality['photo_psnr'],
+                            attributes=assess_attributes(own, source_raw, cameras, device))
                     if wire_ablation and path == 'awgn':
                         row['wire_ablation'] = {}
                         try:
@@ -275,7 +332,7 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                         finally:
                             model.wire_repair.mode = 'full'
                     if record_attributes:
-                        row['attribute_errors'] = assess_attributes(packet_raw, scene.raw, cameras, device,
+                        row['attribute_errors'] = assess_attributes(packet_raw, source_raw, cameras, device,
                                                                     detailed=detailed_attributes)
                     if condition_snr is not None:
                         row['condition_snr_db'] = condition_snr
