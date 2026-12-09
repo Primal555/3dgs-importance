@@ -1,1 +1,2 @@
 *.sh text eol=lf
+gaussian_jscc/csrc/stable_raster/renderer.patch text eol=lf -whitespace

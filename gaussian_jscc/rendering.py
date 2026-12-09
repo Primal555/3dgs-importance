@@ -102,7 +102,20 @@ def load_cameras(source, resolution=2, white_background=False, images="images", 
 
 
 def render(raw, camera, degree, white_background=False, existence=None, colors=None):
-    if existence is None:
+    from .stable_raster import bin_budget, render_windows
+    budget = bin_budget.get()
+    if budget is not None and existence is None and len(raw):
+        def draw(window, rows, rgb=None):
+            return _render(rows, camera, degree, white_background, None, rgb, window, budget)
+        inputs = (raw,) if colors is None else (raw, colors)
+        return render_windows(draw, inputs, camera.image_height, camera.image_width)
+    return _render(raw, camera, degree, white_background, existence, colors)
+
+
+def _render(raw, camera, degree, white_background, existence, colors, window=None, budget=None):
+    if window is not None:
+        from stable_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
+    elif existence is None:
         from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
     else:
         # MaskGaussian's renderer retains d(image)/d(mask) at a hard-zero mask.
@@ -120,7 +133,8 @@ def render(raw, camera, degree, white_background=False, existence=None, colors=N
         tanfovx=math.tan(camera.FoVx / 2), tanfovy=math.tan(camera.FoVy / 2),
         bg=bg, scale_modifier=1., viewmatrix=camera.world_view_transform.to(raw.device),
         projmatrix=camera.full_proj_transform.to(raw.device), sh_degree=degree,
-        campos=camera.camera_center.to(raw.device), prefiltered=False, debug=False)
+        campos=camera.camera_center.to(raw.device), prefiltered=False, debug=False,
+        **({} if window is None else dict(tile_window=window, bin_budget_bytes=budget)))
     dc = raw[:, 11:14].reshape(-1, 1, 3)
     rest = raw[:, 14:].reshape(len(raw), 3, (degree + 1) ** 2 - 1).transpose(1, 2)
     sh = torch.cat((dc, rest), 1).contiguous()

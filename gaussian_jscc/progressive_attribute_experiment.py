@@ -48,6 +48,8 @@ def parser():
     p.add_argument('--train-scenes', nargs='+', help='ordered subset of training scenes from the semantic checkpoint')
     p.add_argument('--attribute-context', action='store_true',
                    help='train per-attribute transmitter/receiver context on uniform and masked mixed layouts')
+    p.add_argument('--stable-context-render', action='store_true',
+                   help='use covariance gradients and bounded native tile sorting for the attribute-context experiment')
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--three-tier-scratch', action='store_true',
                    help='8/24/48 symbols with frozen prefixes and a completed private128 semantic checkpoint')
@@ -131,6 +133,8 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if args.stable_context_render and not args.attribute_context:
+        raise ValueError('stable context rendering requires the attribute-context experiment')
     if args.train_scenes and len(set(args.train_scenes)) != len(args.train_scenes):
         raise ValueError('training scene names must be unique')
     if args.attribute_context and (not args.three_tier_scratch or not args.wire_repair or not args.train_scenes or args.neighbor_steps
@@ -195,7 +199,8 @@ def prepare(args):
                                'grouped_attribute_supervision', 'equal_attribute_weights', 'grouped_latent_supervision',
                                'q1_content_gate', 'q1_shape_supervision', 'record_symbol_diagnostics',
                                'local_response_weight', 'symbol_power', 'wire_repair', 'through_tier',
-                               'bootstrap_finite_steps', 'render_finite_steps', 'attribute_context', 'train_scenes')},
+                               'bootstrap_finite_steps', 'render_finite_steps', 'attribute_context', 'train_scenes',
+                               'stable_context_render')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -224,6 +229,9 @@ def prepare(args):
             plan[key] += ' + AWGN-only calibrated symbol reconstruction MSE'
     if args.through_tier is not None:
         plan['trained_rates'] = list(cfg.rates[:last_tier+1])
+    if args.stable_context_render:
+        plan['render_stability'] = dict(covariance_gradient='per_pixel_outer_product_v1',
+                                        bin_budget_bytes=1 << 30, render_parameter_grad_limit=24.)
     if args.bootstrap_finite_steps or args.render_finite_steps:
         plan['finite_noiseless_rotation'] = 'interleave evenly per training scene; explicit AWGN budget retained'
     if args.symbol_power != 'none':
@@ -479,9 +487,14 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
     def forward(data, q):
         return batch_objective(model, scene, data, q, cameras, scales, args, **options)
     # Auxiliary already contains its explicit latent/attribute weights.
+    if getattr(args, 'stable_context_render', False):
+        from .stable_raster import window_splits
+        start_splits = window_splits.get()
     loss, metrics = full_scene_step(model, list(zip(batches, layouts)), scene.geometry, args.snr,
         'none' if noiseless else 'awgn', task, attr_weight=1., mode='replay', profile=True,
         **render_geometry_batches(model.semantic, scene, forward))
+    if getattr(args, 'stable_context_render', False):
+        metrics['raster_window_splits'] = window_splits.get() - start_splits
     if shape_weight is not None:
         metrics.update(task.metrics)
     return loss, dict(metrics, **probe)
@@ -600,6 +613,14 @@ def main(args, max_updates=None):
     semantic, source, plan = prepare(args)
     if args.dry_run:
         print(json.dumps(plan, ensure_ascii=False, indent=2)); return plan
+    if args.stable_context_render:
+        from .stable_raster import stable_rasterization
+        with stable_rasterization(plan['render_stability']['bin_budget_bytes']):
+            return run(args, max_updates, semantic, source, plan)
+    return run(args, max_updates, semantic, source, plan)
+
+
+def run(args, max_updates, semantic, source, plan):
     out = Path(args.out).resolve()
     if out.exists() and not args.resume:
         raise FileExistsError('use a new OUT or --resume')
@@ -806,8 +827,12 @@ def main(args, max_updates=None):
             if noiseless and power is not None:
                 for param in power.parameters():
                     param.grad = None
+            limit = (plan['render_stability']['render_parameter_grad_limit']
+                     if args.stable_context_render and phase['phase'] == 'render' else float('inf'))
             norm = torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad],
-                                                 float('inf'), error_if_nonfinite=True)
+                                                 limit, error_if_nonfinite=True)
+            if math.isfinite(limit):
+                metrics.update(grad_clipped=bool(norm > limit), grad_norm_limit=limit)
             optimizer.step()
             if power is not None:
                 power.finish_step()
