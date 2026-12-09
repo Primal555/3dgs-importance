@@ -8,7 +8,7 @@ import tempfile
 import torch
 
 from .attribute_context_layout import masked_batch, scene_layout
-from .attribute_context_diagnostics import cohort_errors, edge_cohorts
+from .attribute_context_diagnostics import boundary_samples, cohort_errors, edge_cohorts
 from comparison_baselines.digital_link import LinkConfig
 from comparison_baselines.side_information_accounting import side_information_cost
 from comparison_baselines.run import _execute
@@ -173,6 +173,37 @@ def context_readouts(model, packet, baseline, target, cohorts, scene, cameras, f
     return reports
 
 
+@torch.no_grad()
+def boundary_readout(model, scene, cameras, target, samples, full, own, quality):
+    device = next(model.parameters()).device
+    report = dict(reference='source PLY; full vs same packet with only attribute receiver context bypassed',
+                  sampling='up to 4096 evenly spaced retained rows per tier in Morton order',
+                  block_boundary='at least one other original block among scene-wide nearest retained centers',
+                  dc_discontinuity='maximum neighbor source DC MSE strictly above sampled tier 75th percentile',
+                  neighbor_limit=model.layer_config.neighbors-1, tiers={}, rendered={})
+    for tier, (threshold, groups) in samples.items():
+        entry = dict(dc_threshold_mse=threshold, cohorts={})
+        for name, ids in groups.items():
+            item = dict(points=len(ids))
+            if len(ids):
+                a, b = (assess_attributes(raw[ids], target[ids], cameras, device)['mse'] for raw in (full, own))
+                item.update(full_mse=a, without_context_mse=b, mse_reduction={key:b[key]-a[key] for key in a})
+            entry['cohorts'][name] = item
+        report['tiers'][str(tier)] = entry
+    for name in ('block_boundary', 'dc_discontinuity'):
+        ids = torch.cat([groups[name] for _, groups in samples.values()])
+        item = dict(patched_points=len(ids))
+        if len(ids):
+            patched = full.clone()
+            patched[ids] = own[ids]
+            measured = render_metrics(patched, model, scene, cameras, None)
+            for key in ('source_psnr', 'photo_psnr'):
+                item[key+'_gain_db'] = quality[key] - measured[key]
+                item[key+'_without_subset_context'] = measured[key]
+        report['rendered'][name] = item
+    return report
+
+
 def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
            actual=False, core_comparison=False, detailed_attributes=False, condition_snr=None,
            paths=('finite_noiseless', 'awgn'), frozen_rows=None, q2_proxies=None,
@@ -230,6 +261,8 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
             del clean_retained
         else:
             layouts = layout_for(scene, layer, args.seed+700001, layers=model.layer_config.layer_count)
+        samples = None
+        audit = model.layer_config.attribute_context and (actual or mixed_cap)
         symbols = layer if layer == 'mixed' else model.layer_config.rates[layer]
         previous = frozen_rows.get(layer) if frozen_rows else None
         if previous:
@@ -268,6 +301,21 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                             row['attribute_errors'] = measured_attrs
                         json_write(result, row)
                         del raw
+                    if audit and (actual or scope == 'test' or trial == 0) and 'boundary_context' not in row:
+                        if row['seed'] != seed or (use_mixed and row['max_tier'] != cap):
+                            raise ValueError('boundary replay seed or mixed tier differs from archived trial')
+                        with tempfile.TemporaryDirectory(prefix='boundary-', dir=folder) as tmp:
+                            packet = Path(tmp)/'sender'
+                            export_packet(model, scene, cached, layouts, args.snr, seed, packet,
+                                          noiseless=path == 'finite_noiseless', condition_snr=condition_snr,
+                                          q2_proxies=q2_proxies)
+                            full = receive_packet(model, packet)
+                            own = receive_packet(model, packet, context_mode='self')
+                        if samples is None:
+                            samples = boundary_samples(model, scene, layouts, source_raw)
+                        row['boundary_context'] = boundary_readout(
+                            model, scene, cameras, source_raw, samples, full, own, row)
+                        json_write(result, row)
                     if paired_reconstruction and path == 'finite_noiseless':
                         finite_raw, _ = decode_cached(model, scene, cached, layouts, args.snr, seed,
                             noiseless=True, condition_snr=condition_snr, q2_proxies=q2_proxies)
@@ -313,8 +361,12 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                         if cap > 1 and (actual or trial == 0):
                             row['attribute_context_readouts'] = context_readouts(
                                 model, sender, packet_raw, source_raw, cohorts, scene, cameras, row)
-                    if model.layer_config.attribute_context and (actual or mixed_cap) and (actual or trial == 0):
+                    if audit and (actual or scope == 'test' or trial == 0):
                         own = receive_packet(model, sender, context_mode='self')
+                        if samples is None:
+                            samples = boundary_samples(model, scene, layouts, source_raw)
+                        row['boundary_context'] = boundary_readout(
+                            model, scene, cameras, source_raw, samples, packet_raw, own, row)
                         quality = render_metrics(own, model, scene, cameras, None)
                         row['without_attribute_receiver_context'] = dict(
                             source_psnr=quality['source_psnr'], photo_psnr=quality['photo_psnr'],

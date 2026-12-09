@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -7,6 +8,8 @@ import torch
 from test_semantic_attribute_controls import Reference, cameras, model_data, synthetic_render
 from gaussian_jscc import progressive_attribute_experiment as entry
 from gaussian_jscc.attribute_context_layout import context_visits, masked_batch, sample_layout
+from gaussian_jscc.attribute_context_diagnostics import boundary_samples
+from gaussian_jscc.attribute_boundary_replay import replay
 from gaussian_jscc.position_delivery import delivered_positions
 from gaussian_jscc.progressive_attribute_channel import THREE_RATES, LayerConfig, LayeredAttributeCodec, configure_stage
 from gaussian_jscc.progressive_attribute_evaluation import assess, decode_cached
@@ -130,6 +133,23 @@ def test_mixed_budget_layout_and_required_wire_branch(setup):
         assert (levels[~active] == 0).all() and (levels.max(1).values == tier).all()
 
 
+def test_boundary_labels_use_delivered_global_neighbors_and_ignore_dropped_points(setup):
+    model, _, _, _ = setup
+    audit_model = SimpleNamespace(cfg=model.cfg, layer_config=SimpleNamespace(neighbors=2))
+    groups = [torch.zeros(1, 3, 59) for _ in range(2)]
+    groups[0][0, :, 0] = torch.tensor([.1, .12, .80])
+    groups[1][0, :, 0] = torch.tensor([.801, .97, .1001])
+    scene = SimpleNamespace(groups=groups, geometry=SimpleNamespace(span=torch.ones(3)))
+    q = [torch.tensor([[1, 1, 1]]), torch.tensor([[2, 2, 0]])]
+    target = torch.zeros(5, 59)
+    target[3, 11:14] = 1.
+    samples = boundary_samples(audit_model, scene, q, target)
+    _, lower = samples[1]
+    assert lower['block_boundary'].tolist() == [2]
+    assert lower['dc_discontinuity'].tolist() == [2]
+    assert samples[2][1]['block_boundary'].tolist() == [3]
+
+
 def test_mixed_training_render_and_packet_reports(setup, tmp_path):
     model, geom, f, q = setup
     ids = torch.arange(q.numel()).reshape_as(q)
@@ -154,3 +174,34 @@ def test_mixed_training_render_and_packet_reports(setup, tmp_path):
         reports = row['attribute_context_readouts']
         assert 'low_base' in reports['q3_from_lower'] and 'high_base' in reports['q1_from_higher']
         assert reports['q3_from_lower']['recipients'] <= row['tier_counts'][3]
+        audit = row['boundary_context']
+        for tier, info in audit['tiers'].items():
+            cohorts = info['cohorts']
+            assert cohorts['all']['points'] == row['tier_counts'][int(tier)]
+            assert cohorts['block_interior']['points'] + cohorts['block_boundary']['points'] == cohorts['all']['points']
+            assert 'high_order_rgb' in cohorts['all']['mse_reduction']
+        assert audit['rendered']['block_boundary']['patched_points'] > 0
+    # Enrich an archived trial without changing its original quality or channel accounting.
+    result = tmp_path/'mixed'/'awgn'/'0'/'result.json'
+    archived = json.loads(result.read_text())
+    expected = archived.pop('boundary_context')
+    result.write_text(json.dumps(archived))
+    with patch('gaussian_jscc.rendering.render', side_effect=synthetic_render):
+        assess(model, scene, cache['batches'], args, tmp_path, scope='validation', layers=['mixed'], mixed_cap=3)
+    replayed = json.loads(result.read_text())
+    assert replayed.pop('boundary_context') == expected
+    assert replayed == archived
+    checkpoint = tmp_path/'layer_03.pt'
+    plan = dict(channel=model.layer_config.to_dict(), settings=vars(args),
+                semantic_slot=dict(arm=model.semantic.arm, config=model.cfg.to_dict()),
+                schedule=[dict(stage=tier, steps=10) for tier in (1, 2, 3)],
+                selected_scenes=[dict(name='fixture', role='train')])
+    torch.save(dict(plan=plan, progress=dict(step=30), state=model.state_dict()), checkpoint)
+    with patch('gaussian_jscc.attribute_boundary_replay.endpoint_scene', return_value=scene), \
+            patch('gaussian_jscc.rendering.render', side_effect=synthetic_render):
+        replay(checkpoint, tmp_path/'replay', 'validation', 'cpu')
+    replay_folder, = (tmp_path/'replay').iterdir()
+    mixed = json.loads((replay_folder/'validation/fixture/mixed/awgn/0/result.json').read_text())
+    assert mixed['boundary_context'] == expected
+    uniform = json.loads((replay_folder/'validation/fixture/1/finite_noiseless/0/result.json').read_text())
+    assert set(uniform['boundary_context']['tiers']) == {'1'}
