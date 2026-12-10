@@ -192,6 +192,10 @@ def evaluate(model, source, specs, names, models, ids, args, *, scope, arms=None
         cams = scene.val_cameras if scope == 'validation' else scene.test_cameras
         if scope == 'validation':
             cams = [cams[i] for i in spaced_indices(len(cams), min(args.views, len(cams)))]
+        else:
+            # Cache each source image on CPU before the reconstructed scene occupies GPU memory.
+            for camera in cams:
+                scene.reference.get(camera, args.device)
         for layout in LAYOUTS:
             lays = (
                 layout_for(scene, 2, args.seed)
@@ -358,9 +362,15 @@ def main(args):
         layouts=list(LAYOUTS),
     )
     plan_file = args.out / 'plan.json'
-    if plan_file.exists() and read(plan_file) != plan:
-        raise ValueError('output contains another geometry experiment')
-    json_write(plan_file, plan)
+    if plan_file.exists():
+        recorded = read(plan_file)
+        # The GPU allocator cap is an execution setting. Preserve the original launch record.
+        recorded['settings']['memory_fraction'] = args.memory_fraction
+        if recorded != plan:
+            raise ValueError('output contains another geometry experiment')
+    else:
+        json_write(plan_file, plan)
+    print(f'GPU allocator limit: {args.memory_fraction:.0%}', flush=True)
     data = [training_grid(specs[n]) for n in train]
     models, ids = {}, {}
     for b, k in ARMS:
@@ -381,21 +391,25 @@ def main(args):
     from .stable_raster import stable_rasterization
 
     with stable_rasterization(128 << 20):
-        evaluate(model, source, specs, train, models, ids, args, scope='validation')
-        val = compare(args.out, 'validation')
-        winner, passed = choose(val, [f'b{b}_k{k}' for b, k in ARMS])
-        digital, _ = choose(val, [n for n in val if n.startswith(('d', 'matched_'))])
-        arms = list(
-            dict.fromkeys(['d16', winner, 'matched_' + winner, digital, 'd' + winner.split('_')[0][1:]])
-        )
-        json_write(
-            args.out / 'selection.json',
-            dict(validation=val, hybrid=winner, passed=passed, digital=digital, test_arms=arms),
-        )
-        evaluate(model, source, specs, (*train, 'bonsai'), models, ids, args, scope='test', arms=arms)
+        selection_file = args.out / 'selection.json'
+        if selection_file.is_file():
+            selection = read(selection_file)
+            print(f'Resuming selected test arms: {selection["test_arms"]}', flush=True)
+        else:
+            evaluate(model, source, specs, train, models, ids, args, scope='validation')
+            val = compare(args.out, 'validation')
+            winner, passed = choose(val, [f'b{b}_k{k}' for b, k in ARMS])
+            digital, _ = choose(val, [n for n in val if n.startswith(('d', 'matched_'))])
+            arms = list(
+                dict.fromkeys(['d16', winner, 'matched_' + winner, digital, 'd' + winner.split('_')[0][1:]])
+            )
+            selection = dict(validation=val, hybrid=winner, passed=passed, digital=digital, test_arms=arms)
+            json_write(selection_file, selection)
+        evaluate(model, source, specs, (*train, 'bonsai'), models, ids, args, scope='test', arms=selection['test_arms'])
     json_write(
         args.out / 'complete.json',
-        dict(status='complete', selection=winner, validation_passed=passed, test=compare(args.out, 'test')),
+        dict(status='complete', selection=selection['hybrid'], validation_passed=selection['passed'],
+             test=compare(args.out, 'test')),
     )
 
 
