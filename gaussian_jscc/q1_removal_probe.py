@@ -40,6 +40,50 @@ def layouts_for(scene, teacher):
     return {'full': full, label: base, 'random': random}
 
 
+def cheap_truck_layouts(scene, teacher_keep, visibility_run, out):
+    """Rank original PLY rows using source-only observations from training cameras."""
+    plan = json.loads((visibility_run/'plan.json').read_text())
+    if (plan['scene']['fingerprint'] != scene.fingerprint or
+            plan['scene']['resolution'] != scene.record['resolution']):
+        raise ValueError('source visibility cache and probe scene differ')
+    train = set(scene.record['train_view_names'])
+    available = [(i, name) for i, name in enumerate(plan['preparation_view_names']) if name in train]
+    if len(available) < 32:
+        raise ValueError('need 32 eligible source training views')
+    selected = [available[i] for i in torch.linspace(0, len(available)-1, 32).round().long().tolist()]
+    mass = torch.zeros(len(teacher_keep), dtype=torch.float64)
+    for index, name in selected:
+        record = torch.load(visibility_run/'preparation/visibility'/f'{index:03d}.pt',
+                            map_location='cpu', weights_only=True)
+        if record['signature'] != plan['feature_signature'] or record['name'] != name:
+            raise ValueError('visibility cache signature or camera mismatch')
+        # Column 1 is log1p(sum of per-pixel T*alpha divided by image area).
+        mass += record['features'][:, 1].double().expm1()
+    opacity = torch.empty_like(mass)
+    opacity[scene.order] = scene.raw[:, 3].double()
+    count = int((teacher_keep == 0).sum())
+    full = torch.ones_like(teacher_keep)
+    masks = {'full': full}
+    meta = dict(views=[name for _, name in selected], budget=count, rules={})
+    for name, score in [('opacity', opacity), ('contribution', mass)]:
+        if not torch.isfinite(score).all():
+            raise ValueError('nonfinite source score')
+        order = torch.argsort(score, stable=True)
+        keep = full.clone()
+        keep[order[:count]] = 0
+        conservative = full.clone()
+        conservative[order[:round(.05*len(full))]] = 0
+        masks[name] = keep
+        masks[name+'_5pct'] = conservative
+        # Starting with cheap q0, restore exactly the points the teacher kept.
+        masks[name+'_common'] = torch.maximum(keep, teacher_keep)
+        meta['rules'][name] = dict(teacher_overlap=int(((keep == 0) & (teacher_keep == 0)).sum()),
+                                   cutoff_ties=int((score == score[order[count-1]]).sum()),
+                                   zero_score=int((score == 0).sum()))
+    json_write(out/'cheap_rules.json', meta)
+    return masks
+
+
 def measure(raw, scene):
     raw = raw.cuda()
     result = {}
@@ -59,7 +103,7 @@ def measure(raw, scene):
 
 
 @torch.inference_mode()
-def evaluate(run, scene_name, teacher, out):
+def evaluate(run, scene_name, teacher, out, cheap_visibility=None):
     ckpt = torch.load(run/'checkpoints/layer_01.pt', map_location='cpu', weights_only=True)
     plan = ckpt['plan']
     slot = plan['semantic_slot']
@@ -78,6 +122,8 @@ def evaluate(run, scene_name, teacher, out):
         if Path(teacher_plan['spec']['ply']).parts[-5:] != suffix:
             raise ValueError('teacher and channel source PLY differ')
     masks = layouts_for(scene, teacher)
+    if cheap_visibility is not None:
+        masks = cheap_truck_layouts(scene, masks['teacher'], cheap_visibility, out)
     archive = json.loads((run/'evaluation/layer_01'/scene_name/'summary.json').read_text())['rows']
     for name, table in masks.items():
         layouts = layout_from_table(scene, table)
@@ -126,12 +172,14 @@ def main():
     parser.add_argument('--runs', nargs='+', type=Path, required=True)
     parser.add_argument('--teacher', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--cheap-truck-visibility', type=Path,
+                        help='evaluate source-only Truck rules using existing training-view captures')
     args = parser.parse_args()
     args.out.mkdir(exist_ok=False, parents=True)
     torch.set_num_threads(4)
     for run in args.runs:
-        for name in ('truck', 'playroom'):
-            evaluate(run, name, args.teacher, args.out)
+        for name in (('truck',) if args.cheap_truck_visibility else ('truck', 'playroom')):
+            evaluate(run, name, args.teacher, args.out, args.cheap_truck_visibility)
     json_write(args.out/'complete.json', {'runs': [p.name for p in args.runs], 'status':'complete'})
 
 
