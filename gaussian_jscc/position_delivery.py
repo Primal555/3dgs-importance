@@ -14,6 +14,10 @@ import time
 import numpy as np
 import torch
 from collections import OrderedDict
+from . import xyz_lossless
+
+
+MORTON_XYZ = 'morton_xor_lzma'
 
 
 def delivered_positions(unit, q, cfg):
@@ -43,7 +47,8 @@ def position_cost(cfg, retained, stream_bytes=None, *, allow_unmeasured=False):
             'position_compression': coding, 'position_packed_stream_bytes': packed_size,
             'position_content_bits': content, 'position_stream_bytes': size,
             'position_stream_bits': None if size is None else size*8,
-            'position_compression_level': getattr(cfg, 'position_compression_level', 9) if coding != 'none' else None,
+            'position_compression_level': (3 if coding == MORTON_XYZ else
+                getattr(cfg, 'position_compression_level', 9) if coding == 'delta_zlib' else None),
             'position_cost_status': 'not_measured' if size is None else ('measured' if coding != 'none' else 'exact_packed')}
 
 
@@ -59,6 +64,10 @@ def _encode_quantized_integers(integers, cfg):
     successor's delta. Compression level changes bytes, never decoded XYZ.
     """
     bits = cfg.position_bits
+    if getattr(cfg, 'position_compression', 'none') == MORTON_XYZ:
+        if bits != 16:
+            raise ValueError('Morton-XOR delivery requires the 16-bit coordinate grid')
+        return xyz_lossless.encode(integers, MORTON_XYZ)
     if getattr(cfg, 'position_compression', 'none') == 'delta_zlib':
         mode = 3
         delta = np.diff(integers, axis=0, prepend=np.zeros((1, 3), np.int32)).astype('<i4')
@@ -88,6 +97,14 @@ def encode_positions(unit, q, cfg):
 
 
 def decode_positions(data, q, cfg):
+    if getattr(cfg, 'position_compression', 'none') == MORTON_XYZ:
+        if cfg.position_delivery != 'quantized' or cfg.position_bits != 16:
+            raise ValueError('Morton-XOR delivery requires quantized XYZ16')
+        keep = q > 0
+        integers = xyz_lossless.decode(data, int(keep.sum()), expected_method=MORTON_XYZ)
+        result = torch.zeros((*q.shape, 3), dtype=torch.float32, device=q.device)
+        result[keep] = torch.from_numpy(integers).to(q.device, torch.float32) / 65535
+        return result
     if len(data) < 18 or data[:4] != b'GXYZ':
         raise ValueError('invalid XYZ stream header')
     if zlib.crc32(data[8:]) != struct.unpack('<I', data[4:8])[0]:
@@ -161,7 +178,7 @@ class PositionCostMeter:
         self.cfg = cfg
         self.unit = unit.detach().cpu().clone()
         self.integers = None
-        if getattr(cfg, 'position_compression', 'none') == 'delta_zlib':
+        if getattr(cfg, 'position_compression', 'none') in ('delta_zlib', MORTON_XYZ):
             if not torch.isfinite(self.unit).all():
                 raise ValueError('side XYZ must be finite normalized coordinates')
             self.integers = (self.unit.float().clamp(0, 1) * (2**cfg.position_bits-1)).round().numpy().astype(np.int32)
@@ -179,7 +196,8 @@ class PositionCostMeter:
             self.last_cache_hit = False
             return None
         keep = (q > 0).numpy()
-        key = (getattr(self.cfg, 'position_compression_level', 9), np.packbits(keep, bitorder='little').tobytes())
+        key = (self.cfg.position_compression, getattr(self.cfg, 'position_compression_level', 9),
+               np.packbits(keep, bitorder='little').tobytes())
         self.last_cache_hit = key in self.cache
         if key not in self.cache:
             self.cache[key] = len(_encode_quantized_integers(self.integers[keep], self.cfg))

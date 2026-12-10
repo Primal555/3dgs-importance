@@ -146,6 +146,11 @@ def prepare(args):
            len(records[name]['test_view_names']) > args.test_views for name in inherit):
         raise ValueError('--test-views must cover all recorded source test cameras')
     cfg = make_config(128, args.hidden, cfg_source.get('block_size', 256))
+    existing = Path(args.out)/'plan.json'
+    if args.resume and existing.is_file():
+        archived = read(existing)['config_template']
+        cfg.position_compression = archived.get('position_compression', 'delta_zlib')
+        cfg.position_compression_level = archived.get('position_compression_level', 6)
     for key in ('context_centers', 'context_neighbors', 'context_radii', 'morton_bits'):
         if key in cfg_source:
             setattr(cfg, key, cfg_source[key])

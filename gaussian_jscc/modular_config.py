@@ -2,6 +2,7 @@
 from dataclasses import asdict, dataclass
 import math
 from .codec import CodecConfig
+from .position_delivery import MORTON_XYZ
 
 
 @dataclass
@@ -25,7 +26,7 @@ class ModularCodecConfig:
     channel_power_momentum: float = .01
     position_delivery: str = 'quantized'
     position_bits: int = 16
-    position_compression: str = 'delta_zlib'
+    position_compression: str = MORTON_XYZ
     position_compression_level: int = 6
     prefix_mode: str = 'progressive'
     decoder_mode: str = 'direct'
@@ -134,6 +135,7 @@ class ModularCodecConfig:
             raise ValueError('invalid PointNet context centers/neighbors/radii')
         values['architecture'] = 'learned_joint'
         common = CodecConfig(**values)
+        self.position_compression_level = common.position_compression_level
         self.rates, self.levels, self.geometry_rates = common.rates, common.levels, common.geometry_rates
 
     @property
@@ -162,4 +164,5 @@ class ModularCodecConfig:
 
     @classmethod
     def from_dict(cls, values):
-        return cls(**values)
+        # Older modular configs used delta/zlib when the field was omitted.
+        return cls(**({'position_compression': 'delta_zlib'} | values))

@@ -38,7 +38,7 @@ def add_parser(sub):
     p.add_argument('--position-delivery', choices=['learned','float32','quantized'], default='learned',
                    help='explicit modes replace XYZ output with a charged reliable side stream; attributes still use JSCC')
     p.add_argument('--position-bits', type=int, default=12, help='quantized XYZ bits per axis (1..16)')
-    p.add_argument('--position-compression', choices=['none','delta_zlib'], default='none',
+    p.add_argument('--position-compression', choices=['none','delta_zlib','morton_xor_lzma'], default='none',
                    help='lossless integer delta/byte-plane/zlib side stream; does not change attributes')
     p.add_argument('--position-compression-level', type=int, choices=range(1,10), default=None,
                    help='new runs default to 6; --init preserves checkpoint level (historical: 9); used in training, validation and export')

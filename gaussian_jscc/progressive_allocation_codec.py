@@ -1,6 +1,7 @@
 """Use the private128 packet and decoder for calibrated per-Gaussian allocation."""
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,7 +12,7 @@ from comparison_baselines.side_information_accounting import side_information_co
 from .modular_config import ModularCodecConfig
 from .data import to_raw
 from .multiscene import manifest
-from .position_delivery import PositionCostMeter, delivered_positions, encode_positions
+from .position_delivery import MORTON_XYZ, PositionCostMeter, delivered_positions, encode_positions
 from .progressive_attribute_channel import LayerConfig, LayeredAttributeCodec, THREE_RATES
 from .progressive_attribute_evaluation import decode_cached
 from .progressive_attribute_packet import packet_metadata
@@ -109,6 +110,11 @@ def load_inputs(args):
                       source_ssim_weight=ssim_weight, clean_target='original photo, same camera and keep mask',
                       clean_weight=clean['weight'], clean_codec_photo_path=clean),
                   semantic_context='retained points in the current block')
+    previous = out/'plan.json'
+    fresh = not getattr(args, 'resume', False)
+    if fresh or (previous.is_file() and json.loads(previous.read_text(encoding='utf8'))['source'].get('xyz_compression') == MORTON_XYZ):
+        model.wire_position_cfg = replace(cfg, position_compression=MORTON_XYZ)
+        source['xyz_compression'] = MORTON_XYZ
     return model, cfg, spec, record, options, source
 
 
@@ -136,10 +142,10 @@ def prepare_decode(model, scene, layouts):
 
 
 class ProgressiveCost:
-    def __init__(self, model, scene, codec_id, snr, bits):
+    def __init__(self, model, scene, codec_id, snr, bits, *, position_cfg=None):
         self.model, self.scene, self.codec_id, self.snr = model, scene, codec_id, snr
         units = torch.cat([f[..., :3][ids >= 0] for f, ids in zip(scene.groups, scene.group_ids)])
-        self.positions = PositionCostMeter(model.cfg, units)
+        self.positions = PositionCostMeter(position_cfg or getattr(model, 'wire_position_cfg', model.cfg), units)
 
     def details(self, original_q):
         if (original_q.dtype != torch.long or original_q.shape != (len(self.scene.raw),)
@@ -152,10 +158,10 @@ class ProgressiveCost:
         # A block stores one binary16 gain for each nonempty prefix up to its maximum tier.
         gains = int(blocks.amax(1).sum())
         framing_bytes = 8*len(scene.groups)
-        metadata = packet_metadata(model, scene, q, self.snr, len(scene.groups[0]), self.codec_id)
+        metadata = packet_metadata(model, scene, q, self.snr, len(scene.groups[0]), self.codec_id, position_cfg=self.positions.cfg)
         xyz_bytes = self.positions.stream_bytes(q)
         if xyz_bytes is None:
-            xyz_bytes = len(encode_positions(self.positions.unit, q, model.cfg))
+            xyz_bytes = len(encode_positions(self.positions.unit, q, self.positions.cfg))
         measured = dict(payload_complex_symbols=int(torch.tensor(model.layer_config.rates)[q].sum()),
                         xyz_bytes=xyz_bytes, metadata_bytes=len(metadata),
                         scale_stream_bytes=framing_bytes+2*gains)

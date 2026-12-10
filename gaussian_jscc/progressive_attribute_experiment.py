@@ -22,7 +22,7 @@ from .multiscene import manifest
 from .optimization import preserved_rng
 from .perceptual_metrics import LPIPSEvaluator
 from .perceptual_objective import PerceptualImageObjective, PerceptualMultiViewRenderTask
-from .position_delivery import delivered_positions
+from .position_delivery import MORTON_XYZ, delivered_positions
 from .progressive_attribute_channel import (EIGHT_FAMILY, EIGHT_RATES, THREE_RATES, LayerConfig,
     LayeredAttributeCodec, load_semantic_slot, configure_stage, frozen_digest, state_digest)
 from .progressive_attribute_evaluation import assess, decode_cached, layout_for
@@ -310,6 +310,14 @@ def prepare(args):
     if out.is_relative_to(source.parent) or source.is_relative_to(out):
         raise ValueError('channel output must be separate from the semantic checkpoint')
     semantic, saved = load_semantic_slot(source)
+    old_plan = out/'plan.json'
+    if args.resume and old_plan.is_file():
+        wire_cfg = json.loads(old_plan.read_text(encoding='utf8'))['semantic_slot']['config']
+        semantic.cfg.position_compression = wire_cfg.get('position_compression', 'delta_zlib')
+        semantic.cfg.position_compression_level = wire_cfg.get('position_compression_level', 6)
+    else:
+        semantic.cfg.position_compression = MORTON_XYZ
+        semantic.cfg.position_compression_level = 3
     if three and semantic.arm != PRIVATE_ONLY:
         raise ValueError(f'three-tier training requires {PRIVATE_ONLY}/checkpoints/final.pt')
     if semantic.arm not in plan['semantic_slot']['accepted']:

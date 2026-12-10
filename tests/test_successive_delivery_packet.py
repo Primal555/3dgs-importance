@@ -62,7 +62,7 @@ def test_receiver_packet_matches_original_batched_codec_without_encoders(tmp_pat
     with pytest.raises(ValueError, match='framing'): receive_packet(model, receiver)
 
 
-@pytest.mark.parametrize('compression', ['none', 'delta_zlib'])
+@pytest.mark.parametrize('compression', ['none', 'delta_zlib', 'morton_xor_lzma'])
 @pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason='CUDA required for device arithmetic parity'))])
 def test_all_16bit_xyz_codes_match_device_quantizer(compression, device):

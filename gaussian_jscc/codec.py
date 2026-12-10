@@ -64,10 +64,14 @@ class CodecConfig:
             raise ValueError('residual decoder requires three progressive prefixes and reliable quantized XYZ')
         if self.prefix_mode not in ('adaptive', 'progressive'):
             raise ValueError('prefix_mode must be adaptive or progressive')
-        if self.position_compression not in ('none', 'delta_zlib'):
-            raise ValueError('position_compression must be none or delta_zlib')
+        if self.position_compression not in ('none', 'delta_zlib', 'morton_xor_lzma'):
+            raise ValueError('unknown position compression')
+        if self.position_compression == 'morton_xor_lzma' and self.position_bits != 16:
+            raise ValueError('Morton-XOR delivery requires 16-bit coordinates')
         if type(self.position_compression_level) is not int or not 1 <= self.position_compression_level <= 9:
             raise ValueError('position_compression_level must be an integer in 1..9')
+        if self.position_compression == 'morton_xor_lzma':
+            self.position_compression_level = 3
         if self.position_compression != 'none' and self.position_delivery != 'quantized':
             raise ValueError('coordinate compression requires quantized position delivery')
         if self.position_delivery not in ('learned', 'float32', 'quantized'):

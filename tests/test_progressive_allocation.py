@@ -1,6 +1,7 @@
 import json
 import sys
 from argparse import Namespace
+from dataclasses import replace
 
 import pytest
 import torch
@@ -9,6 +10,7 @@ from gaussian_jscc import progressive_allocation as entry
 from gaussian_jscc import progressive_allocation_codec as backend
 from gaussian_jscc.budgeted_allocation_state import load_checkpoint
 from gaussian_jscc.modular_experiment import json_write
+from gaussian_jscc.position_delivery import MORTON_XYZ
 from gaussian_jscc.progressive_attribute_channel import LayerConfig, LayeredAttributeCodec, THREE_RATES
 from gaussian_jscc.progressive_attribute_evaluation import assess, decode_cached
 from gaussian_jscc.progressive_attribute_experiment import cache_scene
@@ -96,6 +98,28 @@ def test_packet_billing_and_sparse_training_renderer(endpoint, tmp_path):
         torch.testing.assert_close(clean[clean[:, -1] > 0, :-1], clean_native, rtol=0, atol=0)
         cam = scene.test_cameras[0]
         torch.testing.assert_close(render(received, cam, 3), render(channel[:, :-1], cam, 3, existence=channel[:, -1]))
+
+
+def test_frozen_endpoint_accepts_both_xyz_wire_formats(endpoint, tmp_path):
+    _, scene, model = endpoint
+    model.cfg = model.semantic.cfg = replace(model.cfg, position_compression='delta_zlib', position_compression_level=6)
+    identity = model.identity()
+    allocation = torch.arange(len(scene.raw)) % 4
+    layouts = backend.layout_from_table(scene, allocation)
+    cached = backend.cache_layout(model, scene, layouts)
+    legacy = tmp_path/'legacy'
+    updated = tmp_path/'updated'
+    export_packet(model, scene, cached, layouts, 10., 1042, legacy)
+    model.wire_position_cfg = replace(model.cfg, position_compression=MORTON_XYZ)
+    measured, cost = export_packet(model, scene, cached, layouts, 10., 1042, updated)
+    metered = backend.ProgressiveCost(model, scene, identity, 10., None).details(allocation)
+    assert entry.measured_bytes(metered) == measured
+    assert metered['total_channel_uses'] == cost['total_channel_uses']
+    assert model.identity() == identity
+    assert (updated/'xyz.bin').read_bytes().startswith(b'XZ16')
+    del model.wire_position_cfg
+    assert (updated/'received.npy').read_bytes() == (legacy/'received.npy').read_bytes()
+    assert torch.equal(receive_packet(model, legacy), receive_packet(model, updated))
 
 
 def test_teacher_updates_resumes_and_scores_actual_map(endpoint, tmp_path):

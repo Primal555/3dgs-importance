@@ -127,7 +127,7 @@ def render_metrics(raw, model, scene, cameras, perceptual, image_dir=None, *, ex
     return dict(views=views, **{k: sum(v[k] for v in views)/len(views) for k in views[0] if k != 'view'})
 
 
-def deliver_packet(model, sender, receiver, folder, packet_raw, cost, metrics, args, trial):
+def deliver_packet(model, sender, receiver, folder, packet_raw, cost, metrics, args, trial, *, geometry_models=None):
     config = LinkConfig(device=args.digital_device)
 
     def runner(src, dst, report, link_seed):
@@ -144,7 +144,9 @@ def deliver_packet(model, sender, receiver, folder, packet_raw, cost, metrics, a
                      side_link_simulated=True, streams=link['streams'], metrics=None)
     if link['status'] == 'success':
         shutil.copyfile(sender/'received.npy', receiver/'received.npy')
-        recovered = receive_packet(model, receiver)
+        if (sender/'geometry_received.npy').is_file():
+            shutil.copyfile(sender/'geometry_received.npy', receiver/'geometry_received.npy')
+        recovered = receive_packet(model, receiver, geometry_models=geometry_models)
         torch.testing.assert_close(recovered, packet_raw, atol=0, rtol=0)
         delivered['metrics'] = {k: v for k, v in metrics.items() if k.startswith(('source_', 'photo_'))}
         delivered['quality_basis'] = 'received-file decode equals the rendered packet tensor exactly'

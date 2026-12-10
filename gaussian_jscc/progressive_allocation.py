@@ -131,6 +131,9 @@ class ProgressiveTeacher(FastFirstOrderExecution):
                 raise ValueError('saved alignment belongs to another scene or codec')
             return
         meter = self.meter(model, scene, identity, snr, None)
+        archived_meter = (self.meter(model, scene, identity, snr, None, position_cfg=model.cfg)
+                          if hasattr(model, 'wire_position_cfg') and
+                          model.wire_position_cfg.position_compression != model.cfg.position_compression else meter)
         device = next(model.parameters()).device
         archive = read(Path(args.run)/'evaluation/final'/scene.name/'summary.json')
         names = [str(c.image_name) for c in scene.test_cameras]
@@ -145,7 +148,8 @@ class ProgressiveTeacher(FastFirstOrderExecution):
             original[scene.order] = torch.cat([q[ids >= 0] for q, ids in zip(layouts, scene.group_ids)])
             layouts = codec.layout_from_table(scene, original)
             cost = meter.details(original)
-            if measured_bytes(cost) != row['packet_measured'] or cost['total_channel_uses'] != row['accounting']['total_channel_uses']:
+            original_cost = cost if archived_meter is meter else archived_meter.details(original)
+            if measured_bytes(original_cost) != row['packet_measured'] or original_cost['total_channel_uses'] != row['accounting']['total_channel_uses']:
                 raise ValueError(f'{tier}: teacher and archived serialized ledgers differ')
             raw, clean = teacher_raw(model, scene, layouts, snr, seed).chunk(2, dim=-1)
             photos, sources = psnrs(raw, scene, scene.test_cameras, device)
