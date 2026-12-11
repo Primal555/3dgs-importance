@@ -62,4 +62,8 @@ def render_windows(draw, inputs, height, width):
         return torch.cat((visit((x0, y0, x1, mid), True),
                           visit((x0, mid, x1, y1), True)), dim=1)
 
-    return visit(grid, False)
+    try:
+        return visit(grid, False)
+    finally:
+        # The recursive closure would keep the input scene alive until cyclic GC.
+        del visit

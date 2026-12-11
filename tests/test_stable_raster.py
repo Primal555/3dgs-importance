@@ -1,11 +1,28 @@
+import gc
 import math
 import importlib.util
+import weakref
 from types import SimpleNamespace
 from unittest import skipUnless
 
 import torch
 
 from gaussian_jscc.stable_raster import render_windows, stable_rasterization, window_splits
+
+
+def test_render_releases_scene_input_before_the_next_view():
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        field = torch.ones(3, 17, 17)
+        reference = weakref.ref(field)
+        image = render_windows(lambda window, raw: raw + 1, (field,), 17, 17)
+        del field
+        assert reference() is None
+        assert image[0, 0, 0] == 2
+    finally:
+        if enabled:
+            gc.enable()
 
 
 def test_window_retry_preserves_image_and_autograd_at_odd_edges():
