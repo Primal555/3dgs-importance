@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import pair_analog as analog, pair_frame as frame
+from .sibling_control import SYNC
 from .sibling_delivery import Received
 from .sibling_render_allocation import pilot_noise
 
@@ -64,6 +65,25 @@ class Reception:
     copies: int
 
 
+def gain_noise_from_repeats(reception):
+    """Pool known pilot residuals and independent equal-waveform differences; use no transmitted gain."""
+    if reception.copies != 2:
+        raise ValueError('gain cross-check requires two received observations')
+    levels = maxima(reception.scene.counts, reception.scene.tiers)
+    active = levels[:, None] > np.arange(3)
+    samples = reception.samples[active]
+    energy = np.sum(abs(samples[:,0]-samples[:,1])**2, dtype=np.float64)*.5
+    return (len(SYNC)*reception.power + energy)/(len(SYNC)+len(samples))
+
+
+def estimate_gains(codec, samples, levels, power):
+    gain = np.ones((len(levels), 3), np.float32)
+    for k in range(3):
+        active = levels > k
+        gain[active, k] = np.exp2(codec.estimate(samples[active, k], k, power))
+    return gain
+
+
 def receive(wire, position_profile, gain_codec):
     """The only receiver inputs are the burst and two preinstalled, scene-independent models."""
     counts, q, spans, valid, width, copies, offset = frame.parse_frame(wire)
@@ -105,10 +125,7 @@ def receive(wire, position_profile, gain_codec):
             offset, end = end, end + np.count_nonzero(points)*(hi-lo)
             attributes[rows, lo:hi][points] = wire[offset:end].reshape(-1, hi-lo)
             offset = end
-    gain = np.ones((len(counts), 3), np.float32)
-    for k in range(3):
-        active = levels > k
-        gain[active, k] = np.exp2(gain_codec.estimate(samples[active, k], k, power))
+    gain = estimate_gains(gain_codec, samples, levels, power)
     scene = Received(counts, q, bounds, gain, unit, attributes, False, valid.count(False),
                      (head, xyz_uses, len(wire)-head-xyz_uses))
     return Reception(scene, valid, samples, power, copies)

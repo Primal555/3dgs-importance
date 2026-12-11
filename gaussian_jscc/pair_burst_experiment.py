@@ -130,7 +130,7 @@ def report(trials, expected):
     return dict(complete=len(rows)==expected, finished=len(rows), expected=expected, conditions=by_condition)
 
 
-def run(store, out):
+def run(store, out, check_gains=False):
     frozen = store/'output/alternating_clean_photo_gpu0_20261130_104900'
     teacher = store/'output/private128_truck_teacher_cleanphoto_gpu0_20261203_004215'
     history = store/'output/sibling_render_sensitive_truck_20261211'
@@ -175,6 +175,7 @@ def run(store, out):
                 public_geometry_profile=profile.fingerprint().hex(),pair_chunk=frame.CHUNK,tile_blocks=frame.TILE,
                 framing='clocked burst; occupancy, enhancement spans, local lane lengths and checksums',
                 continuous_fields=['scene bounds','local coordinate scales','XYZ tree coefficients','attribute RMS gains'],
+                gain_noise_estimate='pilot and equal-waveform differences' if check_gains else 'pilot',
                 cost='complex channel uses actually emitted; equal energy per observation; no feedback or ARQ')
     planfile = out/'plan.json'
     if planfile.is_file() and json.loads(planfile.read_text(encoding='utf8')) != plan:
@@ -183,11 +184,12 @@ def run(store, out):
     trials = out/'trials'
     trials.mkdir(exist_ok=True)
     conditions = [(None,1211), *((s,seed) for seed in old['seeds'] for s in SNRS)]
-    expected = 2*len(conditions)
+    copy_counts = (2,) if check_gains else (1, 2)
+    expected = len(copy_counts)*len(conditions)
     for snr,seed in conditions:
         key = 'finite' if snr is None else f'{snr:g}dB'
         width = SNRS.get(snr,4)
-        if all((trials/f'{key}_{seed}_{n}.json').is_file() for n in (1,2)):
+        if all((trials/f'{key}_{seed}_{n}.json').is_file() for n in copy_counts):
             continue
         attr = clean_attr
         if snr is not None:
@@ -197,7 +199,7 @@ def run(store, out):
         world = analog.send_world(bounds, seed+29873, snr)
         geo, geometry_ledger = analog.send_geometry(profile,bands,counts,seed+19,snr,burst.repeat_level(width),paired_ids=ids)
         gain_obs = burst.gain_observations(codec,gains,seed+96103,snr)
-        for copies in (1,2):
+        for copies in copy_counts:
             path = trials/f'{key}_{seed}_{copies}.json'
             if path.exists():
                 continue
@@ -212,6 +214,11 @@ def run(store, out):
                     raise
                 row.update(delivered=False,error=str(exc))
             else:
+                if check_gains:
+                    row['gain_noise_estimate'] = burst.gain_noise_from_repeats(reception)
+                    levels = burst.maxima(reception.scene.counts,reception.scene.tiers)
+                    checked = burst.estimate_gains(codec,reception.samples,levels,row['gain_noise_estimate'])
+                    reception = replace(reception,scene=replace(reception.scene,gains=checked))
                 rec = reception.scene
                 if not np.array_equal(rec.counts,counts) or reception.copies != copies:
                     raise ValueError('undetected framing corruption')
@@ -235,7 +242,7 @@ def run(store, out):
                         diag = replace(rec,unit=old_unit,tiers=rec.tiers[old_rows],attributes=rec.attributes[old_rows])
                         row['original_order'] = scores(renders,diag,model,reception.power,names)
                         del wave,diag
-                else:
+                elif not check_gains:
                     row['separate_average'] = scores(renders,replace(rec,gains=simple),model,reception.power,names)
                 if snr is None and (row['world_rmse']>.001 or row['silent_wrong'] or row['fallback_tiles']
                                     or row['tier_mismatches'] or row['log2_gain_rmse']>1e-4):
@@ -253,7 +260,8 @@ if __name__=='__main__':
     parser.add_argument('--store',type=Path,required=True)
     parser.add_argument('--out',type=Path,required=True)
     parser.add_argument('--threads',type=int,default=6)
+    parser.add_argument('--check-gains',action='store_true',help='Receiver-only replay of the identical two-copy burst')
     args=parser.parse_args()
     torch.set_num_threads(args.threads)
     with threadpool_limits(limits=args.threads), stable_rasterization(256 << 20):
-        run(args.store.resolve(),args.out.resolve())
+        run(args.store.resolve(),args.out.resolve(),args.check_gains)

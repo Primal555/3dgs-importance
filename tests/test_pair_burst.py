@@ -83,3 +83,11 @@ def test_two_noisy_observations_improve_calibrated_gain_estimates():
     double=prior.estimate(obs[:,0],0,10**-.75)
     assert np.mean((double-truth[:,0])**2)<np.mean((single-truth[:,0])**2)
     assert .95 < np.mean(abs(obs[:,0,0]-obs[:,0,1])**2)/(2*10**-.75) < 1.05
+    from types import SimpleNamespace
+    counts = np.full(len(truth),2)
+    scene = SimpleNamespace(counts=counts,tiers=np.tile([1,3],len(truth)))
+    received = burst.Reception(scene,[True],obs,10**-.75*1.4,2)
+    assert abs(burst.gain_noise_from_repeats(received)/10**-.75-1)<.04
+    received.copies=1
+    with pytest.raises(ValueError,match='two'):
+        burst.gain_noise_from_repeats(received)
