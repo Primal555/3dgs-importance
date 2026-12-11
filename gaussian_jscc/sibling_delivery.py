@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .sibling_geometry import decode_layout
+from .sibling_local_positions import MAGIC as LOCAL_MAGIC, LocalProfile, LocalRanges, schedule, unwrap_directory
 from .sibling_position_channel import RATES, band_rows, complex_noise
 
 
@@ -114,12 +115,21 @@ def receive(wire, control, profile, codec_id, *, diagnostic=False):
     Directory corruption always rejects the scene before any attribute is assigned.
     """
     payload, start, erasures = control.receive(wire)
-    counts, tiers, bounds, gains, digest = _read_directory(payload, codec_id, profile)
-    n_geo = sum(3 * n * k for n, k in zip(band_rows(counts), RATES))
+    local = payload.startswith(LOCAL_MAGIC)
+    if local:
+        payload, extension, split, budget = unwrap_directory(payload, profile)
+    base_profile = profile.base if isinstance(profile, LocalProfile) else profile
+    counts, tiers, bounds, gains, digest = _read_directory(payload, codec_id, base_profile)
     n_attr = sum(int((tiers >= j).sum()) * (hi - lo) for j, (lo, hi) in enumerate(SEGMENTS, 1))
+    if local:
+        ranges = LocalRanges.parse(extension, counts, split)
+        keep, n_geo = schedule(ranges, counts, budget - start - n_attr)
+    else:
+        n_geo = sum(3 * n * k for n, k in zip(band_rows(counts), RATES))
     if len(wire) != start + n_geo + n_attr:
         raise ValueError('scene burst length mismatch')
-    unit = profile.receive(wire[start:start + n_geo], counts)
+    geo = wire[start:start + n_geo]
+    unit = profile.receive(geo, counts, ranges, keep) if local else base_profile.receive(geo, counts)
     exact = grid_digest(unit) == digest
     if not exact and not diagnostic:
         raise ValueError('scene withheld: unverified XYZ16')

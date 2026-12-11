@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import struct
 import zlib
 from dataclasses import replace
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
+from PIL import Image
 from plyfile import PlyData
 from scipy.spatial import cKDTree
 from threadpoolctl import threadpool_limits
@@ -24,21 +26,24 @@ from .position_delivery import delivered_positions
 from .progressive_attribute_packet import packet_metadata, scale_frame
 from .progressive_attribute_channel import LayerConfig, LayeredAttributeCodec
 from .semantic_attribute_codec import SemanticAttributeCodec
-from .sibling_control import LayoutWaveform
+from .sibling_control import LayoutWaveform, control_uses
 from .sibling_delivery import make_directory, noisy_control, pack_attributes, receive
 from .sibling_geometry import BLOCK, decode_layout, encode_layout, group_starts
+from .sibling_local_positions import LocalProfile, LocalRanges, TAIL_QUANTILE, schedule, wrap_directory
 from .sibling_position_channel import RATES, PositionProfile, analyze, complex_noise, tree_sizes
 from .transport import decode_metadata
 
 
-def calibration(ply, seed):
+def calibration(ply, seed, *, local=False):
     vertex = PlyData.read(str(ply))['vertex'].data
     xyz = torch.from_numpy(np.stack([vertex[a] for a in ('x', 'y', 'z')], axis=1).astype(np.float32))
     geom = Geometry.fit(xyz, 16)
     grid = geom.quantize(xyz).numpy()
     unit = grid[morton_order(grid)] / 65535.
     counts = np.minimum(BLOCK, len(unit) - np.arange(0, len(unit), BLOCK))
-    return PositionProfile.fit([analyze(unit, counts)], seed)
+    bands = analyze(unit, counts)
+    base = PositionProfile.fit([bands], seed)
+    return LocalProfile.fit(base, bands, counts, geom.span.numpy(), seed+40121) if local else base
 
 
 def endpoint(run, teacher):
@@ -133,22 +138,47 @@ def cameras(source, record):
         camera = intr[img.camera_id]
         if camera.model not in ('PINHOLE', 'SIMPLE_PINHOLE'):
             raise ValueError('projection audit requires undistorted pinhole RGB')
-        fx, fy = camera.params[:2] if camera.model == 'PINHOLE' else (camera.params[0],) * 2
-        scale = record['resolution']
-        width, height = round(camera.width / scale), round(camera.height / scale)
-        # The project's 3DGS renderer uses centered principal points and the COLMAP FoVs.
-        result[name] = (img.qvec2rotmat(), img.tvec, fx * width / camera.width,
-                        fy * height / camera.height, width, height)
+        path = source/(record.get('images') or 'images')/Path(img.name).name
+        with Image.open(path) as photo:
+            size = photo.size
+        result[name] = evaluation_camera(camera, img, size, record['resolution'], path)
     return result
+
+
+def evaluation_camera(camera, img, photo_size, resolution, path):
+    from utils.graphics_utils import getProjectionMatrix, getProjectionMatrixCenterShift, getWorld2View2
+    fx, fy = camera.params[:2] if camera.model == 'PINHOLE' else (camera.params[0],) * 2
+    cx, cy = camera.params[-2:]
+    w, h = photo_size
+    if resolution in (1, 2, 4, 8):
+        scale = resolution
+        width, height = round(w / scale), round(h / scale)
+    else:
+        scale = max(1., w / 1600.) if resolution == -1 else w / resolution
+        width, height = int(w / scale), int(h / scale)
+    fovx, fovy = 2 * math.atan(camera.width / (2*fx)), 2 * math.atan(camera.height / (2*fy))
+    if .3 < cx/scale/width < .7 and .3 < cy/scale/height < .7:
+        projection_matrix = getProjectionMatrixCenterShift(.01, 100., cx/scale, cy/scale, fx/scale, fy/scale,
+                                                           width, height)
+    else:
+        projection_matrix = getProjectionMatrix(.01, 100., fovx, fovy)
+    rotation = img.qvec2rotmat()
+    view = torch.from_numpy(getWorld2View2(rotation.T, img.tvec)).T
+    return SimpleNamespace(image_width=width, image_height=height, FoVx=fovx, FoVy=fovy, photo_path=path,
+                           world_view_transform=view, full_proj_transform=view @ projection_matrix.T,
+                           camera_center=view.inverse()[3, :3], rotation=rotation, translation=img.tvec,
+                           focal=np.array([width*projection_matrix[0, 0].item(), height*projection_matrix[1, 1].item()])*.5,
+                           principal=(np.array([width, height])*(1+projection_matrix[:2, 2].numpy())-1)*.5)
 
 
 def projection(source, estimate, views):
     out = []
-    for name, (rotation, t, fx, fy, width, height) in views.items():
+    for name, camera in views.items():
+        width, height = camera.image_width, camera.image_height
         def project(xyz):
-            p = xyz @ rotation.T + t
+            p = xyz @ camera.rotation.T + camera.translation
             depth = p[:, 2]
-            xy = p[:, :2] / np.maximum(depth, 1e-12)[:, None] * [fx, fy] + [width/2, height/2]
+            xy = p[:, :2] / np.maximum(depth, 1e-12)[:, None] * camera.focal + camera.principal
             inside = (depth > .2) & (xy[:, 0] >= 0) & (xy[:, 0] < width) & (xy[:, 1] >= 0) & (xy[:, 1] < height)
             return xy, inside, depth > .2
 
@@ -156,7 +186,7 @@ def projection(source, estimate, views):
         recovered, inside, front = project(estimate)
         both = visible & front
         error = np.linalg.norm(recovered[both] - xy[both], axis=1)
-        out.append(dict(view=name, in_frustum=int(visible.sum()), behind=int((visible & ~front).sum()),
+        out.append(dict(view=name, width=width, height=height, in_frustum=int(visible.sum()), behind=int((visible & ~front).sum()),
                         outside=int((visible & ~inside).sum()), over_one_pixel=int((error > 1).sum()),
                         p99_pixels=float(np.quantile(error, .99)) if len(error) else None))
     return dict(views=out, worst_view_p99_pixels=max(v['p99_pixels'] for v in out if v['p99_pixels'] is not None),
@@ -242,18 +272,69 @@ def score(received, source_unit, ids, true_q, views):
                 screen=projection(xyz, got, views))
 
 
+def fine_error_rows(bands, recovered, counts, span, tail_ranges):
+    got = analyze(recovered, counts)
+    details = []
+    for level, increments in enumerate(tail_ranges.increments):
+        long = (increments > 0).any(axis=1)
+        error = (((got[level] - bands[level]) * span) ** 2).sum(axis=1)
+        lengths = np.linalg.norm(bands[level] * span, axis=1)
+        outlier = lengths >= np.quantile(lengths, .99) if len(lengths) else np.empty(0, bool)
+        details.append(dict(vectors=len(error), flagged_vectors=int(long.sum()),
+                            flagged_axes=int((increments > 0).sum()), ordinary_sse=float(error[~long].sum()),
+                            flagged_sse=float(error[long].sum()), longest_one_percent_sse=float(error[outlier].sum())))
+    return details
+
+
+def group_center_diagnosis(source, recovered, counts, bounds, views):
+    """Offline substitutions using source XYZ to separate translation and internal shape on screen."""
+    groups, _ = tree_sizes(counts)
+    delta = (recovered-source) * bounds[3:]
+    starts = np.cumsum(groups)-groups
+    means = np.add.reduceat(delta, starts, axis=0)/groups[:, None]
+    translation = np.repeat(means, groups, axis=0)
+    reference = source*bounds[3:] + bounds[:3]
+    result = {}
+    for name, error in (('perfect_group_centers', delta-translation), ('perfect_within_groups', translation)):
+        screen = projection(reference, reference+error, views)
+        result[name] = dict(world_rmse=float(np.sqrt(np.mean((error**2).sum(axis=1)))),
+                            over_one_pixel_or_behind=screen['fraction_over_one_pixel_or_behind'])
+    return result
+
+
+def check_reference(path, report, trials, base):
+    archived = json.loads(path.read_text(encoding='utf8'))
+    for key in ('scene', 'tier_sha256', 'codec_id', 'snr_db', 'seed', 'source_points', 'live_points'):
+        if archived[key] != report[key]:
+            raise ValueError('reference audit differs in ' + key)
+    prior = archived['paths']['siblings']
+    if archived['status'] != 'complete' or len(prior['trials']) != trials + 1:
+        raise ValueError('incomplete or unmatched reference trials')
+    with np.load(path.parent/'position_profile.npz') as shared:
+        for key in ('scales', 'ratios'):
+            np.testing.assert_array_equal(shared[key], getattr(base, key))
+    return prior
+
+
 def run(args):
     if args.calibration_ply.resolve() == args.ply.resolve():
         raise ValueError('fit the geometry code on a separate scene')
     if args.trials < 1 or args.attribute_blocks < 1 or args.threads < 1:
         raise ValueError('positive trials, attribute sample and CPU thread count required')
+    local = args.local_reference is not None
+    if local and (args.out/'audit.json').resolve() == args.local_reference.resolve():
+        raise ValueError('local range audit requires a separate result directory')
+    if args.render_views and not local:
+        raise ValueError('paired finite-geometry rendering needs a local-range reference run')
     args.out.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(args.threads)
     with threadpool_limits(limits=args.threads):
-        profile = calibration(args.calibration_ply, args.seed)
-        np.savez(args.out/'position_profile.npz', scales=profile.scales, ratios=profile.ratios)
+        profile = calibration(args.calibration_ply, args.seed, local=local)
+        base = profile.base if local else profile
+        extras = dict(local_alpha=profile.alpha, local_ratios=profile.ratios) if local else {}
+        np.savez(args.out/'position_profile.npz', scales=base.scales, ratios=base.ratios, **extras)
         model, plan, identity = endpoint(args.run, args.teacher)
-        raw, _ = read_ply(args.ply)
+        raw, degree = read_ply(args.ply)
         geom = Geometry.fit(raw[:, :3], 16)
         record = plan['scene_records'][args.scene]
         if geom.to_dict() != record['geometry'] or len(raw) != record['source_gaussians']:
@@ -274,25 +355,56 @@ def run(args):
                       snr_db=args.snr, seed=args.seed, paths={}, calibration_ply=str(args.calibration_ply),
                       grid_reference='source Morton XYZ16', strict_rule='global received XYZ16 SHA256',
                       geometry_profile='one held-out calibration scene; fixed 10 dB phase JSCC',
-                      projection_scope='all archived test frusta at evaluation resolution; includes occluded centers',
+                      projection_scope='all archived test frusta; actual photo resizing and runtime camera projection; includes occluded centers',
                       control_channel='synchronous complex AWGN, unit energy, no ARQ; shared models preinstalled')
         report['digital_reference'] = digital_reference(grid[order], q, geom, model, gains,
                                                        record['blocks_per_batch'], identity)
-        for name, sibling in [('siblings', True), ('ordered', False)]:
+        arms = [('local_range', True), ('local_escape', True)] if local else [('siblings', True), ('ordered', False)]
+        if local:
+            prior = check_reference(args.local_reference, report, args.trials, base)
+            cap = min(prior['uses']['total'], report['digital_reference']['compact_ordered']['total_channel_uses'])
+            report.update(reference_audit=str(args.local_reference), total_use_cap=cap, tail_quantile=TAIL_QUANTILE,
+                          local_alpha=profile.alpha.tolist(), local_ratios=profile.ratios.tolist(),
+                          geometry_profile='shared Playroom phase fit; received per-block fine ranges')
+        probe = None
+        if args.render_views:
+            from .sibling_render_probe import PairedRender
+            print('Rendering original PLY on', args.render_views, 'test cameras', flush=True)
+            probe = PairedRender(raw, views, degree, record['white_background'], args.render_views,
+                                 args.archived_images)
+            report['render_probe'] = dict(seed=args.seed+1000, source_png_checks=probe.anchor_checks,
+                                          views=args.render_views, arms={}, cost_scope='diagnostic only',
+                                          metric='mean per-view PSNR of unclipped RGB, paired attribute noise',
+                                          source_photo_psnr=probe.source_photo_psnr)
+        for name, sibling in arms:
             layout, ids = encode_layout(q, siblings=sibling)
             counts, tiers = decode_layout(layout)
-            payload = make_directory(layout, bounds, gains, identity, profile, unit[ids])
-            pilot = control.transmit(payload)
+            payload = make_directory(layout, bounds, gains, identity, base, unit[ids])
             bands = analyze(unit[ids], counts)
             clean_attrs = pack_attributes(symbols[ids], tiers)
-            use = (len(pilot), sum(3 * n * r for n, r in zip(map(len, bands), RATES)), len(clean_attrs))
+            geo_uses = sum(3 * n * r for n, r in zip(map(len, bands), RATES))
+            range_fields = {}
+            if local:
+                if control_uses(len(payload)) + geo_uses + len(clean_attrs) != prior['uses']['total']:
+                    raise ValueError('reference source geometry or control ledger changed')
+                ranges = LocalRanges.from_source(bands, counts, split=name == 'local_escape')
+                tail_ranges = ranges if ranges.split else LocalRanges.from_source(bands, counts, split=True)
+                payload = wrap_directory(payload, ranges, profile, cap)
+                keep, geo_uses = schedule(ranges, counts, cap - control_uses(len(payload)) - len(clean_attrs))
+                range_fields = dict(extra_control_uses=control_uses(len(payload))-prior['uses']['control'],
+                                    extra_coarse_repeats=sum(int((v > 0).sum()) for v in ranges.increments),
+                                    ordinary_third_observations_removed=sum(int((~k).sum()) for k in keep))
+            pilot = control.transmit(payload)
+            use = (len(pilot), geo_uses, len(clean_attrs))
             path = report['paths'][name] = dict(directory_bytes=len(payload), layout_bytes=len(layout),
                                                 uses=dict(control=use[0], xyz=use[1], attributes=use[2],
-                                                          total=sum(use)), trials=[])
+                                                          total=sum(use)), trials=[], **range_fields)
             for trial in range(-1, args.trials):
                 seed = args.seed + 1000 * (trial + 1)
                 finite = trial < 0
-                sig = profile.transmit(bands, counts, snr=args.snr, seed=seed+19, noiseless=finite, paired_ids=ids)
+                options = dict(snr=args.snr, seed=seed+19, noiseless=finite, paired_ids=ids)
+                sig = profile.transmit(bands, counts, ranges, keep, **options) if local else base.transmit(
+                    bands, counts, **options)
                 attr = clean_attrs
                 if not finite:
                     # Attribute innovations are paired by original point and complex-symbol index.
@@ -310,6 +422,20 @@ def run(args):
                 else:
                     row.update(status='verified' if rec.exact_xyz16 else 'withheld_xyz',
                                erased_pages=rec.erased_control_pages, **score(rec, unit, ids, q, views))
+                    if local:
+                        row['fine_error'] = fine_error_rows(bands, rec.unit, counts, bounds[3:], tail_ranges)
+                        if name == 'local_escape' and not finite:
+                            row['offline_group_center_diagnosis'] = group_center_diagnosis(
+                                unit[ids], rec.unit, counts, bounds, views)
+                        if name == 'local_range' and not finite:
+                            ref = prior['trials'][trial+1]
+                            old = base.receive(base.transmit(bands, counts, **options), counts)
+                            error = np.linalg.norm((old-unit[ids]) * bounds[3:], axis=1)
+                            if ref['seed'] != seed or not np.isclose(np.sqrt(np.mean(error**2)), ref['world_rmse']):
+                                raise ValueError('reference geometry innovations or seed differ')
+                            row['prior_fine_error'] = fine_error_rows(bands, old, counts, bounds[3:], tail_ranges)
+                            row['prior_screen_corrected'] = projection(unit[ids]*bounds[3:]+bounds[:3],
+                                                                       old*bounds[3:]+bounds[:3], views)
                     variance = 0. if finite else .5 * 10 ** (-args.snr / 10)
                     attr_score = inspect_attributes(rec, model, raw, ids, args.attribute_blocks, variance)
                     # Offline paired diagnosis. The actual receiver never has these source coordinates.
@@ -317,11 +443,20 @@ def run(args):
                         replace(rec, unit=unit[ids]), model, raw, ids, args.attribute_blocks, variance)
                     attr_score['same_symbols_exact_xyz_mse'] = anchored['standardized_attribute_mse']
                     row['frozen_attributes'] = attr_score
+                    if probe is not None and trial == 0:
+                        images = report['render_probe']['arms']
+                        if 'exact_xyz' not in images:
+                            old = base.receive(base.transmit(bands, counts, **options), counts)
+                            for arm, positions in (('exact_xyz', unit[ids]), ('global_range', old)):
+                                print('Rendering', arm, flush=True)
+                                images[arm] = probe.measure(replace(rec, unit=positions), model, variance)
+                        print('Rendering', name, flush=True)
+                        images[name] = probe.measure(rec, model, variance)
                     del rec
                 path['trials'].append(row)
                 print(name, row['mode'], row['status'], 'uses', len(wire), 'mixed reversals',
                       row.get('reversed_mixed_pairs'), flush=True)
-                if name == 'ordered' and trial == args.trials - 1:
+                if name == arms[-1][0] and trial == args.trials - 1:
                     report['status'] = 'complete'
                 temporary = args.out/'audit.json.tmp'
                 with temporary.open('w', encoding='utf8') as f:
@@ -339,4 +474,9 @@ if __name__ == '__main__':
     p.add_argument('--trials', type=int, default=4)
     p.add_argument('--threads', type=int, default=4)
     p.add_argument('--attribute-blocks', type=int, default=64)
+    p.add_argument('--local-reference', type=Path,
+                   help='prior sibling audit.json; compare two in-band local-range arms at the tighter total cap')
+    p.add_argument('--render-views', type=int, default=0,
+                   help='evaluate the first paired AWGN realization on this many spaced test cameras')
+    p.add_argument('--archived-images', type=Path, help='verify CPU source renders against archived CUDA PNGs')
     run(p.parse_args())
