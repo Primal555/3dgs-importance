@@ -122,11 +122,13 @@ def receive(wire, control, profile, codec_id, *, diagnostic=False, blind=None, a
 
 
 def receive_sections(payload, start, erasures, wire, profile, codec_id, *, diagnostic=False, blind=None,
-                     allow_lossy_xyz=False):
+                     allow_lossy_xyz=False, repeat_level=None):
     """Decode geometry and attributes after the in-band directory has been recovered."""
     local = payload.startswith(LOCAL_MAGIC)
     centers = payload.startswith(CENTER_MAGIC)
     template = payload.startswith((allocation.FIXED, allocation.BLIND))
+    if repeat_level is not None and (not template or not 3 <= repeat_level < len(RATES)):
+        raise ValueError('invalid repeated center level')
     size = len(payload)
     if template:
         payload, fine_bytes, center_tail, cap = allocation.read_directory(payload, profile, blind)
@@ -145,6 +147,8 @@ def receive_sections(payload, start, erasures, wire, profile, codec_id, *, diagn
                                                     size, n_attr)
         bank = allocation.TemplateBank(counts, ranges, bounds[3:])
         keep = bank.mask(choices, available), upper
+        if repeat_level is not None:
+            n_geo += upper[repeat_level - 3].size
     elif centers:
         ranges = CenterRanges.parse(fine_bytes, center_bytes, counts)
         fine, upper, n_geo = center_schedule(ranges, counts, budget, len(payload), len(fine_bytes), start, n_attr)
@@ -158,7 +162,8 @@ def receive_sections(payload, start, erasures, wire, profile, codec_id, *, diagn
         raise ValueError('scene burst length mismatch')
     geo = wire[start:start + n_geo]
     if template:
-        unit = profile.receive(geo, counts, ranges, keep, blind=blind, noise_power=allocation.pilot_noise(wire))
+        unit = profile.receive(geo, counts, ranges, keep, blind=blind, noise_power=allocation.pilot_noise(wire),
+                               repeat_level=repeat_level)
     elif local or centers:
         unit = profile.receive(geo, counts, ranges, keep)
     else:

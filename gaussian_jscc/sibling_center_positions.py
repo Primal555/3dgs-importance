@@ -200,7 +200,7 @@ class CenterProfile:
         return cls(local, np.array(alphas), np.array(ratios))
 
     def transmit(self, bands, counts, ranges, keep, *, snr, seed, noiseless, paired_ids=None,
-                 blind=None):
+                 blind=None, repeat_level=None):
         fine, center = keep
         sections = [self.local.transmit_fine(bands, counts, ranges.fine, fine, snr=snr, seed=seed,
                                              noiseless=noiseless, paired_ids=paired_ids, blind=blind)]
@@ -211,12 +211,18 @@ class CenterProfile:
                 raise ValueError('center range clips displacement')
             f = _tones(RATES[level], self.ratios[i])
             wave = _encode(values / bound, self.alpha[i], f)
+            if level == repeat_level:
+                coarse = wave[..., 0].copy()
+                if not noiseless:
+                    coarse += complex_noise(coarse.shape, seed + 1085700 + 7411 * level, snr)
             if not noiseless:
                 wave += complex_noise(wave.shape, seed+113*level, snr)
             sections.extend((wave[..., :-1].ravel(), wave[..., -1][last]))
+            if level == repeat_level:
+                sections.append(coarse.ravel())
         return np.concatenate(sections)
 
-    def receive(self, wire, counts, ranges, keep, *, blind=None, noise_power=None):
+    def receive(self, wire, counts, ranges, keep, *, blind=None, noise_power=None, repeat_level=None):
         fine, center = keep
         bands, offset = self.local.receive_fine(wire, counts, ranges.fine, fine,
                                                 blind=blind, noise_power=noise_power)
@@ -229,6 +235,9 @@ class CenterProfile:
             wave = np.zeros((n, 3, k), dtype=np.complex64)
             wave[..., :-1] = wire[offset:middle].reshape(n, 3, k-1)
             wave[..., -1][last] = wire[middle:end]
+            if level == repeat_level:
+                wave[..., 0] += wire[end:end+n*3].reshape(n, 3)
+                end += n*3
             decoded = np.empty((n, 3))
             decoded[last] = decode_center_phases(wave[last], self.alpha[i], f)
             decoded[~last] = decode_center_phases(wave[~last, :-1], self.alpha[i], f[:-1])

@@ -82,11 +82,12 @@ def control_uses(size):
     return PREFIX + (data + 2 * stripes) * USES
 
 
-class LayoutWaveform:
-    """Recover exact source-group descriptors or reject the delivery before consuming enhancements."""
+class PageWaveform:
+    """Map 48 checksum-bearing bytes to a public superposition code of the selected width."""
 
-    def __init__(self):
-        n = 2 * USES
+    def __init__(self, width=USES):
+        self.width = width
+        n = 2 * width
         rng = np.random.default_rng(5317)
         self.dictionary = rng.normal(size=(n, 256 * SECTIONS)).astype(np.float32)
         self.dictionary /= np.linalg.norm(self.dictionary, axis=0)
@@ -96,25 +97,12 @@ class LayoutWaveform:
 
     def _encode_pages(self, rows):
         ids = np.frombuffer(b''.join(rows), np.uint8).reshape(-1, SECTIONS).astype(np.int64)
-        wave = np.zeros((len(rows), 2 * USES), np.float32)
+        wave = np.zeros((len(rows), 2 * self.width), np.float32)
         for section in range(SECTIONS):
             wave += self.dictionary[:, 256 * section + ids[:, section]].T * self.amplitude[section, 0, 0]
         # Each page, including the bootstrap and parity, has unit mean complex power.
         wave /= np.sqrt(2 * np.mean(wave ** 2, axis=1, keepdims=True))
         return wave.view(np.complex64)
-
-    def transmit(self, payload):
-        header = _page(BOOT.pack(b'SGW1', len(payload), hashlib.sha256(payload).digest()), 0)
-        head = self._encode_pages([header])[0]
-        rows = []
-        for offset in range(0, len(payload), STRIPE * PAYLOAD):
-            stripe = payload[offset:offset + STRIPE * PAYLOAD]
-            padded = stripe + bytes((-len(stripe)) % PAYLOAD)
-            data = np.frombuffer(padded, np.uint8).reshape(-1, PAYLOAD)
-            for row in (*data, *_parities(data)):
-                rows.append(_page(row.tobytes(), len(rows) + 1))
-        body = self._encode_pages(rows).ravel() if rows else np.empty(0, np.complex64)
-        return np.concatenate((SYNC, head, head, head, body))
 
     def _decode_pages(self, wire, sequences):
         # Approximate message passing, with accepted pages removed from subsequent iterations.
@@ -143,11 +131,31 @@ class LayoutWaveform:
                     posterior, estimate = posterior[:, :, retry], estimate[:, :, retry]
                     y, residual, variance = y[:, retry], residual[:, retry], variance[retry]
             update = posterior * self.amplitude
-            divergence = (self.power[:, None] * (1 - (posterior ** 2).sum(1))).sum(0) / (2 * USES * variance)
+            divergence = (self.power[:, None] * (1 - (posterior ** 2).sum(1))).sum(0) / (2 * self.width * variance)
             prediction = self.dictionary @ update.reshape(SECTIONS * 256, -1)
             residual = 0.1 * residual + 0.9 * (y - prediction + residual * divergence)
             estimate = 0.1 * estimate + 0.9 * update
         return accepted
+
+
+class LayoutWaveform(PageWaveform):
+    """Legacy 192-use pages, with two parity pages per 32 data pages."""
+
+    def __init__(self):
+        super().__init__(USES)
+
+    def transmit(self, payload):
+        header = _page(BOOT.pack(b'SGW1', len(payload), hashlib.sha256(payload).digest()), 0)
+        head = self._encode_pages([header])[0]
+        rows = []
+        for offset in range(0, len(payload), STRIPE * PAYLOAD):
+            stripe = payload[offset:offset + STRIPE * PAYLOAD]
+            padded = stripe + bytes((-len(stripe)) % PAYLOAD)
+            data = np.frombuffer(padded, np.uint8).reshape(-1, PAYLOAD)
+            for row in (*data, *_parities(data)):
+                rows.append(_page(row.tobytes(), len(rows) + 1))
+        body = self._encode_pages(rows).ravel() if rows else np.empty(0, np.complex64)
+        return np.concatenate((SYNC, head, head, head, body))
 
     def receive(self, wire):
         """The caller supplies a received burst. Return the verified control and first payload offset."""
