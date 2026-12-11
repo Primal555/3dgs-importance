@@ -161,26 +161,20 @@ class LocalProfile:
             ratios.append(selected_ratio)
         return cls(base, np.asarray(alpha), np.asarray(ratios))
 
-    def transmit(self, bands, counts, ranges, keep, *, snr, seed, noiseless, paired_ids=None):
+    def transmit_fine(self, bands, counts, ranges, keep, *, snr, seed, noiseless, paired_ids=None):
         sections = []
-        for level, (values, k) in enumerate(zip(bands, RATES)):
-            if level < FINE:
-                bound, tail = ranges.fields(counts, level)
-                if (abs(values) > bound + 1e-12).any():
-                    raise ValueError('transmitted range would clip a source position')
-                f = _frequencies(k, self.ratios[level])
-                clean = _encode(values / bound, self.alpha[level], f)
-            else:
-                clean = _encode(values, self.base.scales[level], _frequencies(k, self.base.ratios[level]))
+        for level, (values, k) in enumerate(zip(bands[:FINE], RATES)):
+            bound, tail = ranges.fields(counts, level)
+            if (abs(values) > bound + 1e-12).any():
+                raise ValueError('transmitted range would clip a source position')
+            f = _frequencies(k, self.ratios[level])
+            clean = _encode(values / bound, self.alpha[level], f)
             wave = clean
             if not noiseless:
                 noise = complex_noise(clean.shape, seed + 113 * level, snr)
-                if level < FINE and paired_ids is not None:
+                if paired_ids is not None:
                     noise = _couple_noise(noise, counts, paired_ids, level)
                 wave = clean + noise
-            if level >= FINE:
-                sections.append(wave.ravel())
-                continue
             sections.extend((wave[..., :-1].ravel(), wave[..., -1][keep[level]]))
             if tail.any():
                 repeat = clean[..., 0]
@@ -192,17 +186,23 @@ class LocalProfile:
                 sections.append(repeat[tail])
         return np.concatenate(sections)
 
-    def receive(self, wire, counts, ranges, keep):
+    def transmit(self, bands, counts, ranges, keep, *, snr, seed, noiseless, paired_ids=None):
+        fine = self.transmit_fine(bands, counts, ranges, keep, snr=snr, seed=seed,
+                                  noiseless=noiseless, paired_ids=paired_ids)
+        sections = [fine]
+        for level in range(FINE, len(RATES)):
+            f = _frequencies(RATES[level], self.base.ratios[level])
+            wave = _encode(bands[level], self.base.scales[level], f)
+            if not noiseless:
+                wave += complex_noise(wave.shape, seed + 113 * level, snr)
+            sections.append(wave.ravel())
+        return np.concatenate(sections)
+
+    def receive_fine(self, wire, counts, ranges, keep):
         if wire.ndim != 1 or wire.dtype != np.complex64 or not np.isfinite(wire).all():
             raise ValueError('invalid local geometry waveform')
         bands, offset = [], 0
-        for level, (n, k) in enumerate(zip(band_rows(counts), RATES)):
-            if level >= FINE:
-                end = offset + 3 * n * k
-                f = _frequencies(k, self.base.ratios[level])
-                bands.append(_decode(wire[offset:end].reshape(n, 3, k), self.base.scales[level], f))
-                offset = end
-                continue
+        for level, (n, k) in enumerate(zip(band_rows(counts)[:FINE], RATES)):
             bound, tail = ranges.fields(counts, level)
             last = keep[level]
             prefix_end = offset + n * 3 * (k-1)
@@ -217,6 +217,16 @@ class LocalProfile:
             decoded[last] = _decode(symbols[last], self.alpha[level], f)
             decoded[~last] = _decode(symbols[~last, :-1], self.alpha[level], f[:-1])
             bands.append(decoded * bound)
+            offset = end
+        return bands, offset
+
+    def receive(self, wire, counts, ranges, keep, *, center_decoder=_decode):
+        bands, offset = self.receive_fine(wire, counts, ranges, keep)
+        for level, n in enumerate(band_rows(counts)[FINE:], FINE):
+            k = RATES[level]
+            end = offset + n * 3 * k
+            f = _frequencies(k, self.base.ratios[level])
+            bands.append(center_decoder(wire[offset:end].reshape(n, 3, k), self.base.scales[level], f))
             offset = end
         if offset != len(wire):
             raise ValueError('incorrect local geometry length')

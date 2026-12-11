@@ -26,15 +26,17 @@ from .position_delivery import delivered_positions
 from .progressive_attribute_packet import packet_metadata, scale_frame
 from .progressive_attribute_channel import LayerConfig, LayeredAttributeCodec
 from .semantic_attribute_codec import SemanticAttributeCodec
+from .sibling_center_positions import (CenterProfile, CenterRanges, center_schedule, decode_center_phases,
+                                       pack_directory as pack_center_directory)
 from .sibling_control import LayoutWaveform, control_uses
 from .sibling_delivery import make_directory, noisy_control, pack_attributes, receive
-from .sibling_geometry import BLOCK, decode_layout, encode_layout, group_starts
+from .sibling_geometry import BLOCK, decode_layout, encode_layout, group_starts, join_centers
 from .sibling_local_positions import LocalProfile, LocalRanges, TAIL_QUANTILE, schedule, wrap_directory
-from .sibling_position_channel import RATES, PositionProfile, analyze, complex_noise, tree_sizes
+from .sibling_position_channel import RATES, ROOT_PAGE, PositionProfile, analyze, complex_noise, tree_sizes
 from .transport import decode_metadata
 
 
-def calibration(ply, seed, *, local=False):
+def calibration(ply, seed, *, local=False, centers=False):
     vertex = PlyData.read(str(ply))['vertex'].data
     xyz = torch.from_numpy(np.stack([vertex[a] for a in ('x', 'y', 'z')], axis=1).astype(np.float32))
     geom = Geometry.fit(xyz, 16)
@@ -43,7 +45,10 @@ def calibration(ply, seed, *, local=False):
     counts = np.minimum(BLOCK, len(unit) - np.arange(0, len(unit), BLOCK))
     bands = analyze(unit, counts)
     base = PositionProfile.fit([bands], seed)
-    return LocalProfile.fit(base, bands, counts, geom.span.numpy(), seed+40121) if local else base
+    if not local and not centers:
+        return base
+    fine = LocalProfile.fit(base, bands, counts, geom.span.numpy(), seed+40121)
+    return CenterProfile.fit(fine, bands, counts, geom.span.numpy(), seed+50231) if centers else fine
 
 
 def endpoint(run, teacher):
@@ -302,17 +307,51 @@ def group_center_diagnosis(source, recovered, counts, bounds, views):
     return result
 
 
-def check_reference(path, report, trials, base):
+def center_error(source, received, counts, span):
+    """Measure common translation of real point groups and each transmitted center layer."""
+    groups, pages = tree_sizes(counts)
+    delta = received - source
+    means = np.add.reduceat(delta, np.cumsum(groups)-groups, axis=0)/groups[:, None]
+    lengths = np.linalg.norm(means*span, axis=1)
+    center_bands = analyze(delta, counts)[3:]
+    center_bands[-1] += 1.  # analyze maps absolute position zero to -1.
+    zero = [np.zeros_like(b) for b in center_bands]
+    layers = []
+    for i, b in enumerate(center_bands):
+        one = zero.copy()
+        one[i] = b*.5
+        shift = join_centers(one[-1], one[:-1], pages, ROOT_PAGE)*span
+        layers.append(float(np.sqrt(np.average(np.sum(shift**2, axis=1), weights=groups))))
+    return dict(group_count=len(groups), point_weighted_rmse=float(np.sqrt(np.average(lengths**2, weights=groups))),
+                median_group_shift=float(np.median(lengths)), p99_group_shift=float(np.quantile(lengths, .99)),
+                per_band_point_weighted_rmse=layers), np.repeat(means, groups, axis=0)
+
+
+def center_receiver_diagnosis(profile, signal, counts, ranges, keep, source, bounds, views):
+    """Replay the reference center symbols with only the receiver's phase search changed."""
+    got = profile.receive(signal, counts, ranges, keep, center_decoder=decode_center_phases)
+    stats, _ = center_error(source, got, counts, bounds[3:])
+    xyz = source*bounds[3:] + bounds[:3]
+    delta = (got-source)*bounds[3:]
+    screen = projection(xyz, xyz+delta, views)
+    return dict(centers=stats, world_rmse=float(np.sqrt(np.mean(np.sum(delta**2, axis=1)))),
+                over_one_pixel_or_behind=screen['fraction_over_one_pixel_or_behind'])
+
+
+def check_reference(path, report, trials, base, *, arm='siblings', fine=None):
     archived = json.loads(path.read_text(encoding='utf8'))
     for key in ('scene', 'tier_sha256', 'codec_id', 'snr_db', 'seed', 'source_points', 'live_points'):
         if archived[key] != report[key]:
             raise ValueError('reference audit differs in ' + key)
-    prior = archived['paths']['siblings']
+    prior = archived['paths'][arm]
     if archived['status'] != 'complete' or len(prior['trials']) != trials + 1:
         raise ValueError('incomplete or unmatched reference trials')
     with np.load(path.parent/'position_profile.npz') as shared:
         for key in ('scales', 'ratios'):
             np.testing.assert_array_equal(shared[key], getattr(base, key))
+        if fine is not None:
+            np.testing.assert_array_equal(shared['local_alpha'], fine.alpha)
+            np.testing.assert_array_equal(shared['local_ratios'], fine.ratios)
     return prior
 
 
@@ -321,17 +360,24 @@ def run(args):
         raise ValueError('fit the geometry code on a separate scene')
     if args.trials < 1 or args.attribute_blocks < 1 or args.threads < 1:
         raise ValueError('positive trials, attribute sample and CPU thread count required')
-    local = args.local_reference is not None
-    if local and (args.out/'audit.json').resolve() == args.local_reference.resolve():
+    centers = args.center_reference is not None
+    reference = args.center_reference if centers else args.local_reference
+    local = reference is not None
+    if args.render_all_noise and (not centers or not args.render_views):
+        raise ValueError('paired rendering across noise trials requires a center reference and test views')
+    if local and (args.out/'audit.json').resolve() == reference.resolve():
         raise ValueError('local range audit requires a separate result directory')
     if args.render_views and not local:
         raise ValueError('paired finite-geometry rendering needs a local-range reference run')
     args.out.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(args.threads)
     with threadpool_limits(limits=args.threads):
-        profile = calibration(args.calibration_ply, args.seed, local=local)
-        base = profile.base if local else profile
-        extras = dict(local_alpha=profile.alpha, local_ratios=profile.ratios) if local else {}
+        profile = calibration(args.calibration_ply, args.seed, local=local, centers=centers)
+        fine = profile.local if centers else profile
+        base = fine.base if local else profile
+        extras = dict(local_alpha=fine.alpha, local_ratios=fine.ratios) if local else {}
+        if centers:
+            extras.update(center_alpha=profile.alpha, center_ratios=profile.ratios)
         np.savez(args.out/'position_profile.npz', scales=base.scales, ratios=base.ratios, **extras)
         model, plan, identity = endpoint(args.run, args.teacher)
         raw, degree = read_ply(args.ply)
@@ -361,11 +407,17 @@ def run(args):
                                                        record['blocks_per_batch'], identity)
         arms = [('local_range', True), ('local_escape', True)] if local else [('siblings', True), ('ordered', False)]
         if local:
-            prior = check_reference(args.local_reference, report, args.trials, base)
+            prior = check_reference(reference, report, args.trials, base, arm='local_escape' if centers else 'siblings',
+                                    fine=fine if centers else None)
             cap = min(prior['uses']['total'], report['digital_reference']['compact_ordered']['total_channel_uses'])
-            report.update(reference_audit=str(args.local_reference), total_use_cap=cap, tail_quantile=TAIL_QUANTILE,
-                          local_alpha=profile.alpha.tolist(), local_ratios=profile.ratios.tolist(),
+            report.update(reference_audit=str(reference), total_use_cap=cap, tail_quantile=TAIL_QUANTILE,
+                          local_alpha=fine.alpha.tolist(), local_ratios=fine.ratios.tolist(),
                           geometry_profile='shared Playroom phase fit; received per-block fine ranges')
+        if centers:
+            arms = [('protected_centers', True)]
+            report.update(geometry_profile='Playroom fit; in-band ranges per 32 center details; joint phase-turn search',
+                          center_alpha=profile.alpha.tolist(), center_ratios=profile.ratios.tolist(),
+                          comparison_arm='local_escape', center_band_order='adjacent group pairs through page root')
         probe = None
         if args.render_views:
             from .sibling_render_probe import PairedRender
@@ -376,6 +428,14 @@ def run(args):
                                           views=args.render_views, arms={}, cost_scope='diagnostic only',
                                           metric='mean per-view PSNR of unclipped RGB, paired attribute noise',
                                           source_photo_psnr=probe.source_photo_psnr)
+            if centers and not args.render_all_noise:
+                archived = json.loads(reference.read_text(encoding='utf8'))['render_probe']
+                names = [item[0] for item in probe.targets]
+                if (archived['seed'] != args.seed+1000 or [v['view'] for v in archived['arms']['local_escape']['views']] != names
+                        or not np.isclose(probe.source_photo_psnr, archived['source_photo_psnr'], rtol=0, atol=1e-6)):
+                    raise ValueError('paired rendering cameras or source images differ from center reference')
+                for name in ('local_escape', 'exact_xyz'):
+                    report['render_probe']['arms'][name] = archived['arms'][name]
         for name, sibling in arms:
             layout, ids = encode_layout(q, siblings=sibling)
             counts, tiers = decode_layout(layout)
@@ -384,7 +444,27 @@ def run(args):
             clean_attrs = pack_attributes(symbols[ids], tiers)
             geo_uses = sum(3 * n * r for n, r in zip(map(len, bands), RATES))
             range_fields = {}
-            if local:
+            if centers:
+                ranges = CenterRanges.from_source(bands, counts)
+                tail_ranges = ranges.fine
+                old_payload = wrap_directory(payload, tail_ranges, fine, cap)
+                old_control = control_uses(len(old_payload))
+                old_keep, old_geo = schedule(tail_ranges, counts, cap-old_control-len(clean_attrs))
+                if (old_control, old_geo, len(clean_attrs)) != tuple(prior['uses'][k] for k in ('control', 'xyz', 'attributes')):
+                    raise ValueError('center reference ledger differs')
+                directory_bytes = len(payload)
+                payload, fine_bytes = pack_center_directory(payload, ranges, profile, cap)
+                control_length = control_uses(len(payload))
+                low, high, geo_uses = center_schedule(ranges, counts, cap, directory_bytes, fine_bytes,
+                                                       control_length, len(clean_attrs))
+                for a, b in zip(low, old_keep):
+                    np.testing.assert_array_equal(a, b)
+                keep = low, high
+                fine_uses = old_geo - sum(3*len(b)*k for b, k in zip(bands[3:], RATES[3:]))
+                range_fields = dict(extra_control_uses=control_length-old_control, retained_fine_uses=fine_uses,
+                                    last_center_observations_removed=[int((~m).sum()) for m in high],
+                                    center_range_bytes=len(ranges.serialize()))
+            elif local:
                 if control_uses(len(payload)) + geo_uses + len(clean_attrs) != prior['uses']['total']:
                     raise ValueError('reference source geometry or control ledger changed')
                 ranges = LocalRanges.from_source(bands, counts, split=name == 'local_escape')
@@ -424,6 +504,25 @@ def run(args):
                                erased_pages=rec.erased_control_pages, **score(rec, unit, ids, q, views))
                     if local:
                         row['fine_error'] = fine_error_rows(bands, rec.unit, counts, bounds[3:], tail_ranges)
+                        if centers:
+                            old_sig = fine.transmit(bands, counts, tail_ranges, old_keep, **options)
+                            np.testing.assert_array_equal(sig[:fine_uses], old_sig[:fine_uses])
+                            old = fine.receive(old_sig, counts, tail_ranges, old_keep)
+                            if finite:
+                                old = np.rint(old*65535)/65535.
+                            ref = prior['trials'][trial+1]
+                            rmse = np.sqrt(np.mean(np.sum(((old-unit[ids])*bounds[3:])**2, axis=1)))
+                            if ref['seed'] != seed or not np.isclose(rmse, ref['world_rmse'], rtol=1e-8, atol=1e-10):
+                                raise ValueError('could not reproduce reference geometry with paired noise')
+                            old_metrics, old_shift = center_error(unit[ids], old, counts, bounds[3:])
+                            new_metrics, new_shift = center_error(unit[ids], rec.unit, counts, bounds[3:])
+                            np.testing.assert_allclose(rec.unit-new_shift, old-old_shift, rtol=0, atol=1e-12)
+                            row['centers'] = dict(reference=old_metrics, received=new_metrics)
+                            row['paired_reference_screen'] = ref['screen']['fraction_over_one_pixel_or_behind']
+                            if not finite:
+                                row['receiver_only_on_reference_symbols'] = center_receiver_diagnosis(
+                                    fine, old_sig, counts, tail_ranges, old_keep, unit[ids], bounds, views)
+                            del old_sig
                         if name == 'local_escape' and not finite:
                             row['offline_group_center_diagnosis'] = group_center_diagnosis(
                                 unit[ids], rec.unit, counts, bounds, views)
@@ -443,13 +542,29 @@ def run(args):
                         replace(rec, unit=unit[ids]), model, raw, ids, args.attribute_blocks, variance)
                     attr_score['same_symbols_exact_xyz_mse'] = anchored['standardized_attribute_mse']
                     row['frozen_attributes'] = attr_score
-                    if probe is not None and trial == 0:
+                    if probe is not None and args.render_all_noise and not finite:
+                        print('Rendering both center waveforms for paired noise seed', seed, flush=True)
+                        baseline = probe.measure(replace(rec, unit=old), model, variance)
+                        if trial == 0:
+                            archived = json.loads(reference.read_text(encoding='utf8'))['render_probe']
+                            original = {v['view']: v for v in archived['arms']['local_escape']['views']}
+                            for v in baseline['views']:
+                                for key in ('photo_psnr', 'source_psnr'):
+                                    if not np.isclose(v[key], original[v['view']][key], rtol=0, atol=1e-5):
+                                        raise ValueError('paired subset did not reproduce the reference rendering')
+                        pair = dict(seed=seed, local_escape=baseline, protected_centers=probe.measure(rec, model, variance))
+                        report['render_probe'].setdefault('paired_noise_trials', []).append(pair)
+                    elif probe is not None and trial == 0:
                         images = report['render_probe']['arms']
                         if 'exact_xyz' not in images:
                             old = base.receive(base.transmit(bands, counts, **options), counts)
                             for arm, positions in (('exact_xyz', unit[ids]), ('global_range', old)):
                                 print('Rendering', arm, flush=True)
                                 images[arm] = probe.measure(replace(rec, unit=positions), model, variance)
+                        if centers:
+                            print('Rendering offline exact group centers with received internal positions', flush=True)
+                            images['offline_exact_group_centers'] = probe.measure(replace(rec, unit=rec.unit-new_shift),
+                                                                                 model, variance)
                         print('Rendering', name, flush=True)
                         images[name] = probe.measure(rec, model, variance)
                     del rec
@@ -474,9 +589,14 @@ if __name__ == '__main__':
     p.add_argument('--trials', type=int, default=4)
     p.add_argument('--threads', type=int, default=4)
     p.add_argument('--attribute-blocks', type=int, default=64)
-    p.add_argument('--local-reference', type=Path,
-                   help='prior sibling audit.json; compare two in-band local-range arms at the tighter total cap')
+    references = p.add_mutually_exclusive_group()
+    references.add_argument('--local-reference', type=Path,
+                            help='prior sibling audit.json; compare two in-band local-range arms at the tighter total cap')
+    references.add_argument('--center-reference', type=Path,
+                            help='prior local-range audit.json; protect center layers at the local_escape total cap')
     p.add_argument('--render-views', type=int, default=0,
-                   help='evaluate the first paired AWGN realization on this many spaced test cameras')
+                   help='evaluate on this many evenly spaced test cameras')
+    p.add_argument('--render-all-noise', action='store_true',
+                   help='render both center designs on the same cameras for every paired AWGN realization')
     p.add_argument('--archived-images', type=Path, help='verify CPU source renders against archived CUDA PNGs')
     run(p.parse_args())

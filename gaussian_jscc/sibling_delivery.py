@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .sibling_center_positions import MAGIC as CENTER_MAGIC, CenterProfile, CenterRanges, center_schedule, unpack_directory
 from .sibling_geometry import decode_layout
 from .sibling_local_positions import MAGIC as LOCAL_MAGIC, LocalProfile, LocalRanges, schedule, unwrap_directory
 from .sibling_position_channel import RATES, band_rows, complex_noise
@@ -116,12 +117,20 @@ def receive(wire, control, profile, codec_id, *, diagnostic=False):
     """
     payload, start, erasures = control.receive(wire)
     local = payload.startswith(LOCAL_MAGIC)
-    if local:
+    centers = payload.startswith(CENTER_MAGIC)
+    if centers:
+        payload, fine_bytes, center_bytes, budget = unpack_directory(payload, profile)
+    elif local:
         payload, extension, split, budget = unwrap_directory(payload, profile)
-    base_profile = profile.base if isinstance(profile, LocalProfile) else profile
+    local_profile = profile.local if isinstance(profile, CenterProfile) else profile
+    base_profile = local_profile.base if isinstance(local_profile, LocalProfile) else local_profile
     counts, tiers, bounds, gains, digest = _read_directory(payload, codec_id, base_profile)
     n_attr = sum(int((tiers >= j).sum()) * (hi - lo) for j, (lo, hi) in enumerate(SEGMENTS, 1))
-    if local:
+    if centers:
+        ranges = CenterRanges.parse(fine_bytes, center_bytes, counts)
+        fine, upper, n_geo = center_schedule(ranges, counts, budget, len(payload), len(fine_bytes), start, n_attr)
+        keep = fine, upper
+    elif local:
         ranges = LocalRanges.parse(extension, counts, split)
         keep, n_geo = schedule(ranges, counts, budget - start - n_attr)
     else:
@@ -129,7 +138,7 @@ def receive(wire, control, profile, codec_id, *, diagnostic=False):
     if len(wire) != start + n_geo + n_attr:
         raise ValueError('scene burst length mismatch')
     geo = wire[start:start + n_geo]
-    unit = profile.receive(geo, counts, ranges, keep) if local else base_profile.receive(geo, counts)
+    unit = profile.receive(geo, counts, ranges, keep) if local or centers else base_profile.receive(geo, counts)
     exact = grid_digest(unit) == digest
     if not exact and not diagnostic:
         raise ValueError('scene withheld: unverified XYZ16')
