@@ -32,7 +32,7 @@ def neighborhood(search, xyz, active):
 class AttributeMessages(nn.Module):
     """Match at the common prefix, read delivered values, gate the entire residual."""
 
-    def __init__(self, width, hidden):
+    def __init__(self, width, hidden, planned_layout=False):
         super().__init__()
         self.query = nn.Linear(width, hidden, bias=False)
         self.key = nn.Linear(width, hidden, bias=False)
@@ -41,9 +41,10 @@ class AttributeMessages(nn.Module):
         self.score = nn.Linear(hidden + 2, 1)
         self.gate = nn.Linear(2*hidden + 2, 1)
         self.output = nn.Linear(hidden, width, bias=False)
+        self.tier_embedding = nn.Parameter(torch.zeros(4, hidden)) if planned_layout else None
         nn.init.zeros_(self.output.weight)
 
-    def forward(self, states, tiers, donor_tiers, graph, valid, noise_std):
+    def forward(self, states, tiers, donor_tiers, graph, valid, noise_std, layout=None):
         common = tiers[..., None].minimum(donor_tiers)
         agreement = torch.zeros_like(common, dtype=states[0].dtype)
         for level, state in enumerate(states, 1):
@@ -60,6 +61,9 @@ class AttributeMessages(nn.Module):
                 values = torch.zeros_like(candidates)
             values = torch.where((donor_tiers == level)[..., None], candidates, values)
         relative = self.position(graph.position)
+        if layout is not None:
+            own_plan, donor_plan = layout
+            relative = relative + (self.tier_embedding[donor_plan] - self.tier_embedding[own_plan][:, :, None])
         edge = torch.cat((relative, common[..., None] / 3., donor_tiers[..., None] / 3.), -1)
         logits = agreement + self.score(edge).squeeze(-1)
         weights = logits.masked_fill(~valid, torch.finfo(logits.dtype).min).softmax(-1) * valid
@@ -71,23 +75,24 @@ class AttributeMessages(nn.Module):
 
 
 class GroupedContext(nn.Module):
-    def __init__(self, hidden):
+    def __init__(self, hidden, planned_layout=False):
         super().__init__()
         self.slices = tuple(SPLIT128_LAYOUTS[PRIVATE_ONLY].values())
-        self.groups = nn.ModuleList(AttributeMessages(end-start, hidden) for start, end in self.slices)
+        self.groups = nn.ModuleList(AttributeMessages(end-start, hidden, planned_layout) for start, end in self.slices)
 
-    def forward(self, states, tiers, graph, noise_std, *, valid=None, donor_tiers=None):
+    def forward(self, states, tiers, graph, noise_std, *, valid=None, donor_tiers=None, planned_tiers=None):
         if donor_tiers is None:
             donor_tiers = gather(tiers, graph.ids)
+        layout = None if planned_tiers is None else (planned_tiers, gather(planned_tiers, graph.ids))
         return torch.cat([group([s[..., start:end] for s in states], tiers, donor_tiers, graph,
-                                graph.valid if valid is None else valid, noise_std)
+                                graph.valid if valid is None else valid, noise_std, layout)
                           for (start, end), group in zip(self.slices, self.groups)], -1)
 
 
 class AttributeContextLayer(nn.Module):
-    def __init__(self, hidden=12):
+    def __init__(self, hidden=12, planned_sender=False):
         super().__init__()
-        self.sender = GroupedContext(hidden)
+        self.sender = GroupedContext(hidden, planned_sender)
         self.receiver = GroupedContext(hidden)
 
 

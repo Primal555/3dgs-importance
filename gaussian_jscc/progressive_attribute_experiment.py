@@ -50,6 +50,8 @@ def parser():
                    help='train per-attribute transmitter/receiver context on uniform and masked mixed layouts')
     p.add_argument('--stable-context-render', action='store_true',
                    help='use covariance gradients and bounded native tile sorting for the attribute-context experiment')
+    p.add_argument('--q2-sender-layout-from', metavar='Q1_CHECKPOINT',
+                   help='fork a completed q1 context checkpoint; condition q2 sender messages on planned neighbor tiers')
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--three-tier-scratch', action='store_true',
                    help='8/24/48 symbols with frozen prefixes and a completed private128 semantic checkpoint')
@@ -133,6 +135,8 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if args.q2_sender_layout_from and (not args.attribute_context or args.through_tier != 2):
+        raise ValueError('q2 sender layout requires --attribute-context and --through-tier 2')
     if args.stable_context_render and not args.attribute_context:
         raise ValueError('stable context rendering requires the attribute-context experiment')
     if args.train_scenes and len(set(args.train_scenes)) != len(args.train_scenes):
@@ -188,7 +192,8 @@ def prepare(args):
         args.save_every = 250 if three else 50
     validate_settings(args)
     cfg = LayerConfig(rates=THREE_RATES if three else EIGHT_RATES, hidden=args.hidden,
-                      symbol_power=args.symbol_power, wire_repair=args.wire_repair, attribute_context=args.attribute_context)
+                      symbol_power=args.symbol_power, wire_repair=args.wire_repair, attribute_context=args.attribute_context,
+                      q2_sender_final_tiers=bool(args.q2_sender_layout_from))
     last_tier = 1 if args.q1_content_gate or args.q1_shape_supervision else args.through_tier or cfg.layer_count
     phases = schedule(args, last_tier)
     plan = dict(version=cfg.family, channel=cfg.to_dict(), schedule=phases,
@@ -200,7 +205,7 @@ def prepare(args):
                                'q1_content_gate', 'q1_shape_supervision', 'record_symbol_diagnostics',
                                'local_response_weight', 'symbol_power', 'wire_repair', 'through_tier',
                                'bootstrap_finite_steps', 'render_finite_steps', 'attribute_context', 'train_scenes',
-                               'stable_context_render')},
+                               'stable_context_render', 'q2_sender_layout_from')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -210,6 +215,10 @@ def prepare(args):
         cache='frozen semantic latents in CPU RAM, rebuilt on resume; never cache noisy receiver outputs')
     if args.train_scenes:
         plan['settings']['train_scenes'] = args.train_scenes
+    if args.q2_sender_layout_from:
+        plan['initialization'] = dict(q1_checkpoint=str(Path(args.q2_sender_layout_from).resolve()),
+                                      inherited_steps=sum(p['steps'] for p in phases[:2]),
+                                      sender='q2 relative planned tier on each live edge; values from the q1 prefix')
     if args.attribute_context:
         plan['attribute_context'] = dict(groups=['geometry_opacity_40', 'dc_16', 'sh_72'],
             layouts='per scene and condition, add one mixed/retention update per four uniform updates',
@@ -311,8 +320,10 @@ def prepare(args):
         raise ValueError('channel output must be separate from the semantic checkpoint')
     semantic, saved = load_semantic_slot(source)
     old_plan = out/'plan.json'
-    if args.resume and old_plan.is_file():
-        wire_cfg = json.loads(old_plan.read_text(encoding='utf8'))['semantic_slot']['config']
+    source_plan = Path(args.q2_sender_layout_from).resolve().parent.parent/'plan.json' if args.q2_sender_layout_from else None
+    if (args.resume and old_plan.is_file()) or source_plan is not None:
+        inherited_plan = old_plan if args.resume else source_plan
+        wire_cfg = json.loads(inherited_plan.read_text(encoding='utf8'))['semantic_slot']['config']
         semantic.cfg.position_compression = wire_cfg.get('position_compression', 'delta_zlib')
         semantic.cfg.position_compression_level = wire_cfg.get('position_compression_level', 6)
     else:
@@ -580,6 +591,29 @@ def save(path, model, optimizer, progress, plan, scales):
     temporary.replace(path)
 
 
+def fork_q1(model, checkpoint, plan):
+    saved = torch.load(checkpoint, map_location='cpu', weights_only=True)
+    parent, progress = saved['plan'], saved['progress']
+    old_channel = dict(plan['channel'])
+    del old_channel['q2_sender_final_tiers']
+    q1, q2 = parent['schedule'][:2], plan['schedule'][:2]
+    if (parent['channel'] != old_channel or q1 != q2 or saved['family'] != plan['version']
+            or parent['schedule'][:4] != plan['schedule'][:4]
+            or any(parent[k] != plan[k] for k in ('semantic_slot', 'selected_scenes', 'scene_records', 'settings'))
+            or (progress['phase_index'], progress['phase_step'], progress['step']) !=
+               (1, q1[1]['steps'], sum(p['steps'] for p in q1))):
+        raise ValueError('expected matched q1 end-of-render checkpoint, scene set and schedule')
+    extra = {k: v for k, v in model.state_dict().items()
+             if k.startswith('attribute_context.1.sender.') and k.endswith('.tier_embedding')}
+    if not extra or set(extra) & set(saved['state']):
+        raise ValueError('expected an unconditioned historical q1 model')
+    model.load_state_dict({**saved['state'], **extra}, strict=True)
+    saved['optimizer'] = None
+    saved['progress'] = dict(progress, phase_index=2, phase_step=0, frozen=None, evaluated=[])
+    print(f'Forked verified q1 at step {progress["step"]}; starting q2 from the identical channel weights', flush=True)
+    return saved
+
+
 def write_review(out):
     out = Path(out)
     rows = []
@@ -676,6 +710,9 @@ def run(args, max_updates, semantic, source, plan):
         if log.exists():
             lines = [line for line in log.read_text().splitlines() if json.loads(line)['step'] <= progress['step']]
             log.write_text(''.join(line+'\n' for line in lines), encoding='utf8')
+    elif args.q2_sender_layout_from:
+        saved = fork_q1(model, args.q2_sender_layout_from, plan)
+        progress = saved['progress']
     specs, scenes, train_raws = plan['selected_scenes'], [], []
     for spec in specs:
         old = source['scene_records'][spec['name']]
@@ -880,7 +917,8 @@ def run(args, max_updates, semantic, source, plan):
             if phase['phase'] == 'bootstrap' and (step in plan.get('bootstrap_validation_steps', ()) or
                     (args.attribute_context and step == phase['steps'])):
                 label = 'joint' if joint else f'layer_{phase["stage"]:02d}'
-                check_mixed = args.attribute_context and step == phase['steps']
+                early_layout = args.q2_sender_layout_from and step == min(plan['bootstrap_validation_steps'])
+                check_mixed = args.attribute_context and (step == phase['steps'] or early_layout)
                 validation(f'{label}_bootstrap_{step:05d}', list(results)+(['mixed'] if check_mixed else []),
                            phase['stage'] if check_mixed else None)
             executed += 1

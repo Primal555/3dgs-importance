@@ -45,6 +45,7 @@ class LayerConfig:
     symbol_power: str = 'none'
     wire_repair: bool = False
     attribute_context: bool = False
+    q2_sender_final_tiers: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
@@ -60,6 +61,7 @@ class LayerConfig:
                 (self.pair_mode != 'none' and self.rates != THREE_RATES) or
                 type(self.wire_repair) is not bool or
                 type(self.attribute_context) is not bool or
+                type(self.q2_sender_final_tiers) is not bool or (self.q2_sender_final_tiers and not self.attribute_context) or
                 (self.attribute_context and (self.rates != THREE_RATES or self.pair_mode != 'none'
                  or self.symbol_power != 'none' or self.q2_proxy_samples or self.uniform_q1_receiver != 'none')) or
                 (self.wire_repair and (self.rates != THREE_RATES or self.symbol_power != 'none' or
@@ -88,6 +90,8 @@ class LayerConfig:
             del config['wire_repair']
         if not self.attribute_context:
             del config['attribute_context']
+        if not self.q2_sender_final_tiers:
+            del config['q2_sender_final_tiers']
         return config
 
     def receiver_config(self):
@@ -187,7 +191,8 @@ class LayeredAttributeCodec(nn.Module):
             if semantic.arm != PRIVATE_ONLY or self.cfg.position_bits != 16 or self.cfg.position_delivery != 'quantized':
                 raise ValueError('attribute context requires the private 40/16/72 semantic model and XYZ16')
             with torch.random.fork_rng(devices=[]):
-                self.attribute_context = nn.ModuleList(AttributeContextLayer() for _ in self.segment_widths)
+                self.attribute_context = nn.ModuleList(AttributeContextLayer(planned_sender=c.q2_sender_final_tiers and j == 2)
+                                                       for j, _ in enumerate(self.segment_widths, 1))
         self.active_stage = None
         self.train_semantic = False
 
@@ -297,7 +302,8 @@ class LayeredAttributeCodec(nn.Module):
                     inputs = y + sender([y], active.long(), graph, 10**(-snr/20)/math.sqrt(2))
                 else:
                     prior = q.clamp_max(j-1)
-                    prediction = estimate + sender(states, prior, graph, 0.)
+                    plan_tiers = q.clamp_max(2) if self.layer_config.q2_sender_final_tiers and j == 2 else None
+                    prediction = estimate + sender(states, prior, graph, 0., planned_tiers=plan_tiers)
                     inputs = torch.cat((y, y - prediction), -1)
             if j == 3 and self.matcher is not None:
                 pair = self.matcher.layout(xyz, q)

@@ -133,6 +133,35 @@ def test_mixed_budget_layout_and_required_wire_branch(setup):
         assert (levels[~active] == 0).all() and (levels.max(1).values == tier).all()
 
 
+def test_q2_planned_neighbor_tier_changes_only_the_mixed_enhancement(setup):
+    old, geometry, f, q = setup
+    model = LayeredAttributeCodec(old.semantic, LayerConfig(**old.layer_config.to_dict(), q2_sender_final_tiers=True))
+    model.load_state_dict({**model.state_dict(), **old.state_dict()})
+    model.set_scene_geometry(geometry)
+    q = q.clamp_max(2)
+    xyz = delivered_positions(f[..., :3], q, model.cfg)
+    y = masked_batch(model, f, q)[..., 59:]
+    original, scales = old.encode(y, q, 10., xyz=xyz)
+    initialized, init_scales = model.encode(y, q, 10., xyz=xyz)
+    torch.testing.assert_close(initialized, original, atol=0, rtol=0)
+    torch.testing.assert_close(init_scales, scales, atol=0, rtol=0)
+    configure_stage(model, 2, 1e-4)
+    initialized, _ = model.encode(y, q, 10., xyz=xyz)
+    initialized[..., 16:].sum().backward()
+    heads = model.attribute_context[1].sender.groups
+    assert any(h.tier_embedding.grad is not None and h.tier_embedding.grad.abs().sum() > 0 for h in heads)
+    with torch.no_grad():
+        for h in heads:
+            h.tier_embedding[1].fill_(1.)
+    changed, gains = model.encode(y, q, 10., xyz=xyz)
+    torch.testing.assert_close(changed[..., :16], original[..., :16], atol=0, rtol=0)
+    torch.testing.assert_close(gains[:, 0], scales[:, 0], atol=0, rtol=0)
+    assert not torch.equal(changed[..., 16:][q == 2], original[..., 16:][q == 2])
+    uniform = (q > 0).long()*2
+    for a, b in zip(model.encode(y, uniform, 10., xyz=xyz), old.encode(y, uniform, 10., xyz=xyz)):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+
 def test_boundary_labels_use_delivered_global_neighbors_and_ignore_dropped_points(setup):
     model, _, _, _ = setup
     audit_model = SimpleNamespace(cfg=model.cfg, layer_config=SimpleNamespace(neighbors=2))
