@@ -161,7 +161,8 @@ class LocalProfile:
             ratios.append(selected_ratio)
         return cls(base, np.asarray(alpha), np.asarray(ratios))
 
-    def transmit_fine(self, bands, counts, ranges, keep, *, snr, seed, noiseless, paired_ids=None):
+    def transmit_fine(self, bands, counts, ranges, keep, *, snr, seed, noiseless, paired_ids=None,
+                      blind=None):
         sections = []
         for level, (values, k) in enumerate(zip(bands[:FINE], RATES)):
             bound, tail = ranges.fields(counts, level)
@@ -169,6 +170,9 @@ class LocalProfile:
                 raise ValueError('transmitted range would clip a source position')
             f = _frequencies(k, self.ratios[level])
             clean = _encode(values / bound, self.alpha[level], f)
+            if blind is not None and level > 0:
+                coarse = blind.repeat_mask(level, bound) & ~tail
+                clean[..., -1][coarse] = clean[..., 0][coarse]
             wave = clean
             if not noiseless:
                 noise = complex_noise(clean.shape, seed + 113 * level, snr)
@@ -198,7 +202,7 @@ class LocalProfile:
             sections.append(wave.ravel())
         return np.concatenate(sections)
 
-    def receive_fine(self, wire, counts, ranges, keep):
+    def receive_fine(self, wire, counts, ranges, keep, *, blind=None, noise_power=None):
         if wire.ndim != 1 or wire.dtype != np.complex64 or not np.isfinite(wire).all():
             raise ValueError('invalid local geometry waveform')
         bands, offset = [], 0
@@ -216,6 +220,10 @@ class LocalProfile:
             decoded = np.empty((n, 3))
             decoded[last] = _decode(symbols[last], self.alpha[level], f)
             decoded[~last] = _decode(symbols[~last, :-1], self.alpha[level], f[:-1])
+            if blind is not None and level > 0:
+                ordinary = ~tail
+                decoded[ordinary] = blind.decode(level, symbols[ordinary], last[ordinary],
+                                                 bound[ordinary], noise_power, self)
             bands.append(decoded * bound)
             offset = end
         return bands, offset

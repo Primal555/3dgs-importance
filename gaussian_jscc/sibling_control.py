@@ -167,16 +167,18 @@ class LayoutWaveform:
         pages = wire[PREFIX:end].reshape(-1, USES)
         if not np.isfinite(pages).all():
             raise ValueError('nonfinite layout waveform')
-        received = []
+        received, result, erasures = [], bytearray(), 0
         for i in range(0, len(pages), 64):
             batch = pages[i:i + 64]
-            received.extend(self._decode_pages(batch, np.arange(i + 1, i + 1 + len(batch))))
-        result, offset = bytearray(), 0
-        while offset < len(received):
-            stripe = received[offset:offset + STRIPE + 2]
-            result.extend(_repair(stripe))
-            offset += len(stripe)
+            decoded = self._decode_pages(batch, np.arange(i + 1, i + 1 + len(batch)))
+            erasures += sum(page is None for page in decoded)
+            received.extend(decoded)
+            while len(received) >= STRIPE + 2:
+                result.extend(_repair(received[:STRIPE + 2]))
+                del received[:STRIPE + 2]
+        if received:
+            result.extend(_repair(received))
         payload = bytes(result[:size])
         if any(result[size:]) or hashlib.sha256(payload).digest() != expected:
             raise ValueError('whole layout digest mismatch')
-        return payload, end, sum(p is None for p in received)
+        return payload, end, erasures

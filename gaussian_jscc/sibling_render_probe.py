@@ -71,6 +71,7 @@ def decode_gaussians(received, model, variance):
     counts = received.counts
     offsets = np.r_[0, np.cumsum(counts)]
     output = torch.empty((len(received.tiers), 3+len(model.attr_mean)))
+    device = next(model.parameters()).device
     for ib in range(0, len(counts), 16):
         nb = min(16, len(counts)-ib)
         lengths = counts[ib:ib+nb]
@@ -87,9 +88,10 @@ def decode_gaussians(received, model, variance):
         xyz = torch.zeros((nb, BLOCK, 3))
         xyz[live] = torch.from_numpy(received.unit[rows].astype(np.float32))
         gains = torch.from_numpy(received.gains[ib:ib+nb, :layer])
-        y, _ = model.receive(z, gains, q, xyz, 10., noise_variance=variance)
+        xyz, live = xyz.to(device), live.to(device)
+        y, _ = model.receive(z.to(device), gains.to(device), q.to(device), xyz, 10., noise_variance=variance)
         f = model.semantic.decode(y, live, xyz)
-        output[rows] = to_raw(f[live], geom, model)
+        output[rows] = to_raw(f[live], geom, model).cpu()
     return output
 
 

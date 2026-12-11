@@ -199,10 +199,11 @@ class CenterProfile:
             ratios.append(chosen)
         return cls(local, np.array(alphas), np.array(ratios))
 
-    def transmit(self, bands, counts, ranges, keep, *, snr, seed, noiseless, paired_ids=None):
+    def transmit(self, bands, counts, ranges, keep, *, snr, seed, noiseless, paired_ids=None,
+                 blind=None):
         fine, center = keep
         sections = [self.local.transmit_fine(bands, counts, ranges.fine, fine, snr=snr, seed=seed,
-                                             noiseless=noiseless, paired_ids=paired_ids)]
+                                             noiseless=noiseless, paired_ids=paired_ids, blind=blind)]
         for i, (values, last) in enumerate(zip(bands[FINE:], center)):
             level = FINE + i
             bound = ranges.bound(level, len(values))
@@ -215,9 +216,10 @@ class CenterProfile:
             sections.extend((wave[..., :-1].ravel(), wave[..., -1][last]))
         return np.concatenate(sections)
 
-    def receive(self, wire, counts, ranges, keep):
+    def receive(self, wire, counts, ranges, keep, *, blind=None, noise_power=None):
         fine, center = keep
-        bands, offset = self.local.receive_fine(wire, counts, ranges.fine, fine)
+        bands, offset = self.local.receive_fine(wire, counts, ranges.fine, fine,
+                                                blind=blind, noise_power=noise_power)
         for i, last in enumerate(center):
             level = FINE + i
             n, k = len(last), RATES[level]

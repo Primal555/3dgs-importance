@@ -9,6 +9,7 @@ from .sibling_center_positions import MAGIC as CENTER_MAGIC, CenterProfile, Cent
 from .sibling_geometry import decode_layout
 from .sibling_local_positions import MAGIC as LOCAL_MAGIC, LocalProfile, LocalRanges, schedule, unwrap_directory
 from .sibling_position_channel import RATES, band_rows, complex_noise
+from . import sibling_render_allocation as allocation
 
 
 HEADER = struct.Struct('<4sI6f32s32s32s')
@@ -109,16 +110,27 @@ class Received:
     uses: tuple
 
 
-def receive(wire, control, profile, codec_id, *, diagnostic=False):
+def receive(wire, control, profile, codec_id, *, diagnostic=False, blind=None, allow_lossy_xyz=False):
     """The strict receiver withholds the scene on any unverified XYZ16 position.
 
     Diagnostic callers can inspect the tentative positions to measure lossy geometry.
     Directory corruption always rejects the scene before any attribute is assigned.
     """
     payload, start, erasures = control.receive(wire)
+    return receive_sections(payload, start, erasures, wire, profile, codec_id, diagnostic=diagnostic,
+                            blind=blind, allow_lossy_xyz=allow_lossy_xyz)
+
+
+def receive_sections(payload, start, erasures, wire, profile, codec_id, *, diagnostic=False, blind=None,
+                     allow_lossy_xyz=False):
+    """Decode geometry and attributes after the in-band directory has been recovered."""
     local = payload.startswith(LOCAL_MAGIC)
     centers = payload.startswith(CENTER_MAGIC)
-    if centers:
+    template = payload.startswith((allocation.FIXED, allocation.BLIND))
+    size = len(payload)
+    if template:
+        payload, fine_bytes, center_tail, cap = allocation.read_directory(payload, profile, blind)
+    elif centers:
         payload, fine_bytes, center_bytes, budget = unpack_directory(payload, profile)
     elif local:
         payload, extension, split, budget = unwrap_directory(payload, profile)
@@ -126,7 +138,14 @@ def receive(wire, control, profile, codec_id, *, diagnostic=False):
     base_profile = local_profile.base if isinstance(local_profile, LocalProfile) else local_profile
     counts, tiers, bounds, gains, digest = _read_directory(payload, codec_id, base_profile)
     n_attr = sum(int((tiers >= j).sum()) * (hi - lo) for j, (lo, hi) in enumerate(SEGMENTS, 1))
-    if centers:
+    if template:
+        center_bytes, choices = allocation.split_selectors(center_tail, len(counts))
+        ranges = CenterRanges.parse(fine_bytes, center_bytes, counts)
+        available, upper, n_geo = allocation.budget(counts, ranges, cap, len(payload), len(fine_bytes),
+                                                    size, n_attr)
+        bank = allocation.TemplateBank(counts, ranges, bounds[3:])
+        keep = bank.mask(choices, available), upper
+    elif centers:
         ranges = CenterRanges.parse(fine_bytes, center_bytes, counts)
         fine, upper, n_geo = center_schedule(ranges, counts, budget, len(payload), len(fine_bytes), start, n_attr)
         keep = fine, upper
@@ -138,9 +157,16 @@ def receive(wire, control, profile, codec_id, *, diagnostic=False):
     if len(wire) != start + n_geo + n_attr:
         raise ValueError('scene burst length mismatch')
     geo = wire[start:start + n_geo]
-    unit = profile.receive(geo, counts, ranges, keep) if local or centers else base_profile.receive(geo, counts)
+    if template:
+        unit = profile.receive(geo, counts, ranges, keep, blind=blind, noise_power=allocation.pilot_noise(wire))
+    elif local or centers:
+        unit = profile.receive(geo, counts, ranges, keep)
+    else:
+        unit = base_profile.receive(geo, counts)
+    if not np.isfinite(unit).all():
+        raise ValueError('nonfinite received positions')
     exact = grid_digest(unit) == digest
-    if not exact and not diagnostic:
+    if not exact and not (diagnostic or allow_lossy_xyz):
         raise ValueError('scene withheld: unverified XYZ16')
     if exact:
         # Feed the verified grid itself to the spatial decoder, including coincident rows.
