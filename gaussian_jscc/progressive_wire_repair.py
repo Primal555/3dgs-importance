@@ -83,7 +83,8 @@ class ProgressiveWireRepair(nn.Module):
             available = codec.symbol_mask(q, head.end)
             active = q >= tier
             donor_mask = skip = None
-            training_head = self.training and tier == codec.active_stage
+            selected = codec.active_stage
+            training_head = self.training and (tier in selected if isinstance(selected, tuple) else tier == selected)
             if training_head:
                 censored = torch.rand(q.shape, device=q.device) < .2
                 cap = torch.randint(tier, q.shape, device=q.device)
@@ -97,5 +98,8 @@ class ProgressiveWireRepair(nn.Module):
                 aux_output = (head(received.detach(), available, log_scales.detach(), sigma, geometry,
                                    donor_mask, skip, self.mode) if torch.is_grad_enabled() else output)
                 clean = target[..., head.start:head.end].detach()
-                details['wire_loss'] = (aux_output[active]-clean[active]).square().mean()
+                loss = (aux_output[active]-clean[active]).square().mean()
+                details.setdefault('wire_losses', {})[tier] = loss
+                if not isinstance(selected, tuple):
+                    details['wire_loss'] = loss
         return torch.cat(segments, -1)

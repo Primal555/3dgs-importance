@@ -621,17 +621,21 @@ def write_review(out):
         value = json.loads(path.read_text(encoding='utf8'))
         rows.extend(dict(r, evaluation=str(path.parent.relative_to(out/'evaluation'))) for r in value['rows'])
     delivered = [r for r in rows if 'actual_delivery' in r]
+    plan_file = out/'plan.json'
+    plan = json.loads(plan_file.read_text(encoding='utf8')) if plan_file.is_file() else {}
+    def delivery_key(row):
+        stage = Path(row['evaluation']).parts[0] if 'primary_test_step' in plan else None
+        return (stage, row['scene'], str(row['layer']))
     delivery_summary = []
-    for scene, layer in sorted({(r['scene'], str(r['layer'])) for r in delivered}):
-        trials = [r['actual_delivery'] for r in delivered if r['scene'] == scene and str(r['layer']) == layer]
+    for stage, scene, layer in sorted({delivery_key(r) for r in delivered}):
+        trials = [r['actual_delivery'] for r in delivered if delivery_key(r) == (stage, scene, layer)]
         successes = [t for t in trials if t['status'] == 'success']
         metrics = ({k: sum(t['metrics'][k] for t in successes)/len(successes) for k in successes[0]['metrics']}
                    if successes else None)
         delivery_summary.append(dict(scene=scene, layer=layer, trials=len(trials),
             success_rate=len(successes)/len(trials), success_conditioned_metrics=metrics,
-            mean_sent_channel_uses=sum(t['total_channel_uses'] for t in trials)/len(trials)))
-    plan_file = out/'plan.json'
-    plan = json.loads(plan_file.read_text(encoding='utf8')) if plan_file.is_file() else {}
+            mean_sent_channel_uses=sum(t['total_channel_uses'] for t in trials)/len(trials),
+            **({'evaluation': stage} if stage else {})))
     review = dict(version=plan.get('version', FAMILY), rows=rows, actual_delivery=delivery_summary,
         cost_unit='complex_channel_use_per_delivery', selection='fixed_final')
     if 'training_mode' in plan:

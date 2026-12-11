@@ -1,4 +1,6 @@
 import json
+from collections import Counter
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -7,6 +9,7 @@ import torch
 
 from test_semantic_attribute_controls import Reference, cameras, model_data, synthetic_render
 from gaussian_jscc import progressive_attribute_experiment as entry
+from gaussian_jscc import context_alternation, progressive_attribute_joint as joint
 from gaussian_jscc.attribute_context_layout import context_visits, masked_batch, sample_layout
 from gaussian_jscc.attribute_context_diagnostics import boundary_samples
 from gaussian_jscc.attribute_boundary_replay import replay
@@ -177,6 +180,65 @@ def test_boundary_labels_use_delivered_global_neighbors_and_ignore_dropped_point
     assert lower['block_boundary'].tolist() == [2]
     assert lower['dc_discontinuity'].tolist() == [2]
     assert samples[2][1]['block_boundary'].tolist() == [3]
+
+
+def test_context_alternation_budgets_and_endpoints():
+    plan = dict(finite_noiseless_every=5, alternating_schedule=joint.alternating_schedule(1000, 200, 3),
+                objective='render', attribute_supervision={}, clean_photo_supervision={})
+    saved = dict(progress=dict(wire_calibration={str(k): dict(weight=.1*k) for k in (1, 2, 3)}))
+    context_alternation.configure_plan(plan, dict(render_stability={}, wire_repair={}, attribute_context={}),
+                                       saved, 1000, 200, 3)
+    assert (plan['primary_test_step'], plan['total_updates']) == (6966, 7866)
+    visits = context_alternation.phase_visits('q2', 1000, 200, 5)
+    assert Counter(visits) == {(2, False, 2):125, (2, True, 2):25,
+                               ('mixed', False, 2):31, ('mixed', True, 2):6}
+    visits = context_alternation.phase_visits('joint', 1000, 200, 5)
+    for layout in (1, 2, 3, 'mixed'):
+        assert Counter(clean for slot, clean, _ in visits if slot == layout) == {False:125, True:25}
+
+
+def test_context_alternation_masked_teacher_photo_and_frozen_prefix(setup):
+    model, geom, features, q = setup
+    raw = to_raw(features.flatten(0, 1), geom, model)
+    views = cameras('fixture', split='train')[:2]
+    scene = SimpleNamespace(geometry=geom, groups=[features], group_ids=[torch.arange(q.numel()).view_as(q)],
+        cameras=views, reference=Reference(raw), raw=raw, degree=3, white_background=False)
+    teacher = deepcopy(model.semantic).eval().requires_grad_(False)
+    settings = SimpleNamespace(seed=42, snr=10.)
+    supervision = dict(attribute_weight=.02, semantic_anchor_weight=.02, scales=fit_loss_scales([raw]))
+    weights = {'1':.26, '2':.0009, '3':.001}
+    context_alternation.select_parameters(model, 'joint', 'mixed')
+    full = joint.cache_frozen_inputs(model, scene, teacher)
+    with patch('gaussian_jscc.rendering.render', side_effect=synthetic_render):
+        def step(layout, clean=False):
+            return joint.update(model, scene, layout, 1, views, settings, supervision=supervision,
+                path='finite_noiseless' if clean else 'awgn', teacher=teacher, frozen_inputs=full,
+                render_weights=dict(latent_weight=1., ssim_weight=1/3), response_weight=.1,
+                response_seed=17, clean_photo=next(model.semantic.semantic_decoder.parameters()).requires_grad,
+                mixed_cap=3 if layout == 'mixed' else None,
+                wire_weights=weights)[1]
+        for clean in (False, True):
+            with patch.object(joint, 'scene_layout', return_value=[q]):
+                row = step('mixed', clean)
+            assert row['retained_gaussians'] == int((q > 0).sum())
+            assert row['clean_photo_mse'] == pytest.approx(step(1, clean)['clean_photo_mse'], abs=1e-9)
+            if clean:
+                assert 'wire_weighted_loss' not in row and 'semantic_anchor_loss' in row
+            else:
+                assert row['wire_weighted_loss'] == pytest.approx(
+                    sum(weights[str(k)]*row[f'wire_q{k}_mse_loss'] for k in (1, 2, 3))/3)
+        context_alternation.select_parameters(model, 'q2', 'mixed')
+        model.zero_grad(set_to_none=True)
+        first = joint.state_digest(model.attribute_context[0].state_dict())
+        prior = joint.state_digest(model.semantic.state_dict())
+        opt = torch.optim.Adam((p for p in model.parameters() if p.requires_grad), lr=1e-4)
+        step(2)
+        opt.step()
+        assert joint.state_digest(model.attribute_context[0].state_dict()) == first
+        assert joint.state_digest(model.semantic.state_dict()) == prior
+        context_alternation.select_parameters(model, 'mixed', 'mixed')
+        assert all(('attribute_context.' in k and '.receiver.' in k) == p.requires_grad
+                   for k, p in model.named_parameters())
 
 
 def test_mixed_training_render_and_packet_reports(setup, tmp_path):

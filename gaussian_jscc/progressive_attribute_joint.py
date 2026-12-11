@@ -9,6 +9,8 @@ from statistics import fmean
 
 import torch
 
+from . import context_alternation
+from .attribute_context_layout import scene_layout
 from .cli import device_for, seed_all
 from .data import read_ply, to_raw
 from .modular_checkpoint import restore_rng
@@ -137,7 +139,14 @@ def prepare(args):
     finite_steps = args.steps_per_scene // args.finite_noiseless_every if args.finite_noiseless_every else 0
     if (args.finite_noiseless_every or args.semantic_anchor_weight) and not finite_steps:
         raise ValueError('the budget must include a finite noiseless update to enable it or use a semantic anchor')
-    complete = json.loads((run/'complete.json').read_text(encoding='utf8'))
+    context_run = parent['channel'].get('attribute_context', False)
+    if context_run and not (args.alternate_tiers and args.clean_photo_supervision
+                            and parent.get('render_stability') and parent.get('wire_repair')):
+        raise ValueError('attribute-context continuation requires stable rendering and alternating photo supervision')
+    if context_run and not (run/'complete.json').is_file():
+        complete = context_alternation.source_endpoint(run, saved)
+    else:
+        complete = json.loads((run/'complete.json').read_text(encoding='utf8'))
     slot = parent['semantic_slot']
     from_rotation = saved['family'] in ('progressive_attribute_rotating_semantic_v1',
                                         'progressive_attribute_rotating_semantic_v2')
@@ -152,7 +161,7 @@ def prepare(args):
     model.load_state_dict(saved['state'], strict=True)
     if model.identity() != complete['codec_id']:
         raise ValueError('source final weights differ from completed evaluation')
-    if args.refine_tiers or args.alternate_tiers:
+    if (args.refine_tiers or args.alternate_tiers) and not context_run:
         model.layer_config = replace(model.layer_config, neighbor_mixed_only=True)
     specs = parent['selected_scenes']
     if args.manifest:
@@ -255,12 +264,14 @@ def prepare(args):
         plan['clean_photo_supervision'] = dict(target='original training photo', weight=1.,
             views='same cameras as the channel reconstruction', phases='every joint update')
         plan['objective'] += ' + clean semantic RGB photo MSE on joint updates'
+    if context_run:
+        context_alternation.configure_plan(plan, parent, saved, args.steps_per_scene, finite_steps, scene_count)
     return model, json.loads(json.dumps(plan)), evaluation
 
 
 @torch.no_grad()
-def cache_frozen_inputs(model, scene, teacher):
-    """Uniform and mixed layouts retain the same points in the same padded blocks."""
+def cache_frozen_inputs(model, scene, teacher, layouts=None):
+    """Compute clean latent and fixed teacher on exactly the selected support."""
     encoder = model.semantic.semantic_encoder
     if encoder.training or any(p.requires_grad for p in encoder.parameters()):
         raise ValueError('semantic input cache requires a frozen encoder in eval mode')
@@ -271,8 +282,9 @@ def cache_frozen_inputs(model, scene, teacher):
     if teacher is not None:
         teacher.set_scene_geometry(scene.geometry)
     batches = []
-    for features, ids in zip(scene.groups, scene.group_ids):
-        features, active = features.to(device), (ids >= 0).to(device)
+    for i, (features, ids) in enumerate(zip(scene.groups, scene.group_ids)):
+        features = features.to(device)
+        active = (ids >= 0 if layouts is None else layouts[i] > 0).to(device)
         y = model.semantic.encode(features, active)
         fixed = None
         if teacher is not None:
@@ -298,7 +310,7 @@ def validation_batches(model, scene, frozen_inputs=None):
 def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervision=None, teacher=None,
            render_weights=None, response_weight=0., response_seed=None, clean_photo=False, frozen_inputs=None,
            q2_proxies=None, photo_rgb_weight=0., noisy_anchor=None, noisy_anchor_weight=0.,
-           channel_forward=None):
+           channel_forward=None, mixed_cap=None, wire_weights=None):
     if photo_rgb_weight and not render_weights:
         raise ValueError('photo RGB weighting requires a channel render objective')
     if noisy_anchor is not None and (path != 'awgn' or not render_weights):
@@ -306,7 +318,13 @@ def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervi
     model.set_scene_geometry(scene.geometry)
     if teacher is not None:
         teacher.set_scene_geometry(scene.geometry)
-    layouts = layout_for(scene, tier, settings.seed+1009*visit, layers=3)
+    layout_seed = settings.seed+1009*visit
+    if mixed_cap is None:
+        layouts = layout_for(scene, tier, layout_seed, layers=3)
+        channel_inputs = frozen_inputs
+    else:
+        layouts = scene_layout(scene, mixed_cap, layout_seed)
+        channel_inputs = cache_frozen_inputs(model, scene, teacher, layouts)
     if render_weights:
         device = next(model.parameters()).device
         objective = PerceptualImageObjective('mse_ssim', render_weights['ssim_weight'], device)
@@ -322,13 +340,20 @@ def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervi
     def forward(features, q, cached=None, first_block=0, proxy=None):
         active = q > 0
         y = model.semantic.encode(features, active) if cached is None else cached[0].to(features.device)
-        pred, recovered, _ = decode(features, y, q, settings.snr,
+        pred, recovered, details = decode(features, y, q, settings.snr,
                                     noiseless=path == 'finite_noiseless', first_block=first_block,
                                     q2_proxy=proxy)
         target = y[active].detach()
         mse = (recovered[active]-target).square().mean()
         aux = render_weights['latent_weight']*mse if render_weights else mse
         metrics = dict(latent=mse, target_power=target.square().mean())
+        if wire_weights and 'wire_losses' in details:
+            weighted = []
+            for level, wire_mse in details['wire_losses'].items():
+                metrics[f'wire_q{level}_mse'] = wire_mse
+                weighted.append(wire_weights[str(level)]*wire_mse)
+            metrics['wire_weighted'] = torch.stack(weighted).mean()
+            aux = aux + metrics['wire_weighted']
         if supervision and (supervision['attribute_weight'] or teacher is not None):
             scales = supervision['scales']
             directions = directions_for(scene, features, active, cameras)
@@ -359,9 +384,9 @@ def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervi
                 metrics['semantic_anchor'] = anchor
         return to_raw(pred[active], scene.geometry, model), aux, metrics
 
-    batch_forward, contexts = forward, frozen_inputs
+    batch_forward, contexts = forward, channel_inputs
     if model.layer_config.q2_proxy_samples or channel_forward is not None:
-        inputs = frozen_inputs if frozen_inputs is not None else [None] * len(layouts)
+        inputs = channel_inputs if channel_inputs is not None else [None] * len(layouts)
         contexts = [(cached, first, proxy) for cached, _, first, proxy in sender_batches(inputs, layouts, q2_proxies)]
 
         def batch_forward(features, q, context):
@@ -381,7 +406,8 @@ def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervi
 
         reference = RenderReference(scene.raw, scene.degree, scene.white_background, target='images')
         photo_task = MultiViewRenderTask(cameras, reference, scene.degree, scene.white_background)
-        photo_loss, _ = full_scene_step(model, list(zip(scene.groups, layouts)), scene.geometry, settings.snr,
+        full_layout = layouts if mixed_cap is None else layout_for(scene, 1, layout_seed, layers=3)
+        photo_loss, _ = full_scene_step(model, list(zip(scene.groups, full_layout)), scene.geometry, settings.snr,
             'clean', photo_task, attr_weight=0., **render_geometry_batches(model.semantic, scene, clean_forward, frozen_inputs))
         metrics['clean_photo_mse'] = float(photo_loss)
         loss = loss + photo_loss
@@ -396,8 +422,8 @@ def update(model, scene, tier, visit, cameras, settings, *, path='awgn', supervi
     return float(loss), metrics
 
 
-def read_endpoint(root, scene, codec_id, settings, record):
-    data = json.loads((root/'evaluation/final'/scene/'summary.json').read_text(encoding='utf8'))
+def read_endpoint(root, scene, codec_id, settings, record, label='final'):
+    data = json.loads((root/'evaluation'/label/scene/'summary.json').read_text(encoding='utf8'))
     views = record['test_view_names']
     if data['scope'] != 'test' or [v['view'] for v in data['clean']['views']] != views:
         raise ValueError(f'{scene}: clean evaluation camera mismatch')
@@ -442,11 +468,21 @@ def photo_comparison(before, after, trials):
 
 
 def main(args):
-    run, out = args.run.resolve(), args.out.resolve()
     model, plan, settings = prepare(args)
+    if 'render_stability' in plan and not args.dry_run:
+        from .stable_raster import stable_rasterization
+        with stable_rasterization(plan['render_stability']['bin_budget_bytes']):
+            return run_prepared(args, model, plan, settings)
+    return run_prepared(args, model, plan, settings)
+
+
+def run_prepared(args, model, plan, settings):
+    run, out = args.run.resolve(), args.out.resolve()
     records = plan['scene_records']
+    context_run = 'wire_weights' in plan
     before = {s['name']: read_endpoint(run, s['name'], plan['source_codec_id'], settings, records[s['name']])
-              for s in plan['selected_scenes']}
+              for s in plan['selected_scenes']
+              if not context_run or (run/'evaluation/final'/s['name']/'summary.json').is_file()}
     if args.dry_run:
         if args.alternate_tiers:
             print(json.dumps(plan['alternating_schedule'], indent=2))
@@ -539,12 +575,14 @@ def main(args):
     def fixed_digest():
         if args.rotate_tiers or (args.alternate_tiers and progress.get('lane') == 'joint'):
             trainable = ('semantic.semantic_decoder.', 'encoders.', 'decoders.')
+            if context_run:
+                trainable += ('attribute_context.', 'wire_repair.')
             return state_digest({k: v for k, v in model.state_dict().items() if not k.startswith(trainable)})
         return frozen_digest(model)
 
     def checkpoint(label, optimizer):
         mixed_refinement = (args.refine_tiers and progress['tier'] == len(LAYOUTS)) or progress.get('lane') == 'mixed'
-        if bool(model.neighbor_enabled) != mixed_refinement or fixed_digest() != progress['frozen_sha256']:
+        if bool(model.neighbor_enabled) != (mixed_refinement and not context_run) or fixed_digest() != progress['frozen_sha256']:
             raise RuntimeError('frozen model weights or statistics changed')
         progress['cycles'] = {k: v.state_dict() for k, v in cycles.items()}
         save(out/'checkpoints'/f'{label}.pt', model, optimizer, progress, plan,
@@ -566,13 +604,15 @@ def main(args):
                 assess(model, scene, cached, settings, out/'evaluation'/label/scene.name,
                        scope='test' if final else 'validation',
                        layers=LAYOUTS if final or args.rotate_tiers or args.refine_tiers or args.alternate_tiers else TIERS,
-                       perceptual=perceptual, actual=final, detailed_attributes=True)
-                if args.alternate_tiers and not final and (label.endswith('_end') or label == 'monitor_000000'):
+                       perceptual=perceptual, actual=final, detailed_attributes=True,
+                       **({'mixed_cap': 3, 'wire_ablation': final} if context_run else {}))
+                if args.alternate_tiers and not context_run and not final and (label.endswith('_end') or label == 'monitor_000000'):
                     json_write(out/'evaluation'/label/scene.name/'local_response_validation.json',
                                validation_response(model, teacher, scene, cached, settings))
                 del cached
 
-    def train_step(optimizer, step, layout, *, path=None, path_visit=None, reference_step=None, **phase_fields):
+    def train_step(optimizer, step, layout, *, path=None, path_visit=None, reference_step=None,
+                   mixed_cap=None, **phase_fields):
         sample_step = step if reference_step is None else reference_step
         visit, index = divmod(sample_step, len(train))
         scene = train[index]
@@ -584,7 +624,9 @@ def main(args):
         cycle = cycles[key]
         cameras = [scene.cameras[i] for i in cycle.next(settings.views_per_step)]
         optimizer.zero_grad(set_to_none=True)
-        if args.rotate_tiers or lane == 'joint':
+        if context_run:
+            context_alternation.select_parameters(model, lane, layout)
+        elif args.rotate_tiers or lane == 'joint':
             set_rotation_layout(model, layout)
         else:
             model.train()
@@ -594,6 +636,10 @@ def main(args):
             seed_visit += args.steps_per_scene
         layout_visit = seed_visit*len(train)+index+1 if layout == 'mixed' else seed_visit+1
         update_options = {}
+        if context_run:
+            layout_visit = step+1
+            update_options.update(mixed_cap=mixed_cap, wire_weights=plan['wire_weights'])
+            phase_fields['max_tier'] = mixed_cap or layout
         if args.rotate_tiers or args.alternate_tiers or args.refine_tiers:
             update_options['frozen_inputs'] = training_inputs(scene)
         if args.clean_photo_supervision and (args.rotate_tiers or lane == 'joint'):
@@ -601,6 +647,8 @@ def main(args):
         if path is not None:
             phase_fields.update(path=path, path_scene_step=path_visit+1)
             update_options.update(path=path, supervision=supervision, teacher=teacher if noiseless else None)
+            if context_run and lane != 'joint':
+                update_options['supervision'] = dict(supervision, semantic_anchor_weight=0.)
         elif (args.refine_tiers or args.alternate_tiers) and supervision is not None:
             update_options['supervision'] = supervision
             if args.alternate_tiers:
@@ -609,7 +657,10 @@ def main(args):
             update_options.update(teacher=teacher, render_weights=plan['render_weights'],
                                   response_weight=response['weight'], response_seed=settings.seed+900001*(sample_step+1))
         loss, metrics = update(model, scene, layout, layout_visit, cameras, settings, **update_options)
-        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float('inf'), error_if_nonfinite=True)
+        limit = plan['render_stability']['render_parameter_grad_limit'] if context_run else float('inf')
+        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), limit, error_if_nonfinite=True)
+        if context_run:
+            metrics.update(grad_clipped=bool(norm > limit), grad_norm_limit=limit)
         optimizer.step()
         progress['step'] = step+1
         append_json(log, dict(step=step+1, scene=scene.name, scene_step=step//len(train)+1, layout=layout,
@@ -620,14 +671,20 @@ def main(args):
     interval = len(train)*args.validate_every
     if args.alternate_tiers:
         if not saved:
-            progress.update(phase=0, paused_adam={}, noise_states=refinement_noise_states(
-                train, args.steps_per_scene//4, device))
+            progress.update(phase=0, paused_adam={})
+            if not context_run:
+                progress['noise_states'] = refinement_noise_states(train, args.steps_per_scene//4, device)
         phases = plan['alternating_schedule']
         for i in range(progress['phase'], len(phases)):
             phase = phases[i]
             lane, name = phase['lane'], phase['name']
             joint = lane == 'joint'
-            if joint:
+            if context_run:
+                context_alternation.select_parameters(model, lane, 'mixed')
+                optimizer = torch.optim.Adam((p for p in model.parameters() if p.requires_grad), lr=args.lr)
+                visits = context_alternation.phase_visits(lane, args.steps_per_scene,
+                    args.steps_per_scene//args.finite_noiseless_every, args.finite_noiseless_every)
+            elif joint:
                 model.neighbor.requires_grad_(False)
                 set_rotation_layout(model, 'mixed')
                 optimizer = torch.optim.Adam((p for p in model.parameters() if p.requires_grad), lr=args.lr)
@@ -646,22 +703,28 @@ def main(args):
                 progress['frozen_sha256'] = fixed_digest()
                 if lane in progress['paused_adam']:
                     optimizer.load_state_dict(progress['paused_adam'].pop(lane))
-                state = progress['noise_states'][lane]
-                if device.type == 'cuda':
-                    torch.cuda.set_rng_state(state, device)
-                else:
-                    torch.set_rng_state(state)
+                if not context_run:
+                    state = progress['noise_states'][lane]
+                    if device.type == 'cuda':
+                        torch.cuda.set_rng_state(state, device)
+                    else:
+                        torch.set_rng_state(state)
                 checkpoint('latest', optimizer)
             # A later joint pass changes the semantic decoder seen by frozen-stage evaluations.
             for scene in scenes:
                 scene._progressive_clean_metrics = {}
             print(f"{name}: {start}..{end}, completed {progress['step']}", flush=True)
             for step in range(progress['step'], end):
-                if step == 0 or (step > start and (step-start) % interval == 0):
+                if (step == 0 and not context_run) or (step > start and (step-start) % interval == 0):
                     evaluate(f'monitor_{step:06d}', train)
-                reference = phase['reference_step']+step-start
                 options = {}
-                if joint:
+                reference = step if context_run else phase['reference_step']+step-start
+                if context_run:
+                    visit = (step-start)//len(train)
+                    layout, clean, cap = visits[visit]
+                    options.update(path='finite_noiseless' if clean else 'awgn', path_visit=visit,
+                                   mixed_cap=cap if layout == 'mixed' else None)
+                elif joint:
                     path, visit = rotation_visit(reference//len(train), args.finite_noiseless_every)
                     layout = LAYOUTS[visit % len(LAYOUTS)]
                     options.update(path=path, path_visit=visit)
@@ -675,8 +738,12 @@ def main(args):
                     checkpoint('latest', optimizer)
             checkpoint(name+'_end', optimizer)
             evaluate(name+'_end', train)
+            if context_run and end == plan['primary_test_step']:
+                evaluate('primary_test', scenes, final=True)
+                progress['primary_codec_id'] = model.identity()
             if i < len(phases)-1:
-                progress['noise_states'][lane] = torch.cuda.get_rng_state(device) if device.type == 'cuda' else torch.get_rng_state()
+                if not context_run:
+                    progress['noise_states'][lane] = torch.cuda.get_rng_state(device) if device.type == 'cuda' else torch.get_rng_state()
                 if any(p['lane'] == lane for p in phases[i+1:]):
                     progress['paused_adam'][lane] = optimizer.state_dict()
     if args.rotate_tiers:
@@ -744,8 +811,16 @@ def main(args):
     checkpoint('final', optimizer)
     evaluate('final', scenes, final=True)
     identity = model.identity()
+    for s in scenes:
+        if s.name not in before:
+            before[s.name] = read_endpoint(run, s.name, plan['source_codec_id'], settings, records[s.name])
     comparison = {s.name: photo_comparison(before[s.name],
         read_endpoint(out, s.name, identity, settings, records[s.name]), settings.trials) for s in scenes}
+    if context_run:
+        primary = {s.name: photo_comparison(before[s.name], read_endpoint(out, s.name,
+            progress['primary_codec_id'], settings, records[s.name], 'primary_test'), settings.trials)
+            for s in scenes}
+        json_write(out/'primary_photo_comparison.json', primary)
     json_write(out/'photo_comparison.json', comparison)
     json_write(out/'complete.json', dict(status='complete', version=plan['version'], step=progress['step'],
                source_step=plan['source_step'], codec_id=identity, rates=list(model.layer_config.rates)))
