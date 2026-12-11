@@ -162,7 +162,10 @@ def read_signal(wire, offset, nbytes, width, sequence):
 
 def framing(counts, spans, schedules, width, copies):
     mode = 2*CHANNELS.index(width)+copies-1
-    boot = signal(checked(BOOT.pack(b'PFR1', mode, len(counts)), -2), 16)
+    magic = b'PFR1' if len(counts) else b'PFE1'
+    boot = signal(checked(BOOT.pack(magic, mode, len(counts)), -2), 16)
+    if not len(counts):
+        return np.concatenate((SYNC, boot))
     primary = (np.asarray(counts)-1).astype(np.uint8).tobytes() + np.asarray(spans, '<u4').tobytes()
     protected = signal(checked(primary, -1), width)
     return np.concatenate([SYNC, boot, protected, *[signal(checked(s, i), width) for i, s in enumerate(schedules)]])
@@ -174,9 +177,13 @@ def parse_frame(wire):
         raise ValueError('invalid burst or synchronization')
     bootstrap, start = read_signal(wire, len(SYNC), BOOT.size, 16, -2)
     magic, mode, n = BOOT.unpack(bootstrap)
-    if magic != b'PFR1' or mode >= 2*len(CHANNELS):
+    if magic not in (b'PFR1',b'PFE1') or mode >= 2*len(CHANNELS):
         raise ValueError('unknown burst schedule')
     width, copies = CHANNELS[mode//2], 1+mode%2
+    if magic == b'PFE1':
+        if n or len(wire) != start:
+            raise ValueError('invalid empty scene or trailing symbols')
+        return np.empty(0,np.int64), np.empty(0,np.uint8), np.empty(0,'<u4'), [], width, copies, start
     nt = (n+TILE-1)//TILE
     primary, start = read_signal(wire, start, n+4*nt, width, -1)
     counts = np.frombuffer(primary[:n], np.uint8).astype(np.int64)+1

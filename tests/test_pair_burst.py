@@ -91,3 +91,14 @@ def test_two_noisy_observations_improve_calibrated_gain_estimates():
     received.copies=1
     with pytest.raises(ValueError,match='two'):
         burst.gain_noise_from_repeats(received)
+
+
+def test_empty_scene_only_emits_the_common_bootstrap():
+    ids, _, counts, schedules = frame.arrange(np.zeros(1024,np.uint8))
+    wire, ledger = burst.transmit(counts,schedules,ids,np.empty((0,48),np.complex64),
+                                  np.empty((0,3,2),np.complex64),None,None,{},4,2)
+    assert len(wire)==len(SYNC)+frame.signal_size(frame.BOOT.size+4,16)==sum(ledger.values())
+    assert ledger['world']==ledger['range']==ledger['gain']==0
+    assert burst.receive(wire,None,None).scene.unit.shape==(0,3)
+    with pytest.raises(ValueError,match='trailing'):
+        burst.receive(np.r_[wire,wire],None,None)

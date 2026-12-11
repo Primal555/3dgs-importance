@@ -30,6 +30,11 @@ def transmit(counts, schedules, tiers, received_attributes, gains, world_wave, x
     """All arrays of samples here already have their paired, per-physical-section AWGN if appropriate."""
     if copies not in (1, 2) or np.any((counts < 1) | (counts > frame.BLOCK)):
         raise ValueError('invalid gain schedule or occupancy')
+    if not len(counts):
+        if len(tiers) or len(schedules) or len(received_attributes) or len(gains):
+            raise ValueError('empty scene has payload')
+        head = frame.framing(counts, [], [], width, copies)
+        return head, dict(framing=len(head), world=0, range=0, position=0, center_repeat=0, gain=0, attributes=0)
     levels = maxima(counts, tiers)
     spans, sections = [], []
     offsets = np.r_[0, np.cumsum(counts)]
@@ -88,6 +93,11 @@ def receive(wire, position_profile, gain_codec):
     """The only receiver inputs are the burst and two preinstalled, scene-independent models."""
     counts, q, spans, valid, width, copies, offset = frame.parse_frame(wire)
     power = pilot_noise(wire)
+    if not len(counts) and offset == len(wire):
+        empty = np.empty((0,3),np.float32)
+        scene = Received(counts, q, np.array([0,0,0,1,1,1],np.float32), empty, empty,
+                         np.empty((0,48),np.complex64), True, 0, (offset,0,0))
+        return Reception(scene,valid,np.empty((0,3,copies),np.complex64),power,copies)
     head = offset
     end = offset + analog.WORLD_COPIES*6*len(analog.WORLD_FREQ)
     bounds = analog.read_world(wire[offset:end])
