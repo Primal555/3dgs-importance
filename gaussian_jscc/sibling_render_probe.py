@@ -147,6 +147,10 @@ class PairedRender:
 
     def measure(self, received, model, variance):
         raw = decode_gaussians(received, model, variance)
+        return self.measure_raw(raw)
+
+    def measure_raw(self, raw):
+        """Score a decoded scene against the same cameras and uncompressed targets."""
         def measure_view(item):
             name, camera, source, photo = item
             img = render_cpu(raw, camera, self.degree, self.white)
