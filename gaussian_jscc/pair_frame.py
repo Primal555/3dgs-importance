@@ -15,8 +15,8 @@ CHUNK, TILE = 32, 8  # Live rows per spatial chunk; original nonempty blocks per
 PAIRS = np.asarray([(1, 1), (2, 1), (2, 2), (3, 1), (3, 2), (3, 3)], np.uint8)
 BOOT = struct.Struct('<4sB3xI')
 RANGE_BOOT = struct.Struct('<4sBBBBI')
-# One pretrained triplet codec in slot 1, no enhancement observations.
-RANGE_MODE = (1, 0, 1)
+# Preinstalled triplet codecs, no enhancement observations. Same protected header length.
+RANGE_MODES = {1: (1, 0, 1), 2: (1, 0, 2)}
 CHANNELS = (4, 8, 16)
 
 
@@ -163,11 +163,13 @@ def read_signal(wire, offset, nbytes, width, sequence):
     return raw[:-4], end
 
 
-def framing(counts, spans, schedules, width, copies, *, neural_ranges=False):
+def framing(counts, spans, schedules, width, copies, *, neural_ranges=False, range_slot=1):
     mode = 2*CHANNELS.index(width)+copies-1
     magic = b'PFR1' if len(counts) else b'PFE1'
     if neural_ranges:
-        header = RANGE_BOOT.pack(b'PFR2' if len(counts) else b'PFE2', mode, *RANGE_MODE, len(counts))
+        if range_slot not in RANGE_MODES:
+            raise ValueError('unknown range model slot')
+        header = RANGE_BOOT.pack(b'PFR2' if len(counts) else b'PFE2', mode, *RANGE_MODES[range_slot], len(counts))
     else:
         header = BOOT.pack(magic, mode, len(counts))
     boot = signal(checked(header, -2), 16)
@@ -178,14 +180,14 @@ def framing(counts, spans, schedules, width, copies, *, neural_ranges=False):
     return np.concatenate([SYNC, boot, protected, *[signal(checked(s, i), width) for i, s in enumerate(schedules)]])
 
 
-def parse_frame(wire, *, neural_ranges=False):
+def parse_frame(wire, *, neural_ranges=False, range_slot=1):
     if (wire.ndim != 1 or wire.dtype != np.complex64 or len(wire) < len(SYNC)
             or not np.isfinite(wire).all() or np.vdot(SYNC, wire[:len(SYNC)]).real < .65*len(SYNC)):
         raise ValueError('invalid burst or synchronization')
     bootstrap, start = read_signal(wire, len(SYNC), BOOT.size, 16, -2)
     magic, mode, n = BOOT.unpack(bootstrap)
     if neural_ranges:
-        if RANGE_BOOT.unpack(bootstrap)[2:5] != RANGE_MODE or magic not in (b'PFR2', b'PFE2'):
+        if RANGE_BOOT.unpack(bootstrap)[2:5] != RANGE_MODES.get(range_slot) or magic not in (b'PFR2', b'PFE2'):
             raise ValueError('range model or frame version mismatch')
         magic = magic[:3] + b'1'
     if magic not in (b'PFR1',b'PFE1') or mode >= 2*len(CHANNELS):

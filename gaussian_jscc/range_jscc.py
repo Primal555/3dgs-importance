@@ -34,23 +34,16 @@ class RangeSender(nn.Module):
         return z * torch.rsqrt(z.square().sum(1, keepdim=True).clamp_min(1e-12) / SYMBOLS)
 
 
-class RangeReceiver(nn.Module):
+class RangeRepair(nn.Module):
     """Receiver accepts only decoded framing, noisy IQ and pilot power."""
     def __init__(self):
         super().__init__()
         self.level = nn.Embedding(STOP - START, 8)
         self.repair = nn.Sequential(nn.Linear(41, 64), nn.SiLU(), nn.Linear(64, WIDTH))
-        self.difference = nn.Linear(WIDTH, 64, bias=False)
-        self.decode = nn.Linear(41, 64)
-        self.head = nn.Sequential(Residual(), Residual(), nn.Linear(64, 3))
         nn.init.zeros_(self.repair[-1].weight)
         nn.init.zeros_(self.repair[-1].bias)
-        nn.init.zeros_(self.difference.weight)
-        # Keep the initial log2 estimate away from the two saturated endpoints.
-        nn.init.xavier_uniform_(self.head[-1].weight, gain=.1)
-        nn.init.zeros_(self.head[-1].bias)
 
-    def forward(self, y, levels, lengths, pilot, *, repair=True):
+    def restore(self, y, levels, lengths, pilot, repair):
         if not math.isfinite(pilot) or pilot < 0:
             raise ValueError('invalid complex pilot noise power')
         log_power = y.new_full((len(y), 1), math.log10(max(pilot, 1e-3)) + 1.)
@@ -59,11 +52,9 @@ class RangeReceiver(nn.Module):
         sigma = math.sqrt(pilot * .5)
         if repair and sigma:
             restored = y + sigma * self.repair(torch.cat((y, c), 1))
-            h = self.decode(torch.cat((restored, c), 1)) + self.difference(y - restored)
         else:
             restored = y
-            h = self.decode(torch.cat((y, c), 1))
-        return 8 * (1 + torch.tanh(self.head(h))), restored, c
+        return restored, c
 
     def auxiliary(self, y, c, clean, pilot, physical_power):
         """This second differentiable pass trains only R, on the SAME noise sample."""
@@ -73,12 +64,26 @@ class RangeReceiver(nn.Module):
         return (estimate - clean.detach()).square().sum(1).mean() / (SYMBOLS * physical_power)
 
 
-class RangeJSCC(nn.Module):
+class RangeReceiver(RangeRepair):
     def __init__(self):
         super().__init__()
-        self.sender = RangeSender()
-        self.receiver = RangeReceiver()
+        self.difference = nn.Linear(WIDTH, 64, bias=False)
+        self.decode = nn.Linear(41, 64)
+        self.head = nn.Sequential(Residual(), Residual(), nn.Linear(64, 3))
+        nn.init.zeros_(self.difference.weight)
+        # Keep the initial log2 estimate away from the two saturated endpoints.
+        nn.init.xavier_uniform_(self.head[-1].weight, gain=.1)
+        nn.init.zeros_(self.head[-1].bias)
 
+    def forward(self, y, levels, lengths, pilot, *, repair=True):
+        restored, c = self.restore(y, levels, lengths, pilot, repair)
+        h = self.decode(torch.cat((restored, c), 1))
+        if repair and pilot:
+            h = h + self.difference(y - restored)
+        return 8 * (1 + torch.tanh(self.head(h))), restored, c
+
+
+class RangeLink(nn.Module):
     def _side(self, level, lengths):
         device = next(self.parameters()).device
         sizes = torch.as_tensor(lengths, device=device, dtype=torch.float32)
@@ -97,3 +102,13 @@ class RangeJSCC(nn.Module):
         iq = np.ascontiguousarray(received, dtype=np.complex64).view(np.float32).reshape(len(lengths), WIDTH)
         logs, _, _ = self.receiver(torch.from_numpy(iq).to(levels.device), levels, sizes, pilot, repair=repair)
         return logs.cpu().double().numpy()
+
+
+class RangeJSCC(RangeLink):
+    version = 'range_repair_v1'
+    slot = 1
+
+    def __init__(self):
+        super().__init__()
+        self.sender = RangeSender()
+        self.receiver = RangeReceiver()

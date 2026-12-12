@@ -18,7 +18,7 @@ from .attribute_context_layout import sample_layout
 from .data import Geometry, morton_order, read_ply
 from .pair_frame import arrange
 from .range_geometry import Layout
-from .range_jscc import RangeJSCC
+from .range_curve import MODELS, RangeJSCC
 from .sibling_render_experiment import profile_from
 
 CONDITIONS = (5., 7.5, 10., 15., None)
@@ -137,14 +137,14 @@ def update(net, opt, obs, weights):
                 grad=norm, cosine=cos, wire_gradient_ratio=ratio)
 
 
-def run(root, out, device, seed=42, cycles=50):
+def run(root, out, device, seed=42, cycles=50, version=RangeJSCC.version):
     if out.exists() and any(out.iterdir()):
         raise FileExistsError(out)
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
     torch.set_num_threads(4)
     profile = profile_from(root/'output'/PROFILE)
-    net = RangeJSCC().to(device)
+    net = MODELS[version]().to(device)
     optimizer = torch.optim.AdamW(net.parameters(), lr=.001, weight_decay=0.)
     layouts, valid, hashes = {}, {}, {}
     start = time.monotonic()
@@ -164,7 +164,7 @@ def run(root, out, device, seed=42, cycles=50):
                 valid[name] = layout
             print(f'{key} kept={len(layout.unit)} windows={layout.windows}', flush=True)
     schedule = make_schedule(layouts, seed, cycles)
-    plan = dict(version='range_repair_v1', seed=seed, train_scenes=TRAIN, conditions_db=CONDITIONS,
+    plan = dict(version=net.version, seed=seed, train_scenes=TRAIN, conditions_db=CONDITIONS,
                 window_pages=32, layout_sha256=hashes, lr=.001, schedule=schedule,
                 select='minimum validation mean xyz RMSE relative to the source box diagonal',
                 validation_seeds=[seed+300000+i for i in range(10)],
@@ -208,7 +208,7 @@ def run(root, out, device, seed=42, cycles=50):
                 r = next(r for r in rows if r['scene']==name and r['snr']==10.)
                 print(name,step,'10dB full RMSE P/N/raw',
                       [round(r[k]['world_rmse'],6) for k in ('P','N','raw')],flush=True)
-            snapshot = dict(model=net.state_dict(), step=step, score=score, weights=weights)
+            snapshot = dict(version=net.version, model=net.state_dict(), step=step, score=score, weights=weights)
             if score<best:
                 torch.save(snapshot,out/'best.pt')
                 best=score
@@ -224,5 +224,6 @@ if __name__ == '__main__':
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--device', default='cpu')
     parser.add_argument('--seed',type=int,default=42)
+    parser.add_argument('--model', choices=tuple(MODELS), default=RangeJSCC.version)
     args = parser.parse_args()
-    run(args.root,args.out,args.device,args.seed)
+    run(args.root,args.out,args.device,args.seed,version=args.model)

@@ -27,14 +27,14 @@ def gain_observations(codec, gains, seed, snr):
 
 
 def transmit(counts, schedules, tiers, received_attributes, gains, world_wave, xyz_wave, xyz_ledger, width, copies,
-             *, neural_ranges=False):
+             *, neural_ranges=False, range_slot=1):
     """All arrays of samples here already have their paired, per-physical-section AWGN if appropriate."""
     if copies not in (1, 2) or np.any((counts < 1) | (counts > frame.BLOCK)):
         raise ValueError('invalid gain schedule or occupancy')
     if not len(counts):
         if len(tiers) or len(schedules) or len(received_attributes) or len(gains):
             raise ValueError('empty scene has payload')
-        head = frame.framing(counts, [], [], width, copies, neural_ranges=neural_ranges)
+        head = frame.framing(counts, [], [], width, copies, neural_ranges=neural_ranges, range_slot=range_slot)
         return head, dict(framing=len(head), world=0, range=0, position=0, center_repeat=0, gain=0, attributes=0)
     levels = maxima(counts, tiers)
     spans, sections = [], []
@@ -53,7 +53,7 @@ def transmit(counts, schedules, tiers, received_attributes, gains, world_wave, x
             gain_uses += side.size
             attr_uses += data.size
         spans.append(size)
-    head = frame.framing(counts, spans, schedules, width, copies, neural_ranges=neural_ranges)
+    head = frame.framing(counts, spans, schedules, width, copies, neural_ranges=neural_ranges, range_slot=range_slot)
     ledger = dict(framing=len(head), world=len(world_wave), **xyz_ledger, gain=gain_uses, attributes=attr_uses)
     wire = np.concatenate([head, world_wave, xyz_wave, gains[:, 0, :copies].ravel(),
                            received_attributes[:, :8].ravel(), *sections])
@@ -97,9 +97,10 @@ def estimate_gains(codec, samples, levels, power, *, separate=False):
     return gain
 
 
-def receive(wire, position_profile, gain_codec, *, range_decoder=None, separate_gains=False):
+def receive(wire, position_profile, gain_codec, *, range_decoder=None, separate_gains=False, range_slot=1):
     """The only receiver inputs are the burst and two preinstalled, scene-independent models."""
-    counts, q, spans, valid, width, copies, offset = frame.parse_frame(wire, neural_ranges=range_decoder is not None)
+    counts, q, spans, valid, width, copies, offset = frame.parse_frame(
+        wire, neural_ranges=range_decoder is not None, range_slot=range_slot)
     power = pilot_noise(wire)
     if not len(counts) and offset == len(wire):
         empty = np.empty((0,3),np.float32)
