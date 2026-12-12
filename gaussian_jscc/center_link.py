@@ -164,8 +164,10 @@ def send(page, streams, mode, k, repeat_range, seed, snr):
     return torch.cat(sections)
 
 
-def receive(net, ranges, page, tables, y, power, mode, k, repeat_range, *, training_branches=False):
-    """Receiver needs only the public layout, negotiated mode, shared weights, pilot and samples."""
+def unpack(page, y, mode, k, repeat_range, *, supplement=False):
+    """Parse a complete message or an additional copy of its joint protection fields."""
+    if supplement and mode != 'joint':
+        raise ValueError('expected a joint protection field')
     if y.ndim != 2 or y.shape[1] != 2 or not torch.isfinite(y).all():
         raise ValueError('invalid geometry waveform')
     offset = 0
@@ -179,12 +181,14 @@ def receive(net, ranges, page, tables, y, power, mode, k, repeat_range, *, train
 
     nroot, nd = len(page.mass), len(page.index)
     nr, nc = len(page.lengths), nroot+nd
-    root = take(nroot*36, nroot, 3, 24)
-    detail = take(nd*24, nd, 3, 16)
-    r = take(nr*15, nr, 30)
+    root = detail = r = None
+    if not supplement:
+        root = take(nroot*36, nroot, 3, 24)
+        detail = take(nd*24, nd, 3, 16)
+        r = take(nr*15, nr, 30)
     again = take(nr*15, nr, 30) if repeat_range else None
-    scales = received_scales(ranges, page, r, power, again)
     copies = extra = None
+
     def read_root_copy(joint):
         used = repeated_root_mask(page, joint)
         dup = y.new_zeros(nroot, 12, 3, 2)
@@ -207,6 +211,13 @@ def receive(net, ranges, page, tables, y, power, mode, k, repeat_range, *, train
         raise ValueError('invalid receive mode')
     if offset != len(y):
         raise ValueError('unconsumed geometry symbols')
+    return root, detail, r, again, copies, extra
+
+
+def receive(net, ranges, page, tables, y, power, mode, k, repeat_range, *, training_branches=False):
+    """Receiver needs only the public layout, negotiated mode, shared weights, pilot and samples."""
+    root, detail, r, again, copies, extra = unpack(page, y, mode, k, repeat_range)
+    scales = received_scales(ranges, page, r, power, again)
     primary = net.primary(page, (root, detail), scales, tables, power, copies)
     if extra is None:
         return primary[0]

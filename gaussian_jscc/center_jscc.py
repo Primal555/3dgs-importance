@@ -139,14 +139,20 @@ class CenterJSCC(nn.Module):
         var = torch.cat((variance[:, :1], 4*variance[:, 1:]*scales[:, 1:].square()), 1)
         return (page.mix @ linear)[page.valid], (page.mix.square() @ var)[page.valid]
 
-    def combine(self, primary, extra, table, power):
+    def fusion_logits(self, primary, direct, power, length):
         a, va = primary
-        b, vb = self.absolute.decode(extra, table, power).unbind(-1)
-        if power == 0.:
-            return a, b
+        b, vb = direct
         gap = (a-b).abs()
         features = torch.stack((a, b, (va+1.e-12).log()/10., (vb+1.e-12).log()/10.,
                                 (gap+1.e-7).log()/10., gap.new_full(gap.shape, power),
-                                gap.new_full(gap.shape, extra.shape[-1]/18.)), -1)
-        weight = self.fuse(features).squeeze(-1).sigmoid()
+                                gap.new_full(gap.shape, length/9.)), -1)
+        return self.fuse(features).squeeze(-1)
+
+    def combine(self, primary, extra, table, power):
+        a = primary[0]
+        direct = self.absolute.decode(extra, table, power).unbind(-1)
+        b = direct[0]
+        if power == 0.:
+            return a, b
+        weight = self.fusion_logits(primary, direct, power, extra.shape[-1]//2).sigmoid()
         return torch.lerp(a, b, weight), b
