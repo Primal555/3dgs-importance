@@ -66,9 +66,8 @@ def transmit_details(net, ranges, values, counts, snr, seed):
     return torch.cat([f.reshape(-1,2) for f in fields])
 
 
-@torch.no_grad()
-def receive_details(net, ranges, wire, counts, power):
-    offset, details = 0, []
+def unpack_details(wire, counts):
+    offset = 0
     if wire.ndim != 2 or wire.shape[1] != 2 or not torch.isfinite(wire).all():
         raise ValueError('invalid detail waveform')
     for j, n in enumerate(band_rows(counts)[:8]):
@@ -80,12 +79,24 @@ def receive_details(net, ranges, wire, counts, power):
         r = wire[offset:stop].reshape(-1,30)
         z = wire[stop:end].reshape(n,3,2*RATES[j])
         offset = end
-        if j < 3:
-            # The trained range repair has no embedding for leaf levels.
-            # Use its shared learned waveform directly, without a substitute label.
-            logs = ranges.receiver.inverse(r, power)
-        else:
-            logs = ranges.receiver(r, torch.full_like(sizes,j), sizes.float(), power)[0]
+        yield j, sizes, r, z
+    if offset != len(wire):
+        raise ValueError('unconsumed detail symbols')
+
+
+def decode_logs(ranges, j, sizes, r, power):
+    if j < 3:
+        # The trained range repair has no embedding for leaf levels.
+        return ranges.receiver.inverse(r, power)
+    return ranges.receiver(r, torch.full_like(sizes,j), sizes.float(), power)[0]
+
+
+@torch.no_grad()
+def receive_details(net, ranges, wire, counts, power):
+    details = []
+    for j, sizes, r, z in unpack_details(wire, counts):
+        n = len(z)
+        logs = decode_logs(ranges, j, sizes, r, power)
         scale = torch.repeat_interleave(logs.exp2()/65535., sizes, dim=0)
         curve = net[j]
         table = curve.dictionary()
@@ -94,8 +105,6 @@ def receive_details(net, ranges, wire, counts, power):
             part = z[a:a+4096]
             recovered[a:a+4096] = curve.decode(part, table, power)[...,0]
         details.append(((2*recovered-1.)*scale).numpy())
-    if offset != len(wire):
-        raise ValueError('unconsumed detail symbols')
     return details
 
 

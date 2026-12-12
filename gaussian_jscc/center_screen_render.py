@@ -76,12 +76,12 @@ def setup(root, archive, seed, views):
         assert abs(paired.source_photo_psnr-old['source_photo_psnr']) < .0001
     print('source vs photo', paired.source_photo_psnr, round(time.monotonic()-start, 1), flush=True)
 
-    def render(centers):
-        unit = reconstruct(centers.numpy(), details, counts)
-        message = received_scene(unit, bounds, received_gains, counts, tiers, attributes)
+    def render(centers, *, bands=details, world=bounds):
+        unit = reconstruct(centers.numpy(), bands, counts)
+        message = received_scene(unit, world, received_gains, counts, tiers, attributes)
         decoded = decode_gaussians(message, model, power*.5)
         print('attributes decoded', round(time.monotonic()-start, 1), flush=True)
-        return score(paired, decoded, unit, bounds, exact, frame)
+        return score(paired, decoded, unit, world, exact, frame)
     return batch, torch.from_numpy(bounds[3:]), fields, render, info
 
 
