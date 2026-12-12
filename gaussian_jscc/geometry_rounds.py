@@ -43,11 +43,15 @@ def joint_mean(y, refs, grid, power, log_prior=None):
 
 @torch.no_grad()
 def range_round(net, values, counts, db, seed):
+    return range_wave(net, values, counts, db, seed)
+
+
+def range_wave(net, values, counts, db, seed):
     """Send a third independent neural description for every scale in public tree order."""
     table = net.curve.dictionary()
     samples = []
     for j, value in enumerate(values):
-        _, logs = normalize(value, lengths_for(counts, j, len(value)))
+        _, logs = normalize(value, lengths_for(counts, j, len(value)).to(table.device))
         z = net.encode(logs, table)
         samples.append((z+noise(z, seed+j, db)).reshape(-1, 2))
     return torch.cat(samples)
@@ -158,6 +162,10 @@ def detail_widths(heads, profile, repeat):
 
 @torch.no_grad()
 def detail_rounds(net, heads, values, counts, db, seed, profile, *, rounds=2, repeat=False):
+    return detail_waves(net, heads, values, counts, db, seed, profile, rounds=rounds, repeat=repeat)
+
+
+def detail_waves(net, heads, values, counts, db, seed, profile, *, rounds=2, repeat=False):
     """The profile is shared per level. No source-dependent indices or feedback are needed."""
     widths = detail_widths(heads, profile, repeat)
     if rounds not in (1, 2) or not any(widths):
@@ -167,7 +175,7 @@ def detail_rounds(net, heads, values, counts, db, seed, profile, *, rounds=2, re
         if not k:
             continue
         curve, value = net[j], values[j]
-        unit, _ = normalize(value, lengths_for(counts, j, len(value)))
+        unit, _ = normalize(value, lengths_for(counts, j, len(value)).to(curve.grid.device))
         width = heads[j].width
         if repeat:
             obs = curve.encode(unit, curve.dictionary())[..., :2*width]

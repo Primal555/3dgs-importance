@@ -8,7 +8,7 @@ import torch
 from torch import nn
 
 from .center_detail import detail_network
-from .center_full_link import gain_decode, gain_signal
+from .center_full_link import gain_decode, gain_signal, gain_tensor
 from .center_link import noise, pilot
 from .center_screen_experiment import load
 from .geometry_rounds import check_wave
@@ -30,10 +30,15 @@ class GainPrior(nn.Module):
 
     @torch.no_grad()
     def receive(self, y, curve, table, power):
+        return self.receive_tensor(y, curve, table, power).cpu().numpy()
+
+    def receive_tensor(self, y, curve, table, power):
         if y.ndim != 3 or y.shape[1:] != (3, 4) or not torch.isfinite(y).all():
             raise ValueError('invalid received gain symbols')
         if power == 0.:
-            return gain_decode(y, curve, table, power)
+            return gain_tensor(y, curve, table, power)
+        if power < 0.:
+            raise ValueError('positive gain noise power required')
         # Midpoint quadrature on the original encoder coordinate u = sigmoid(log2 gain).
         # The Jacobian converts the fitted log-gain density into density per unit u.
         u = (torch.arange(1024, device=y.device)+.5)/1024.
@@ -41,7 +46,7 @@ class GainPrior(nn.Module):
         prior = -.5*((logs-self.mean[:,None])/self.std[:,None]).square() - (u*(1-u)).log()
         ref = curve.encode(u, table)
         score = (y @ ref.T)*(2./power) + prior
-        return (score.softmax(-1) @ logs).exp2().numpy()
+        return (score.softmax(-1) @ logs).exp2()
 
 
 def calibrated(samples):

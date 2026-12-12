@@ -29,7 +29,10 @@ def summarize(scores, likelihood, values):
     mass = scores.softmax(1)
     mean = mass @ values
     peak,index = mass.max(1)
-    sigma = (mass*(values-mean[:,None]).square()).sum(1).sqrt()
+    variance = (mass*(values-mean[:,None]).square()).sum(1)
+    # A saturated posterior can have zero variance. Keep its exact forward
+    # value while avoiding an infinite square-root derivative in online training.
+    sigma = torch.where(variance > 0, variance.clamp_min(1.e-30).sqrt(), variance)
     gap = likelihood.amax(1)-likelihood.gather(1,index[:,None]).squeeze(1)
     return mean, (2*mean-1.,torch.log1p(sigma*128.)/4.,peak,
                   values[index]-mean,torch.log1p(gap.clamp_min(0.)))

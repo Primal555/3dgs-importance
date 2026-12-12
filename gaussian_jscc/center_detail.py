@@ -32,8 +32,9 @@ def lengths_for(counts, level, n):
 
 
 def normalize(values, sizes):
-    value = torch.as_tensor(values, dtype=torch.float32)
-    index = torch.repeat_interleave(torch.arange(len(sizes)), sizes)
+    value = torch.as_tensor(values, dtype=torch.float32, device=sizes.device)
+    index = torch.repeat_interleave(torch.arange(len(sizes), device=sizes.device), sizes,
+                                    output_size=len(value))
     peak = value.new_zeros((len(sizes),3))
     peak.scatter_reduce_(0, index[:,None].expand(-1,3), value.abs(), 'amax')
     logs = torch.log2((peak*65535.).clamp_min(1.))
@@ -54,11 +55,15 @@ def reconstruct(centers, details, counts):
 
 @torch.no_grad()
 def transmit_details(net, ranges, values, counts, snr, seed, *, sender_snr=None):
+    return detail_wave(net, ranges, values, counts, snr, seed, sender_snr=sender_snr)
+
+
+def detail_wave(net, ranges, values, counts, snr, seed, *, sender_snr=None):
     # Cached clean signals still use the transmitter's operating SNR.
     condition = snr if sender_snr is None else sender_snr
     fields = []
     for j, v in enumerate(values):
-        sizes = lengths_for(counts, j, len(v))
+        sizes = lengths_for(counts, j, len(v)).to(net[j].grid.device)
         unit, logs = normalize(v, sizes)
         levels = torch.full_like(sizes, j)
         r = ranges.sender(logs, levels, sizes.float(), 10. if condition is None else condition)
@@ -73,7 +78,7 @@ def unpack_details(wire, counts):
     if wire.ndim != 2 or wire.shape[1] != 2 or not torch.isfinite(wire).all():
         raise ValueError('invalid detail waveform')
     for j, n in enumerate(band_rows(counts)[:8]):
-        sizes = lengths_for(counts, j, n)
+        sizes = lengths_for(counts, j, n).to(wire.device)
         stop = offset + 15*len(sizes)
         end = stop + 3*n*RATES[j]
         if end > len(wire):

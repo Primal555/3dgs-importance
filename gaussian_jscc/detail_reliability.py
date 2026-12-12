@@ -1,7 +1,6 @@
 """Use received siblings and peer axes to weigh competing displacement candidates."""
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from .center_detail import unpack_details
 from .geometry_reliability import adjacent, estimates, robust_scores
@@ -32,11 +31,11 @@ class DetailContext(nn.Module):
 
 def peer_features(preview, sizes, logs, level, power):
     """Use only other displacements in the current range group. Both tails can be incomplete."""
-    group = torch.repeat_interleave(torch.arange(len(sizes)),sizes)
     n = len(preview)
+    group = torch.repeat_interleave(torch.arange(len(sizes),device=sizes.device),sizes,output_size=n)
     if preview.shape != (n,3,3) or n != len(group) or logs.shape != (len(sizes),3):
         raise ValueError('mismatched displacement context')
-    ids = torch.arange(n)
+    ids = torch.arange(n,device=sizes.device)
     pos = ids-(sizes.cumsum(0)-sizes)[group]
     sibling = ids+1-2*(pos%2)
     valid = (pos^1)<sizes[group]
@@ -55,8 +54,8 @@ def peer_features(preview, sizes, logs, level, power):
     second = torch.zeros_like(peak).scatter_reduce_(0,index,absolute.masked_fill(hit,0.),'amax')
     maximum = torch.where(hit & (ties[group]==1),second[group],peak[group])
     s = logs[group]/16.
-    axis = torch.eye(3).expand(n,3,3)
-    depth = F.one_hot(torch.tensor(level),8).float().expand(n,3,8)
+    axis = torch.eye(3,device=sizes.device).expand(n,3,3)
+    depth = torch.eye(8,device=sizes.device)[level].expand(n,3,8)
     info = torch.stack((mean,maximum,s,length.float().log2()/8.,s.new_full(s.shape,power)),2)
     return torch.cat((*peer,info,axis,depth),2).reshape(-1,31)
 
@@ -84,7 +83,7 @@ def provisional(obs, refs, values, prior, power):
 
 
 def offset_classes(grid):
-    return DetailContext.labels(torch.linspace(0.,1.,len(grid)))
+    return DetailContext.labels(torch.linspace(0.,1.,len(grid),device=grid.device))
 
 
 @torch.no_grad()

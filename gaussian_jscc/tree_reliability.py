@@ -48,6 +48,7 @@ def tree_features(previews, scales, counts):
     """Compare offsets in common XYZ16 units. No decoded target coordinate enters its own prior."""
     links, side = relatives(counts)
     raw, logs = torch.cat(previews), torch.cat(scales)
+    links, side = links.to(raw.device), side.to(raw.device)
     if raw.shape != (len(links),3,3) or logs.shape != raw.shape[:2]:
         raise ValueError('observations do not match the public tree')
     delta = raw[:,:,0]*logs.exp2()

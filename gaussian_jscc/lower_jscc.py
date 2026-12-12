@@ -84,10 +84,14 @@ def network():
 
 @torch.no_grad()
 def supplement(tx, values, counts, k, snr, seed):
+    return supplement_wave(tx, values, counts, k, snr, seed)
+
+
+def supplement_wave(tx, values, counts, k, snr, seed):
     table = tx.curve.dictionary()
     parts = []
     for j, value in enumerate(values):
-        sizes = lengths_for(counts, j, len(value))
+        sizes = lengths_for(counts, j, len(value)).to(table.device)
         _, logs = normalize(value, sizes)
         parts.append(tx.send(logs, table, k, snr, seed+j))
     return torch.cat(parts)

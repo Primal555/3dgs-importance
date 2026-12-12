@@ -1,0 +1,162 @@
+"""Live mixed-tier layouts, frozen attribute link and streamed render gradients."""
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+from .center_full_render import digest
+from .attribute_context_layout import sample_layout
+from .center_link import noise
+from .center_screen_experiment import read
+from .data import Geometry, morton_order, read_ply, to_features, to_raw
+from .pair_frame import source_order
+from .position_delivery import delivered_positions
+from .rendering import RenderReference
+from .sibling_geometry import BLOCK
+from .sibling_geometry_audit import cameras
+
+
+@dataclass
+class Source:
+    name: str
+    raw: torch.Tensor
+    grid: np.ndarray
+    geom: Geometry
+    degree: int
+    record: dict
+    source: Path
+
+    @property
+    def blocks(self):
+        return (len(self.grid)+BLOCK-1)//BLOCK
+
+    def views(self):
+        rec = self.record
+        train, valid = rec['train_view_names'], rec['validation_view_names']
+        ids = train+valid+rec['test_view_names']
+        if len(set(ids)) != len(ids) or not train or not valid:
+            raise ValueError('invalid camera partitions')
+        views = cameras(self.source, dict(rec, test_view_names=train+valid))
+        reference = RenderReference(self.raw, self.degree, rec['white_background'])
+        reference.max_cache_bytes = 512*1024**2
+        return views, reference
+
+
+def sources(manifest, root, records):
+    spec = read(manifest)
+    if root is None:
+        root = (manifest.parent/spec.get('root', '.')).resolve()
+    selected = {v['name']: v for v in spec['scenes'] if v['name'] in records}
+    for name, record in records.items():
+        entry = selected[name]
+        if entry.get('role', 'train') != 'train':
+            raise ValueError(f'{name} is not a training scene')
+        path = root/entry['ply']
+        if record['ply_sha256'] != digest(path):
+            raise ValueError(f'{name} PLY differs from the online training bundle')
+        raw, degree = read_ply(path)
+        geom = Geometry.fit(raw[:, :3], 16)
+        grid = geom.quantize(raw[:, :3]).numpy()
+        order = morton_order(grid)
+        yield Source(name, raw[order], grid[order], geom, degree, record, root/entry['source'])
+
+
+@dataclass
+class Packet:
+    points: np.ndarray
+    counts: np.ndarray
+    gains: torch.Tensor
+    tiers: torch.Tensor
+    received: torch.Tensor | None
+    attribute_uses: int
+
+
+def layout(scene, start, blocks, seed):
+    if start < 0 or blocks < 1 or start+blocks > scene.blocks:
+        raise ValueError('window is outside this scene')
+    sl = slice(start*BLOCK, (start+blocks)*BLOCK)
+    grid = scene.grid[sl]
+    positions = F.pad(torch.tensor(grid/65535., dtype=torch.float32), (0, 0, 0, -len(grid) % BLOCK))
+    active = torch.arange(len(positions)).reshape(-1, BLOCK) < len(grid)
+    q = sample_layout(positions.reshape(-1, BLOCK, 3), active, 3, scene.geom.span,
+                      torch.Generator().manual_seed(seed))
+    return sl, q
+
+
+@torch.no_grad()
+def packet(scene, attr, start, blocks, layout_seed, db, draw, batch, *, attributes):
+    """Only the sender reads source attributes and source XYZ. Keep q0 out of the wire."""
+    sl, q = layout(scene, start, blocks, layout_seed)
+    labels = q.flatten()[:len(scene.grid[sl])].numpy()
+    ids, active, counts = source_order(labels)
+    if len(active) != blocks or not (q.amax(1) == 3).all():
+        raise ValueError('the public mixed layout must have one q3 donor per block')
+    device = attr.attr_mean.device
+    attr.set_scene_geometry(scene.geom)
+    waves, gains = [], []
+    raw = scene.raw[sl]
+    for i in range(0, blocks, batch):
+        f, _ = to_features(raw[i*BLOCK:(i+batch)*BLOCK].to(device), scene.geom, attr)
+        f = F.pad(f, (0, 0, 0, -len(f) % BLOCK)).reshape(-1, BLOCK, f.shape[-1])
+        plan = q[i:i+batch].to(device)
+        y = attr.semantic.encode(f, plan > 0)
+        exact = delivered_positions(f[..., :3], plan, attr.cfg)
+        code, scale = attr.encode(y, plan, 10., first_block=start+i, xyz=exact)
+        gains.append(scale)
+        if attributes:
+            waves.append(code.flatten(0, 1))
+    tiers = torch.as_tensor(labels[ids], device=device, dtype=torch.long)
+    received, uses = None, 0
+    if attributes:
+        z = torch.cat(waves)[torch.as_tensor(ids, device=device)]
+        mask = attr.symbol_mask(tiers, z.shape[1])
+        wire = z[mask].reshape(-1, 2)
+        uses = len(wire)
+        # The geometry streams occupy offsets 0..55 and separate high seed bands.
+        received = torch.zeros_like(z)
+        received[mask] = (wire+noise(wire, draw+56, db)).flatten()
+    return Packet(scene.grid[sl][ids]/65535., counts, torch.cat(gains), tiers, received, uses)
+
+
+def _decode_batches(attr, packet, rx, batch, unit):
+    if packet.received is None:
+        raise ValueError('attribute signal required for rendering')
+    geom = Geometry(rx.frame[:3], rx.frame[3:], 16)
+    attr.set_scene_geometry(geom)
+    offsets = np.r_[0, packet.counts.cumsum()]
+    slots = torch.arange(BLOCK, device=unit.device)
+    for i in range(0, len(packet.counts), batch):
+        n = min(batch, len(packet.counts)-i)
+        start, stop = offsets[i], offsets[i+n]
+        live = slots[None] < torch.as_tensor(packet.counts[i:i+n, None], device=unit.device)
+        rows = slice(start, stop)
+        q = packet.tiers.new_zeros((n, BLOCK))
+        q[live] = packet.tiers[rows]
+        z = packet.received.new_zeros(n, BLOCK, packet.received.shape[-1])
+        z[live] = packet.received[rows]
+        xyz = unit.new_zeros(n, BLOCK, 3)
+        part = unit[rows]
+        xyz[live] = part
+        y, _ = attr.receive(z, rx.gains[i:i+n], q, xyz, 10., noise_variance=rx.power*.5)
+        f = attr.semantic.decode(y, live, xyz)
+        yield rows, part, to_raw(f[live], geom, attr)
+
+
+@torch.no_grad()
+def decoded_scene(attr, packet, rx, batch):
+    return torch.cat([raw for _, _, raw in _decode_batches(attr, packet, rx, batch, rx.unit)])
+
+
+def render_gradient(attr, packet, rx, batch, task):
+    """One camera at a time. Replay the same received symbols to propagate RGB gradients."""
+    scene = decoded_scene(attr, packet, rx, batch).requires_grad_(True)
+    loss = task.backward_scene(scene)
+    unit = rx.unit.detach().requires_grad_(True)
+    grad = torch.empty_like(unit)
+    for rows, part, raw in _decode_batches(attr, packet, rx, batch, unit):
+        grad[rows] = torch.autograd.grad(raw, part, scene.grad[rows])[0]
+    if not torch.isfinite(grad).all():
+        raise FloatingPointError('nonfinite XYZ gradient through attribute receiver')
+    return loss, grad

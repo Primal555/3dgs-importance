@@ -27,6 +27,10 @@ def world_signal(bounds, curve, table, seed, snr):
 
 @torch.no_grad()
 def world_decode(wave, curve, table, power):
+    return world_tensor(wave, curve, table, power).cpu().numpy()
+
+
+def world_tensor(wave, curve, table, power):
     if wave.shape != (6,2,6,24) or not torch.isfinite(wave).all():
         raise ValueError('invalid frame waveform')
     coarse, fine = wave.double().mean(0).float()
@@ -46,7 +50,7 @@ def world_decode(wave, curve, table, power):
     frame = (64.*torch.logit(u)).float()
     if not torch.isfinite(frame).all() or (frame[3:] <= 0).any():
         raise ValueError('invalid received frame')
-    return frame.numpy()
+    return frame
 
 
 def gain_signal(gains, curve, table, seed, snr):
@@ -59,11 +63,15 @@ def gain_signal(gains, curve, table, seed, snr):
 
 @torch.no_grad()
 def gain_decode(y, curve, table, power):
+    return gain_tensor(y, curve, table, power).cpu().numpy()
+
+
+def gain_tensor(y, curve, table, power):
     u = curve.decode(y, table, power)[...,0]
     gains = torch.logit(u).exp2()
     if not gains.isfinite().all() or (gains <= 0).any():
         raise ValueError('invalid received block gain')
-    return gains.numpy()
+    return gains
 
 
 def attribute_observations(clean, ids, n, tiers, seed, snr):

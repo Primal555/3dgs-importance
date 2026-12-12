@@ -1,0 +1,203 @@
+"""Differentiable three-round coordinate JSCC on live Morton blocks."""
+from dataclasses import dataclass
+from functools import partial
+
+import numpy as np
+import torch
+from torch import nn
+from torch.utils.checkpoint import checkpoint
+
+from .center_detail import detail_wave, normalize, unpack_details
+from .center_full_link import gain_signal, world_signal, world_tensor
+from .center_jscc import CenterJSCC, IqCurve
+from .center_link import Section, pilot, send
+from .center_refinement import Reception, Refinement, channel
+from .center_reliability import Reliability, differentiable_evidence, third_round
+from .detail_reliability import DetailContext, messages, peer_features, provisional
+from .gain_rounds import GainPrior
+from .geometry_reliability import (ScaleContext, preliminary, range_data, range_moments,
+                                   variance_from_copies)
+from .geometry_rounds import RangeEvidence, detail_heads, detail_waves, range_wave
+from .lower_jscc import network, supplement_wave
+from .lower_precision import ScalePrecision
+from .observation_reliability import ObservationTrust, choices
+from .range_curve import CurveRangeJSCC
+from .receiver_risk_experiment import upper_batch
+from .receiver_world_risk import leaf_paths
+from .shared_displacement import SplitTrust, footprint, split_features
+from .sibling_position_channel import analyze, tree_sizes
+from .tree_reliability import TreePrior, tree_features
+
+
+STAGES = ('codec', 'receiver', 'render')
+
+
+@dataclass
+class ReceptionResult:
+    unit: torch.Tensor
+    frame: torch.Tensor
+    gains: torch.Tensor
+    power: float
+    pilot_power: float
+    fields: dict
+    local: torch.Tensor
+    log_range_mse: torch.Tensor
+    acceptance: torch.Tensor
+
+    def xyz(self, unit):
+        return self.frame[:3]+unit*self.frame[3:]
+
+
+def recompute(function, *args, **kwargs):
+    # Only deterministic posterior calculations are replayed. Channel draws are outside.
+    if torch.is_grad_enabled():
+        return checkpoint(function, *args, use_reentrant=False, preserve_rng_state=False, **kwargs)
+    return function(*args, **kwargs)
+
+
+class OnlineGeometry(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.center = CenterJSCC()
+        self.ranges = CurveRangeJSCC()
+        self.head = Reliability()
+        self.fine = Refinement()
+        self.net = network()
+        self.scale = ScalePrecision()
+        self.third = RangeEvidence()
+        self.heads = detail_heads(self.net)
+        self.local = DetailContext()
+        self.tree = TreePrior()
+        self.scale_context = ScaleContext()
+        self.ranker = ObservationTrust()
+        self.gate = SplitTrust()
+        # Independent installed models for scene bounds and block gains.
+        self.frame_curve = IqCurve((3, 3, 3, 1, 1, 1), 1024)
+        self.gain_curve = IqCurve((2,), 64)
+        self.gain_prior = GainPrior(torch.zeros(3), torch.ones(3))
+        self.register_buffer('mean', torch.zeros(8, 3))
+        self.register_buffer('std', torch.ones(8, 3))
+
+    def stage(self, name):
+        if name not in STAGES:
+            raise ValueError(name)
+        self.zero_grad(set_to_none=True)
+        self.requires_grad_(False)
+        if name in ('codec', 'render'):
+            for module in (self.center, self.ranges, self.fine, self.net, self.scale.curve,
+                           self.third, self.heads):
+                module.requires_grad_(True)
+        if name in ('receiver', 'render'):
+            for module in (self.head, self.center.fuse, self.fine.precision, self.scale_context,
+                           self.local, self.tree, self.ranker, self.gate):
+                module.requires_grad_(True)
+        # The range receiver's curve is also its sender. Leave it frozen in receiver mode.
+        return [p for p in self.parameters() if p.requires_grad]
+
+    @torch.no_grad()
+    def common(self, geom, gains, db, seed):
+        table = self.gain_curve.dictionary()
+        copies = torch.stack([gain_signal(gains, self.gain_curve, table, seed+i, db)
+                              for i in (37, 33, 34)])
+        power = variance_from_copies(copies)
+        received = self.gain_prior.receive_tensor(copies.mean(0), self.gain_curve, table, power/3)
+        bounds = torch.cat((geom.lower, geom.span)).to(gains.device)
+        table = self.frame_curve.dictionary()
+        wave = world_signal(bounds, self.frame_curve, table, seed+36, db)
+        frame = world_tensor(wave, self.frame_curve, table, power)
+        return (frame, received, power, pilot(gains, seed, db),
+                dict(pilot=32, gain=copies.numel()//2, frame=wave.numel()//2))
+
+    def upper(self, points, counts, geom, frame, power, db, seed):
+        x, _, span = upper_batch(points, counts, geom)[:3]
+        x, span = x.to(frame), span.to(frame)
+        # Section sizes and tree topology are public. Values are carried only by the waves.
+        page = Section(torch.as_tensor(tree_sizes(counts)[1], device=x.device))
+        curves = self.center.tables()
+        source, logs = page.normalize(x)
+        root, detail, extra = self.center.encode(page, x, source, curves)
+        scale = self.ranges.sender(logs, page.levels, page.lengths, db)
+        streams = root, detail, scale, extra
+        wave = send(page, streams, 'joint', 9, True, seed, db)
+        third = third_round(page, streams, 9, seed, db)
+        obs = differentiable_evidence(self.center, self.ranges, page, curves, wave, power, 9, third)
+        rx = Reception(obs.fuse(self.head)[0], obs.tree, obs.direct, frame[3:], power)
+        table = self.fine.curve.dictionary()
+        fine = channel(self.fine, x[page.valid], span, db, seed, 6, table)
+        centers = self.fine.decode(fine.reshape(-1, 3, 12), table, rx).center
+        return centers, dict(upper_two=len(wave), upper_third=len(third), refinement=len(fine))
+
+    def scales(self, wire, counts, fine, msg, power):
+        fields = list(unpack_details(wire, counts))
+        lengths = [len(s) for _, s, _, _ in fields]
+        sizes = torch.cat([s for _, s, _, _ in fields])
+        levels = torch.cat([torch.full_like(s, j) for j, s, _, _ in fields])
+        first = torch.cat([r for _, _, r, _ in fields])
+        obs, refs, grid = range_data(self.ranges, self.scale, self.third, power, first, fine, msg)
+        prior = dict(mean=self.mean, std=self.std)
+        moments = partial(recompute, range_moments)
+        x, mu, std = preliminary(obs, refs, grid, power, levels, sizes, prior, moments=moments)
+        shift, spread = self.scale_context(x)
+        mean, sigma = mu+std*shift, std*spread
+        parts = [moments(y, refs, grid, power, m, s, variance=False)
+                 for y, m, s in zip(obs.split(384), mean.split(384), sigma.split(384))]
+        return torch.cat(parts).reshape(-1, 3).split(lengths)
+
+    def decide(self, obs, refs, values, prior, power, context, log, level, support, scale):
+        x, c = choices(obs, refs, values, prior, power, self.local, self.tree,
+                       context, log, level, shared=True)
+        proposal = self.ranker(x[:, :28].contiguous(), c)[0]
+        gate = self.gate(split_features(x, c, proposal, support, scale))
+        return c[:, 0], c[:, 0]+gate*(proposal-c[:, 0]), gate
+
+    def lower(self, wire, counts, extra, logs, power, span, support):
+        fields = list(messages(self.net, self.heads, wire, counts, extra))
+        previews, scales = [], []
+        for j, sizes, obs, refs, values, prior in fields:
+            previews.append(torch.cat([recompute(provisional, y, refs, values, prior, power)
+                                       for y in obs.split(2046)]))
+            scales.append(torch.repeat_interleave(logs[j], sizes, dim=0, output_size=len(obs)//3))
+        context = tree_features(previews, scales, counts)
+        result, start = [], 0
+        for j, sizes, obs, refs, values, prior in fields:
+            peer = peer_features(previews[j], sizes, logs[j], j, power)
+            features = torch.cat((peer, context[j].reshape(-1, 36)), 1)
+            units = scales[j].exp2()/65535.
+            for i in range(0, len(units), 512):
+                n = min(512, len(units)-i)
+                sl = slice(3*i, 3*(i+n))
+                u = units[i:i+n]
+                base, restored, gate = recompute(
+                    self.decide, obs[sl], refs, values, prior, power, features[sl],
+                    scales[j][i:i+n].reshape(-1), j, support[start:start+n], 2*u*span)
+                result.append(((2*base.reshape(-1, 3)-1)*u, (2*restored.reshape(-1, 3)-1)*u, gate))
+                start += n
+        if start != len(support):
+            raise ValueError('coordinate tree and received signal differ')
+        return tuple(torch.cat(parts) for parts in zip(*result))
+
+    def forward(self, points, counts, geom, gains, db, seed):
+        frame, received, power, pilot_power, fields = self.common(geom, gains, db, seed)
+        centers, high = self.upper(points, counts, geom, frame, power, db, seed)
+        truth = [torch.as_tensor(t, device=frame.device, dtype=torch.float32)
+                 for t in analyze(points, counts)[:8]]
+        wire = detail_wave(self.net, self.ranges, truth, counts, db, seed+16)
+        fine = supplement_wave(self.scale, truth, counts, 3, db, seed+40)
+        msg = range_wave(self.third, truth, counts, db, seed+48)
+        extra = detail_waves(self.net, self.heads, truth, counts, db, seed+100000000, (1,)*8)
+        fields.update(**high, lower=len(wire), range_refinement=len(fine), range_third=len(msg),
+                      detail_round_2=len(extra[0]), detail_round_3=len(extra[1]))
+        logs = self.scales(wire, counts, fine, msg, power)
+        rows, weights = leaf_paths(counts)
+        rows, weights = rows.to(frame.device), weights.to(frame)
+        support = footprint(rows, weights, sum(map(len, truth)))
+        local, screened, gate = self.lower(wire, counts, extra, logs, power, frame[3:], support)
+        groups, _ = tree_sizes(counts)
+        owner = torch.as_tensor(np.repeat(np.arange(len(groups))//32, groups), device=frame.device)
+        def recover(parts):
+            return centers[owner]+(parts[rows]*weights[:, :, None]).sum(1)
+        # Only supervision uses the original log ranges.
+        targets = [normalize(truth[j], s)[1] for j, s, _, _ in unpack_details(wire, counts)]
+        error = (torch.cat(logs)-torch.cat(targets)).square().mean()
+        return ReceptionResult(recover(screened), frame, received, power, pilot_power, fields, recover(local),
+                               error, gate.mean())

@@ -90,16 +90,22 @@ class ScaleContext(nn.Module):
         return shift, .1 + .9*width.clamp(-5.,2.).exp()
 
 
-def preliminary(obs, refs, grid, power, levels, sizes, prior):
+def range_moments(obs, refs, grid, power, mu, std, *, variance):
+    score = (obs @ refs.T)*(2./power) - .5*((grid-mu[:,None])/std[:,None]).square()
+    mass = score.softmax(1)
+    mean = mass @ grid
+    if not variance:
+        return mean
+    var = (mass*(grid-mean[:,None]).square()).sum(1)
+    return torch.stack((mean,torch.log1p(128.*var)/8.),1)
+
+
+def preliminary(obs, refs, grid, power, levels, sizes, prior, *, moments=range_moments):
     flat = []
     mu, std = prior['mean'][levels].flatten(), prior['std'][levels].flatten()
     for i in range(0,len(obs),384):
         s = slice(i,i+384)
-        score = (obs[s] @ refs.T)*(2./power) - .5*((grid-mu[s,None])/std[s,None]).square()
-        mass = score.softmax(1)
-        mean = mass @ grid
-        var = (mass*(grid-mean[:,None]).square()).sum(1)
-        flat.append(torch.stack((mean,torch.log1p(128.*var)/8.),1))
+        flat.append(moments(obs[s], refs, grid, power, mu[s], std[s], variance=True))
     mean, uncertainty = torch.cat(flat).view(-1,3,2).unbind(-1)
     return range_features(mean, uncertainty, levels, sizes, prior)
 
