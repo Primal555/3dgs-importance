@@ -83,6 +83,10 @@ def tree_checks(net, page, tables, scales, roots, detail, a, b, power):
 
 @torch.no_grad()
 def evidence(net, ranges, page, tables, wave, power, length, third=None):
+    return differentiable_evidence(net, ranges, page, tables, wave, power, length, third)
+
+
+def differentiable_evidence(net, ranges, page, tables, wave, power, length, third=None):
     """Use only received samples, protocol sizes, the pilot and preinstalled networks."""
     root, detail, r, again, copies, extra = unpack(page, wave, 'joint', length, True)
     roots, direct = [root, copies[0]], [extra]

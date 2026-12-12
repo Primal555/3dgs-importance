@@ -1,0 +1,130 @@
+"""Paired Truck renders, fixed tier order and block sizes. Decode attributes afresh for each XYZ."""
+import argparse
+import hashlib
+from pathlib import Path
+import time
+
+import numpy as np
+import torch
+
+from .center_detail import detail_network, receive_details, reconstruct, transmit_details
+from .center_full_link import (attribute_observations, gain_decode, gain_signal, received_scene,
+                               world_decode, world_signal)
+from .center_full_render import digest, renderer, score, truck
+from .center_link import Section, pilot, subcenters
+from .center_screen_experiment import SUPERVISION, link, load, original, read
+from .pair_frame import source_order
+from .range_experiment import write
+from .sibling_position_channel import analyze
+from .sibling_render_probe import decode_gaussians
+from .sibling_geometry_audit import source_symbols
+
+
+@torch.no_grad()
+def setup(root, archive, seed, views):
+    start = time.monotonic()
+    net, ranges, head, info = original(root)
+    raw, degree, geom, grid, q, model, rec, code = truck(root)
+    old = read(archive/'awgn10_2211/plan.json')
+    if (info['checkpoint'] != old['upper'] or info['head'] != old['head'] or
+            info['range_model'] != old['ranges'] or code != old['attribute_model'] or
+            digest(archive/'details/final.pt') != old['details'] or
+            hashlib.sha256(q.tobytes()).hexdigest() != old['tier_sha256']):
+        raise ValueError('archived reference changed')
+    ids, blocks, counts = source_order(q)
+    tiers, exact = q[ids], grid[ids]/65535.
+    path = archive/'attribute_cache.npz'
+    if path.exists():
+        with np.load(path) as saved:
+            clean, gains = saved['codewords'], saved['gains']
+    else:
+        z, scales = source_symbols(raw, model, geom, q, rec['blocks_per_batch'], retained_only=True)
+        clean, gains = z[ids], scales[blocks]
+    if hashlib.sha256(clean.tobytes()).hexdigest() != old['attributes_sha256']:
+        raise ValueError('attribute codewords differ')
+    x, sizes, count = subcenters(grid, q)
+    page = Section(sizes)
+    batch = x, page, geom.span, geom.lower, count.float(), None
+    draw = seed*64
+    power = pilot(x, draw, 10.)
+    frame = np.r_[geom.lower.numpy(), geom.span.numpy()]
+    table = net.root.dictionary()
+    wave = world_signal(frame, net.root, table, draw+36, 10.)
+    bounds = world_decode(wave, net.root, table, power)
+    lower = detail_network()
+    lower.load_state_dict(load(archive/'details/final.pt'))
+    wire = transmit_details(lower, ranges, analyze(exact, counts)[:8], counts, 10., draw+16)
+    details = receive_details(lower, ranges, wire, counts, power)
+    g = lower[0].dictionary()
+    sig = gain_signal(gains, lower[0], g, draw+37, 10.)
+    received_gains = gain_decode(sig, lower[0], g, power)
+    attributes, slots = attribute_observations(clean, ids, len(q), tiers, seed, 10.)
+    fields = dict(pilot=32, lower=len(wire), frame=wave.numel()//2, gain=sig.numel()//2, attributes=slots)
+    base, _ = link(net, ranges, head, batch, 10., draw)
+    xyz = reconstruct(base.numpy(), details, counts)
+    if any(v != old['fields'][k] for k,v in fields.items()):
+        raise ValueError('fixed payload cost changed')
+    if seed == 2211 and (archive/'inputs_2211.npz').is_file():
+        with np.load(archive/'inputs_2211.npz') as ref:
+            for key, actual in (('two_checked', xyz), ('world', bounds), ('attributes', attributes),
+                                ('gains', received_gains), ('counts', counts), ('tiers', tiers)):
+                np.testing.assert_allclose(actual, ref[key], atol=2.e-6, rtol=0.)
+    print('paired payload', seed, round(time.monotonic()-start, 1), flush=True)
+    paired = renderer(root, raw, degree, rec, views)
+    if views == len(old['views']):
+        assert old['views'] == [t[0] for t in paired.targets]
+        assert abs(paired.source_photo_psnr-old['source_photo_psnr']) < .0001
+    print('source vs photo', paired.source_photo_psnr, round(time.monotonic()-start, 1), flush=True)
+
+    def render(centers):
+        unit = reconstruct(centers.numpy(), details, counts)
+        message = received_scene(unit, bounds, received_gains, counts, tiers, attributes)
+        decoded = decode_gaussians(message, model, power*.5)
+        print('attributes decoded', round(time.monotonic()-start, 1), flush=True)
+        return score(paired, decoded, unit, bounds, exact, frame)
+    return batch, torch.from_numpy(bounds[3:]), fields, render, info
+
+
+@torch.no_grad()
+def run(root, archive, out, stages, seed, views):
+    dest = out/f'render_{seed}_{views}'
+    dest.mkdir(exist_ok=True)
+    batch, span, fixed, render, info = setup(root, archive, seed, views)
+    for name in stages:
+        path = dest/(name+'.json')
+        if path.exists():
+            raise FileExistsError(path)
+        print('rendering', name, flush=True)
+        if name in SUPERVISION or name == 'start':
+            net, ranges, head, _ = original(root)
+            checkpoint = info['checkpoint']
+            if name != 'start':
+                if read(out/name/'plan.json')['start'] != info:
+                    raise ValueError('different starting model')
+                saved = load(out/name/'best.pt')
+                net.load_state_dict(saved['net'])
+                head.load_state_dict(saved['head'])
+                checkpoint = digest(out/name/'best.pt')
+            centers, _, wave = link(net, ranges, head, batch, 10., seed*64, return_wave=True)
+            upper = dict(upper_two=len(wave))
+        else:
+            from .center_refinement_experiment import render_prediction
+            centers, upper, checkpoint = render_prediction(root, out, name, batch, span, seed*64)
+        fields = dict(fixed, **upper)
+        quality = render(centers)
+        write(path, dict(model=checkpoint, name=name, seed=seed, snr=10., fields=fields,
+                         scope='Truck shared tier layout, known block sizes', uses=sum(fields.values()), **quality))
+        print(name, quality['source_psnr'], quality['photo_psnr'], sum(fields.values()), flush=True)
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--root', type=Path, default=Path('.'))
+    p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--archive', type=Path, default=Path('output/center_full_render_truck_20261212'))
+    p.add_argument('--seed', type=int, default=2211)
+    p.add_argument('--views', type=int, default=8)
+    p.add_argument('stages', nargs='+')
+    args = p.parse_args()
+    torch.set_num_threads(4)
+    run(args.root, args.archive, args.out, args.stages, args.seed, args.views)
