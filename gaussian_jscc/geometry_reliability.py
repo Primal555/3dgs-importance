@@ -7,9 +7,13 @@ from .geometry_rounds import check_wave, range_refs
 
 def variance_from_copies(copies):
     """Unbiased complex noise estimate. Subtracting the sample mean eliminates the unknown IQ."""
-    if copies.ndim < 2 or len(copies) < 2 or copies.shape[-1] % 2 or not torch.isfinite(copies).all():
+    if (copies.ndim < 2 or len(copies) < 2 or not copies.numel() or
+            copies.shape[-1] % 2 or not torch.isfinite(copies).all()):
         raise ValueError('expected multiple complete copies of the same signal')
-    return float(2.*copies.double().var(dim=0, unbiased=True).mean())
+    # Reduce all centered components together. The correction restores the R-1
+    # degrees of freedom, and the factor of two combines I and Q.
+    x = copies.double()
+    return float((x-x.mean(0)).square().mean()*(2*len(x)/(len(x)-1)))
 
 
 def individual_scores(y, refs, widths, power):

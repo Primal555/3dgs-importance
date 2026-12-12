@@ -21,7 +21,7 @@ class RangeEvidence(nn.Module):
 
 
 def range_refs(ranges, scale, power):
-    """Predict the first two waveforms at the receiver. Only the pilot estimates the SNR."""
+    """Predict the first two waveforms using the receiver's estimate of complex noise power."""
     curve = ranges.receiver.curve
     snr = min(15., max(5., -10.*math.log10(power))) if power else 10.
     fine = scale.candidates(scale.curve.dictionary())

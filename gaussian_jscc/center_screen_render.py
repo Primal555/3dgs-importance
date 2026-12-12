@@ -13,6 +13,7 @@ from .center_full_link import (attribute_observations, gain_decode, gain_signal,
 from .center_full_render import digest, renderer, score, truck
 from .center_link import Section, pilot, subcenters
 from .center_screen_experiment import SUPERVISION, link, load, original, read
+from .geometry_reliability import variance_from_copies
 from .pair_frame import source_order
 from .range_experiment import write
 from .sibling_position_channel import analyze
@@ -20,8 +21,19 @@ from .sibling_render_probe import decode_gaussians
 from .sibling_geometry_audit import source_symbols
 
 
+def combine_gains(copies, pilot_power, *, noise_from_gains=False):
+    """Return the combined IQ and the complex noise power before averaging."""
+    if len(copies) not in (1,2,3) or any(c.shape!=copies[0].shape for c in copies):
+        raise ValueError('incomplete gain copies')
+    power = variance_from_copies(torch.stack(copies)) if noise_from_gains else pilot_power
+    return sum(copies[1:],copies[0])/len(copies), power
+
+
 @torch.no_grad()
-def setup(root, archive, seed, views, *, snr=10., gain_rounds=1, gain_code=None, gain_prior=None):
+def setup(root, archive, seed, views, *, snr=10., gain_rounds=1, gain_code=None, gain_prior=None,
+          noise_from_gains=False):
+    if noise_from_gains and (gain_code is not None or gain_rounds < 2):
+        raise ValueError('noise estimation requires repeated identical gain signals')
     start = time.monotonic()
     net, ranges, head, info = original(root)
     raw, degree, geom, grid, q, model, rec, code = truck(root)
@@ -50,20 +62,19 @@ def setup(root, archive, seed, views, *, snr=10., gain_rounds=1, gain_code=None,
     frame = np.r_[geom.lower.numpy(), geom.span.numpy()]
     table = net.root.dictionary()
     wave = world_signal(frame, net.root, table, draw+36, snr)
-    bounds = world_decode(wave, net.root, table, power)
     lower = detail_network()
     lower.load_state_dict(load(archive/'details/final.pt'))
     wire = transmit_details(lower, ranges, analyze(exact, counts)[:8], counts, snr, draw+16)
-    details = receive_details(lower, ranges, wire, counts, power)
     if gain_rounds not in (1, 2, 3):
         raise ValueError('invalid gain message count')
     if gain_code is None:
         g = lower[0].dictionary()
-        sig = gain_signal(gains, lower[0], g, draw+37, snr)
-        for i in range(gain_rounds-1):
-            sig = sig + gain_signal(gains, lower[0], g, draw+33+i, snr)
+        copies = [gain_signal(gains, lower[0], g, draw+j, snr) for j in (37,33,34)[:gain_rounds]]
+        sig,power = combine_gains(copies,power,noise_from_gains=noise_from_gains)
+        if noise_from_gains:
+            info = dict(info, gain_noise_power=power)
         decode_gain = gain_decode if gain_prior is None else gain_prior.receive
-        received_gains = decode_gain(sig/gain_rounds, lower[0], g, power/gain_rounds)
+        received_gains = decode_gain(sig, lower[0], g, power/gain_rounds)
         gain_uses = sig.numel()//2*gain_rounds
     else:
         if gain_prior is not None:
@@ -74,6 +85,8 @@ def setup(root, archive, seed, views, *, snr=10., gain_rounds=1, gain_code=None,
         sig = sender.send(torch.from_numpy(gains), snr, draw, gain_rounds)
         received_gains = receiver.receive(sig, (len(counts), 3), power, gain_rounds).numpy()
         gain_uses = len(sig)
+    bounds = world_decode(wave, net.root, table, power)
+    details = receive_details(lower, ranges, wire, counts, power)
     attributes, slots = attribute_observations(clean, ids, len(q), tiers, seed, snr)
     fields = dict(pilot=32, lower=len(wire), frame=wave.numel()//2, attributes=slots)
     base, _ = link(net, ranges, head, batch, snr, draw)

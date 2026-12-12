@@ -21,11 +21,11 @@ from .range_experiment import write
 
 
 @torch.no_grad()
-def upper_pair(root, upper, batch, span, db, seed):
+def upper_pair(root, upper, batch, span, db, seed, *, rx_power=None):
     frozen, _, anchor = parent(root, upper)
     net, ranges, head = frozen[:3]
     x, page = batch[:2]
-    power = pilot(x, seed, db)
+    power = pilot(x, seed, db) if rx_power is None else rx_power
     tables = net.tables()
     streams = transmit(net, ranges, page, x, tables, db)
     wave = send(page, streams, 'joint', 9, True, seed, db)

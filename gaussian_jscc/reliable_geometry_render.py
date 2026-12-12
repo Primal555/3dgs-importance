@@ -17,18 +17,26 @@ from .geometry_rounds import detail_rounds, range_round
 from .geometry_rounds_render import load_lower, receivers, upper_pair
 from .lower_experiment import scene
 from .lower_jscc import supplement
+from .observation_reliability import decode_trust
+from .observation_trust_experiment import load_trust
 from .range_experiment import write
 from .scale_reliability_experiment import LOWER, PARENT
+from .tree_reliability import decode_tree
+from .tree_reliability_experiment import restored
 
 
 @torch.no_grad()
-def run(root, parent, lower, out, db, seed, modes):
+def run(root, parent, lower, out, db, seed, modes, *, noise_from_gains=False, context_dir=None,
+        new_pair=False):
     archive = root/'output/center_full_render_truck_20261212'
     upper = root/'output/center_screen_stages_20261212'
     name = f'render_{db:g}_{seed}_8_prior_gain3_prior_scale'
     path = out/name
     path.mkdir(parents=True,exist_ok=True)
-    ref = read(parent/name/'upper_triple.json')
+    context_dir = out if context_dir is None else context_dir
+    # A new draw reuses only the archived checkpoint and layout fingerprints.
+    template = f'render_{db:g}_2211_8_prior_gain3_prior_scale' if new_pair else name
+    ref = read(parent/template/'upper_triple.json')
     inputs = {k:digest(parent/p) for k,p in [('gain_prior','gains/prior.pt'),
                ('scale_prior','scale/prior.pt'),('third_scale','scale/best.pt'),
                ('detail_model','details/best.pt')]}
@@ -37,10 +45,19 @@ def run(root, parent, lower, out, db, seed, modes):
     if any(ref[k]!=v for k,v in inputs.items()) or ref['displacement_profile']!=[[1]*8,2,False]:
         raise ValueError('changed parent signals')
     gain_prior = GainPrior(**load(parent/'gains/prior.pt'))
-    batch,span,fixed,render,info = setup(root,archive,seed,8,snr=db,gain_rounds=3,gain_prior=gain_prior)
+    inputs.update(scale_context=digest(context_dir/'scale/best.pt'),
+                  detail_context=digest(context_dir/'details/best.pt'))
+    if noise_from_gains:
+        baseline = read(path/'pilot_context.json' if new_pair else context_dir/name/'context.json')
+        if (any(baseline[k]!=v for k,v in inputs.items()) or baseline['fields']!=ref['fields']
+                or baseline['seed']!=seed or baseline['snr']!=db or baseline.get('noise_from_gains',False)):
+            raise ValueError('unmatched receiver reference')
+    batch,span,fixed,render,info = setup(root,archive,seed,8,snr=db,gain_rounds=3,gain_prior=gain_prior,
+                                        noise_from_gains=noise_from_gains)
     draw = seed*64
-    power = pilot(batch[0],draw,db)
-    pairs,ranges = upper_pair(root,upper,batch,span,db,draw)
+    pilot_power = pilot(batch[0],draw,db)
+    power = info['gain_noise_power'] if noise_from_gains else pilot_power
+    pairs,ranges = upper_pair(root,upper,batch,span,db,draw,rx_power=power)
     centers,fields = pairs['upper']
     values,counts,_ = scene(root,'truck','teacher',0)
     net,scale = load_lower(lower)
@@ -54,25 +71,38 @@ def run(root, parent, lower, out, db, seed, modes):
     costs = dict(fixed,**fields,range_refinement=len(fine),range_third=len(msg),
                  detail_round_2=len(extra[0]),detail_round_3=len(extra[1]))
     if (costs['lower']!=len(wire) or costs!=ref['fields'] or ref['uses']!=sum(costs.values())
-            or ref['pilot']!=power):
+            or (not new_pair and ref['pilot']!=pilot_power)
+            or (noise_from_gains and baseline['pilot']!=pilot_power)):
         raise ValueError('unpaired delivery')
     context,details = ScaleContext().eval(),DetailContext().eval()
-    context.load_state_dict(load(out/'scale/best.pt'))
-    details.load_state_dict(load(out/'details/best.pt'))
+    context.load_state_dict(load(context_dir/'scale/best.pt'))
+    details.load_state_dict(load(context_dir/'details/best.pt'))
     frozen = ranges,scale,third,load(parent/'scale/prior.pt')
     logs = scale_decode(frozen,wire,counts,fine,msg,power,context)
+    variants = set(modes).intersection(('local','tree','trust','ranking'))
+    if variants:
+        priors = restored(out,context_dir)
     for mode in modes:
-        dest = path/(mode+'.json')
+        prefix = 'pilot_' if not noise_from_gains and (new_pair or variants) else ''
+        dest = path/(prefix+mode+'.json')
         if dest.exists():
             raise FileExistsError(dest)
         print('decoding',db,seed,mode,flush=True)
-        bands = resolve_details(net,heads,wire,counts,extra,logs,power,details,mode=mode)[mode]
+        checkpoint = {}
+        if mode in ('trust','ranking'):
+            model = load_trust(out,mode)
+            bands = decode_trust(net,heads,wire,counts,extra,logs,power,details,priors['tree'],model)['trust']
+            checkpoint.update(tree_model=digest(out/'tree/tree.pt'),trust_model=digest(out/mode/'best.pt'))
+        elif mode in variants:
+            bands = decode_tree(net,heads,wire,counts,extra,logs,power,details,{mode:priors[mode]})[mode]
+            checkpoint['tree_model'] = digest(out/'tree'/(mode+'.pt'))
+        else:
+            bands = resolve_details(net,heads,wire,counts,extra,logs,power,details,mode=mode)[mode]
         quality = render(centers,bands=bands)
         if [r['view'] for r in ref['views']] != [r['view'] for r in quality['views']]:
             raise ValueError('test views differ')
-        write(dest,dict(**inputs,scale_context=digest(out/'scale/best.pt'),
-                        detail_context=digest(out/'details/best.pt'),seed=seed,snr=db,
-                        scope=ref['scope'],attribute_condition=10.,name=mode,pilot=power,
+        write(dest,dict(**inputs,**checkpoint,seed=seed,snr=db,noise_from_gains=noise_from_gains,rx_power=power,
+                        scope=ref['scope'],attribute_condition=10.,name=mode,pilot=pilot_power,
                         uses=sum(costs.values()),fields=costs,**quality))
         print(mode,quality['source_psnr'],quality['photo_psnr'],flush=True)
 
@@ -83,10 +113,16 @@ if __name__ == '__main__':
     parser.add_argument('--parent',type=Path,default=PARENT)
     parser.add_argument('--lower',type=Path,default=LOWER)
     parser.add_argument('--out',type=Path,required=True)
+    parser.add_argument('--context-dir',type=Path)
+    parser.add_argument('--noise-from-gains',action='store_true')
+    parser.add_argument('--new-pair',action='store_true',help='Use a new draw with the same public layout')
     parser.add_argument('--snr',type=float,required=True)
     parser.add_argument('--seed',type=int,default=2211)
     parser.add_argument('--threads',type=int,default=4)
-    parser.add_argument('modes',nargs='+',choices=('context','context_median'))
+    parser.add_argument('modes',nargs='+',choices=('context','context_median','tree','local','trust','ranking'))
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
-    run(args.root,args.parent,args.lower,args.out,args.snr,args.seed,args.modes)
+    if args.new_pair and not args.noise_from_gains and 'context' not in args.modes:
+        parser.error('generate the pilot context for each new noise draw first')
+    run(args.root,args.parent,args.lower,args.out,args.snr,args.seed,args.modes,
+        noise_from_gains=args.noise_from_gains,context_dir=args.context_dir,new_pair=args.new_pair)
