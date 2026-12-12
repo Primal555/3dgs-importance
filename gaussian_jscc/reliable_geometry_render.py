@@ -25,26 +25,51 @@ from .range_experiment import write
 from .receiver_risk_experiment import ARMS,load_models
 from .receiver_world_risk import leaf_paths
 from .scale_reliability_experiment import LOWER, PARENT
+from .shared_displacement import decide, footprint, residual_fractions
+from .shared_split_experiment import load_split
+from .sibling_position_channel import band_rows
 from .tree_reliability import decode_tree
 from .tree_reliability_experiment import restored
 
 POINT_MODES = ('value', 'uniform')
+SPLIT_MODES = ('split', 'split_point')
 
 
 @torch.no_grad()
-def point_bands(observations, counts, span, ranker, model):
+def point_bands(observations, counts, span, ranker, model, split_model=None):
     local, ranked, stats, means, proposals, scales = [], [], [], [], [], []
+    rows, weights = leaf_paths(counts)
+    weights = weights.float()
+    if split_model is not None:
+        support = footprint(rows, weights, sum(band_rows(counts)[:8]))
+        first = 0
     for _, _, unit, x, c in observations:
-        p = ranker(x, c)[0]
+        scale = 2*unit*span
+        if split_model is None:
+            p = ranker(x, c)[0]
+        else:
+            # Avoid materializing the extended observations of the entire scene at once.
+            parts = []
+            for xb, cb, sb in zip(x.split(3*8192), c.split(3*8192), scale.split(8192)):
+                part = support[first:first+len(sb)]
+                parts.append(decide(xb, cb, part, sb, ranker, split_model)[1])
+                first += len(sb)
+            p = torch.cat(parts)
+            x = x[:, :28].contiguous()
         local.append(((2*c[:, 0].reshape(-1, 3)-1)*unit).numpy())
         ranked.append(((2*p.reshape(-1, 3)-1)*unit).numpy())
         stats.append(x)
         means.append(c)
         proposals.append(p)
-        scales.append(2*unit*span)
-    rows, weights = leaf_paths(counts)
+        scales.append(scale)
+    if split_model is not None:
+        if first != len(support):
+            raise ValueError('incomplete shared displacement observations')
+        t, _ = residual_fractions(model, torch.cat(stats), torch.cat(means), torch.cat(proposals),
+                                  rows, weights, torch.cat(scales))
+        return local, ranked, {'split': None, 'split_point': t.numpy()}
     features, move = motion_features(torch.cat(stats), torch.cat(means), torch.cat(proposals),
-                                     rows, weights.float(), torch.cat(scales))
+                                     rows, weights, torch.cat(scales))
     value = torch.cat([model(block)[0] for block in features.split(16384)])
     uniform = same_motion_fraction(move, value).expand_as(value)
     return local, ranked, {'value': value.numpy(), 'uniform': uniform.numpy()}
@@ -63,17 +88,22 @@ def risk_bands(net,heads,wire,counts,extra,logs,power,local,tree,routers):
 
 @torch.no_grad()
 def run(root, parent, lower, out, db, seed, modes, *, noise_from_gains=False, context_dir=None,
-        new_pair=False, risk_dir=None, value_dir=None):
+        new_pair=False, risk_dir=None, value_dir=None, split_dir=None):
     archive = root/'output/center_full_render_truck_20261212'
     upper = root/'output/center_screen_stages_20261212'
     name = f'render_{db:g}_{seed}_8_prior_gain3_prior_scale'
     risk_modes = set(modes).intersection(ARMS)
     point_modes = set(modes).intersection(POINT_MODES)
+    split_modes = set(modes).intersection(SPLIT_MODES)
+    if split_modes and (value_dir is None or split_dir is None or not noise_from_gains
+                        or split_modes != set(modes)):
+        raise ValueError('use --split-dir, --value-dir and --noise-from-gains for shared splits')
     if point_modes and (value_dir is None or not noise_from_gains or point_modes!=set(modes)):
         raise ValueError('use --value-dir and --noise-from-gains for point decisions')
     if risk_modes and (risk_dir is None or not noise_from_gains or risk_modes!=set(modes)):
         raise ValueError('use --risk-dir and --noise-from-gains for the matched risk experiment')
-    path = (value_dir if point_modes else risk_dir if risk_modes else out)/name
+    dest_dir = value_dir if point_modes else risk_dir if risk_modes else out
+    path = (split_dir if split_modes else dest_dir)/name
     path.mkdir(parents=True,exist_ok=True)
     context_dir = out if context_dir is None else context_dir
     # A new draw reuses only the archived checkpoint and layout fingerprints.
@@ -122,19 +152,21 @@ def run(root, parent, lower, out, db, seed, modes, *, noise_from_gains=False, co
     frozen = ranges,scale,third,load(parent/'scale/prior.pt')
     logs = scale_decode(frozen,wire,counts,fine,msg,power,context)
     variants = set(modes).intersection(('local','tree','trust','ranking'))
-    if variants or risk_modes or point_modes:
+    if variants or risk_modes or point_modes or split_modes:
         priors = restored(out,context_dir)
     reference = None
-    if risk_modes or point_modes:
+    if risk_modes or point_modes or split_modes:
         previous = read(out/name/'context.json')
         if (any(previous[k]!=v for k,v in inputs.items()) or previous['fields']!=costs
                 or previous['seed']!=seed or previous['snr']!=db
                 or not previous['noise_from_gains'] or abs(previous['rx_power']-power)>1.e-12):
             raise ValueError('changed baseline for spatial loss')
-    if point_modes:
-        observations = candidate_rows(net,heads,wire,counts,extra,logs,power,details,priors['tree'])
-        reference, ranked, fractions = point_bands(
-            observations,counts,span,*load_receiver(value_dir,out,context_dir))
+    if point_modes or split_modes:
+        observations = candidate_rows(net,heads,wire,counts,extra,logs,power,details,priors['tree'],
+                                      shared=bool(split_modes))
+        trained = (load_split(split_dir,out,context_dir,value_dir) if split_modes
+                   else load_receiver(value_dir,out,context_dir))
+        reference, ranked, fractions = point_bands(observations,counts,span,*trained)
     if risk_modes:
         routers = load_models(risk_dir,out,context_dir,modes)
         trials = risk_bands(net,heads,wire,counts,extra,logs,power,details,priors['tree'],routers)
@@ -147,11 +179,14 @@ def run(root, parent, lower, out, db, seed, modes, *, noise_from_gains=False, co
         print('decoding',db,seed,mode,flush=True)
         checkpoint = {}
         fraction = None
-        if mode in point_modes:
+        if mode in point_modes or mode in split_modes:
             bands, fraction = ranked, fractions[mode]
-            checkpoint.update(tree_model=digest(out/'tree/tree.pt'),trust_model=digest(out/'ranking/best.pt'),
-                              point_model=digest(value_dir/'value.pt'),mean_fraction=float(fraction.mean()),
-                              fraction_zero=float((fraction==0).mean()),fraction_full=float((fraction==1).mean()))
+            checkpoint.update(tree_model=digest(out/'tree/tree.pt'),trust_model=digest(out/'ranking/best.pt'))
+            if split_modes:
+                checkpoint['split_model'] = digest(split_dir/'split.pt')
+            if fraction is not None:
+                checkpoint.update(point_model=digest(value_dir/'value.pt'),mean_fraction=float(fraction.mean()),
+                                  fraction_zero=float((fraction==0).mean()),fraction_full=float((fraction==1).mean()))
         elif mode in risk_modes:
             bands = trials[mode]
             checkpoint.update(tree_model=digest(out/'tree/tree.pt'),trust_model=digest(risk_dir/(mode+'.pt')))
@@ -184,16 +219,18 @@ if __name__ == '__main__':
     parser.add_argument('--context-dir',type=Path)
     parser.add_argument('--risk-dir',type=Path)
     parser.add_argument('--value-dir',type=Path)
+    parser.add_argument('--split-dir',type=Path)
     parser.add_argument('--noise-from-gains',action='store_true')
     parser.add_argument('--new-pair',action='store_true',help='Use a new draw with the same public layout')
     parser.add_argument('--snr',type=float,required=True)
     parser.add_argument('--seed',type=int,default=2211)
     parser.add_argument('--threads',type=int,default=4)
-    parser.add_argument('modes',nargs='+',choices=('context','context_median','tree','local','trust','ranking',*ARMS,*POINT_MODES))
+    parser.add_argument('modes',nargs='+',choices=('context','context_median','tree','local','trust','ranking',
+                                                   *ARMS,*POINT_MODES,*SPLIT_MODES))
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
     if args.new_pair and not args.noise_from_gains and 'context' not in args.modes:
         parser.error('generate the pilot context for each new noise draw first')
     run(args.root,args.parent,args.lower,args.out,args.snr,args.seed,args.modes,
         noise_from_gains=args.noise_from_gains,context_dir=args.context_dir,new_pair=args.new_pair,
-        risk_dir=args.risk_dir,value_dir=args.value_dir)
+        risk_dir=args.risk_dir,value_dir=args.value_dir,split_dir=args.split_dir)

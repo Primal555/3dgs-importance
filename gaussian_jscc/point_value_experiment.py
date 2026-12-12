@@ -26,7 +26,7 @@ def identity(tree, context):
     return dict(**fingerprints(tree, context), ranking=digest(tree/'ranking/best.pt'))
 
 
-def samples(root, receivers):
+def samples(root, receivers, *, shared=False):
     attribute = endpoint(root/'output'/ENDPOINT, root/'output'/TEACHER)[0]
     mapped = detail_network()
     mapped.load_state_dict(load(root/'output/center_full_render_truck_20261212/details/final.pt'))
@@ -45,7 +45,7 @@ def samples(root, receivers):
                                           for k in (37, 33, 34)])
                     power = variance_from_copies(copies)
                     x, c, _, _, world, fields = prepare_window(
-                        root, receivers, points, counts, geom, db, seed, power)
+                        root, receivers, points, counts, geom, db, seed, power, shared=shared)
                 info = dict(scene=name, layout=layout, start=start, points=len(points),
                             seed=seed, snr=db, power=power, split=split,
                             gain_uses=copies.numel()//2, geometry_fields=fields)

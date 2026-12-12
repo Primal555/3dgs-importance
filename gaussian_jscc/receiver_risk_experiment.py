@@ -77,14 +77,14 @@ def upper_geometry(root,curve,points,counts,geom,db,draw,power):
 
 
 @torch.no_grad()
-def prepare_window(root,receivers,points,counts,geom,db,draw,power):
+def prepare_window(root,receivers,points,counts,geom,db,draw,power,*,shared=False):
     frozen,local,scale,tree,curve = receivers
     fixed,net,heads = frozen
     truth = analyze(points,counts)[:8]
     wire,fine,msg,extra = transmit(frozen,truth,counts,db,draw)
     logs = scale_decode(fixed,wire,counts,fine,msg,power,scale)
     features,means,labels,units = [],[],[],[]
-    for j,sizes,unit,x,c in candidate_rows(net,heads,wire,counts,extra,logs,power,local,tree):
+    for j,sizes,unit,x,c in candidate_rows(net,heads,wire,counts,extra,logs,power,local,tree,shared=shared):
         features.append(x)
         means.append(c)
         labels.append(normalize(truth[j],sizes)[0].flatten())

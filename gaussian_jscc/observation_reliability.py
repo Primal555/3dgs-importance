@@ -35,7 +35,26 @@ def summarize(scores, likelihood, values):
                   values[index]-mean,torch.log1p(gap.clamp_min(0.)))
 
 
-def choices(obs, refs, values, prior, power, local, tree, x, log_scale, level):
+def round_support(obs, refs, values, power, local_scores, tree_scores):
+    """Compare both modal estimates against each received round, also holding that round out."""
+    widths = (obs.shape[1]-4, 2, 2)
+    if widths[0] <= 0 or power <= 0:
+        raise ValueError('expected three noisy displacement messages')
+    local_mode, tree_mode = local_scores.argmax(1), tree_scores.argmax(1)
+    features = []
+    for y, code in zip(obs.split(widths, 1), refs.split(widths, 1)):
+        likelihood = (y @ code.T)*(2./power)
+        a = (local_scores-likelihood).argmax(1)
+        b = (tree_scores-likelihood).argmax(1)
+        idx = torch.stack((local_mode, tree_mode, a, b), 1)
+        left, right, held_local, held_tree = likelihood.gather(1, idx).unbind(1)
+        features.extend(((right-left).asinh(), (held_tree-held_local).asinh(),
+                         (likelihood.amax(1)-left).log1p(), (likelihood.amax(1)-right).log1p(),
+                         (values[a]-values[local_mode]).abs(), (values[b]-values[tree_mode]).abs()))
+    return torch.stack(features, 1)
+
+
+def choices(obs, refs, values, prior, power, local, tree, x, log_scale, level, *, shared=False):
     """Each model sees all of the same neighbors. Only the queried scalar loses round three."""
     labels = offset_classes(values)
     likelihood = (obs @ refs.T)*(2./power)
@@ -51,23 +70,27 @@ def choices(obs, refs, values, prior, power, local, tree, x, log_scale, level):
     # Continuous noise input; the same weights are used at all channel conditions.
     features += [x[:,19],log_scale.new_full(log_scale.shape,level/7.),
                  delta[:,1].abs().mul(128.).log1p()/4.,delta[:,3].abs().mul(128.).log1p()/4.]
-    return torch.stack(features,1),means
+    features = torch.stack(features,1)
+    if shared:
+        support = round_support(obs, refs, values, power, original, scores[1])
+        features = torch.cat((features, support, x[:,31:]), 1)
+    return features,means
 
 
 @torch.no_grad()
-def candidate_rows(net,heads,wire,counts,extra,logs,power,local,tree):
+def candidate_rows(net,heads,wire,counts,extra,logs,power,local,tree,*,shared=False):
     for j,sizes,obs,refs,values,prior,x,scale in observations(net,heads,wire,counts,extra,logs,power):
         features,means = [],[]
         log_scale = torch.repeat_interleave(logs[j],sizes,dim=0).flatten()
         for start in range(0,len(obs),1024):
             s = slice(start,start+1024)
-            a,b = choices(obs[s],refs,values,prior,power,local,tree,x[s],log_scale[s],j)
+            a,b = choices(obs[s],refs,values,prior,power,local,tree,x[s],log_scale[s],j,shared=shared)
             features.append(a)
             means.append(b)
         if features:
             yield j,sizes,scale,torch.cat(features),torch.cat(means)
         else:
-            yield j,sizes,scale,obs.new_empty(0,28),obs.new_empty(0,4)
+            yield j,sizes,scale,obs.new_empty(0,82 if shared else 28),obs.new_empty(0,4)
 
 
 @torch.no_grad()

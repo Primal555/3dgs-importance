@@ -15,7 +15,7 @@ from .receiver_risk_experiment import (CONTEXT, LOWER, PARENT, TREE, frozen_mode
 from .receiver_world_risk import correction_metrics
 
 
-def paired_samples(root, receivers, archive):
+def paired_samples(root, receivers, archive, *, shared=False):
     rows = read(archive/'audit.json')['rows']
     if len({r['seed'] for r in rows}) != 288 or len(rows) != 288:
         raise ValueError('incomplete coordinate reference')
@@ -26,7 +26,8 @@ def paired_samples(root, receivers, archive):
         for pts, counts, geom, start in windows(root, scene, layout, len(by_start)):
             for record in by_start.pop(start):
                 x, c, _, _, world, fields = prepare_window(
-                    root, receivers, pts, counts, geom, record['snr'], record['seed'], record['power'])
+                    root, receivers, pts, counts, geom, record['snr'], record['seed'], record['power'],
+                    shared=shared)
                 if fields != record['geometry_fields']:
                     raise ValueError('mismatched signal lengths')
                 yield record, x, c, world
