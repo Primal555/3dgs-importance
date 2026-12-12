@@ -35,9 +35,12 @@ def windows(root, name, seed, blocks, number):
         yield truth,counts,geom.span,i
 
 
-def transmit(models_, truth, counts, db, seed):
+def transmit(models_, truth, counts, db, seed, *, clean=False):
     (ranges,scale,third,_),net,heads = models_
-    wire = transmit_details(net,ranges,truth,counts,db,seed+16)
+    condition = db
+    if clean:
+        db = None
+    wire = transmit_details(net,ranges,truth,counts,db,seed+16,sender_snr=condition)
     fine = supplement(scale,truth,counts,3,db,seed+40)
     msg = range_round(third,truth,counts,db,seed+48)
     parts = detail_rounds(net,heads,truth,counts,db,seed+100000000,(1,)*8)

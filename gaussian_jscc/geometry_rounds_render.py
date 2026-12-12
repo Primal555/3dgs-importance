@@ -20,17 +20,20 @@ from .lower_precision import ScalePrecision
 from .range_experiment import write
 
 
-@torch.no_grad()
-def upper_pair(root, upper, batch, span, db, seed, *, rx_power=None):
+def upper_models(root, upper):
     frozen, _, anchor = parent(root, upper)
-    net, ranges, head = frozen[:3]
+    return *frozen[:3], restored(upper, 'budget', anchor)
+
+
+@torch.no_grad()
+def upper_pair(root, upper, batch, span, db, seed, *, rx_power=None, models=None):
+    net, ranges, head, fine = upper_models(root, upper) if models is None else models
     x, page = batch[:2]
     power = pilot(x, seed, db) if rx_power is None else rx_power
     tables = net.tables()
     streams = transmit(net, ranges, page, x, tables, db)
     wave = send(page, streams, 'joint', 9, True, seed, db)
     third = third_round(page, streams, 9, seed, db)
-    fine = restored(upper, 'budget', anchor)
     table = fine.curve.dictionary()
     results = {}
     for tag, extra in [('base', None), ('upper', third)]:

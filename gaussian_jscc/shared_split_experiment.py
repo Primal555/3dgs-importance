@@ -27,22 +27,31 @@ def subtrees(world):
 
 
 @torch.no_grad()
+def split_example(ranker, x, c, world):
+    proposal = ranker(x[:, :28].contiguous(), c)[0]
+    support = footprint(world.rows, world.weights, len(world.scale))
+    features = split_features(x, c, proposal, support, world.scale)
+    if not features.isfinite().all():
+        raise ValueError('nonfinite split observation')
+    unit = world.normalizer.sqrt()
+    delta = proposal-c[:, 0]
+    change = delta.view(-1, 3)*world.scale/unit
+    return (features, change, world.reference/unit, world.rows, world.weights), delta.abs()
+
+
+@torch.no_grad()
 def prepare(data, ranker):
     training, valid, plan = [], [], []
     for info, x, c, world in data:
-        proposal = ranker(x[:, :28].contiguous(), c)[0]
-        support = footprint(world.rows, world.weights, len(world.scale))
-        features = split_features(x, c, proposal, support, world.scale)
-        if not features.isfinite().all():
-            raise ValueError('nonfinite split observation')
-        unit = world.normalizer.sqrt()
-        change = (proposal-c[:, 0]).view(-1, 3)*world.scale/unit
+        batch, _ = split_example(ranker, x, c, world)
+        features, change = batch[:2]
         if info['split'] == 'train':
+            unit = world.normalizer.sqrt()
             for ids, sub in subtrees(world):
                 f = features.view(-1, 3, SplitTrust.width)[ids].flatten(0, 1)
                 training.append((f, change[ids], sub.reference/unit, sub.rows, sub.weights))
         else:
-            valid.append((features, change, world.reference/unit, world.rows, world.weights))
+            valid.append(batch)
         plan.append(info)
     return training, valid, plan
 

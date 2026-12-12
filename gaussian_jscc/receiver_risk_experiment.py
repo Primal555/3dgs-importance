@@ -29,15 +29,20 @@ TREE = Path('output/receiver_tree_truck_playroom_20261212')
 ARMS = ('matched','world','risk')
 
 
-def windows(root,name,layout,number,*,attribute=None):
+def windows(root,name,layout,number,*,attribute=None,starts=None):
     raw,_,geom,grid,order = scene_data(root,name)
     if attribute is None:
         del raw
     q = tier_vector(root,grid,geom,order,3,layout)
     ids,blocks,lengths = source_order(q)
     points = grid[ids]/65535.
-    for j in range(number):
-        i = (2*j+1)*len(lengths)//(2*number)
+    if starts is None:
+        starts = [(2*j+1)*len(lengths)//(2*number) for j in range(number)]
+    else:
+        if not np.array_equal(blocks, np.arange(len(blocks))):
+            raise ValueError('spatial folds require all original blocks')
+        starts = starts(len(lengths), number)
+    for i in starts:
         counts = lengths[i:i+32]
         start = lengths[:i].sum()
         window = points[start:start+counts.sum()],counts,geom,i
@@ -64,24 +69,30 @@ def upper_batch(points,counts,geom):
 
 
 @torch.no_grad()
-def upper_geometry(root,curve,points,counts,geom,db,draw,power):
+def upper_geometry(root,curve,points,counts,geom,db,draw,power,*,models=None):
     batch = upper_batch(points,counts,geom)
     frame = np.r_[geom.lower.numpy(),geom.span.numpy()]
     table = curve.dictionary()
     wave = world_signal(frame,curve,table,draw+36,db)
     bounds = world_decode(wave,curve,table,power)
     upper = root/'output/center_screen_stages_20261212'
-    pairs,_ = upper_pair(root,upper,batch,torch.from_numpy(bounds[3:]),db,draw,rx_power=power)
+    pairs,_ = upper_pair(root,upper,batch,torch.from_numpy(bounds[3:]),db,draw,rx_power=power,models=models)
     centers,fields = pairs['upper']
     return centers.numpy(),bounds,dict(frame=wave.numel()//2,**fields)
 
 
 @torch.no_grad()
 def prepare_window(root,receivers,points,counts,geom,db,draw,power,*,shared=False):
+    truth = analyze(points,counts)[:8]
+    signal = transmit(receivers[0],truth,counts,db,draw)
+    return decode_window(root,receivers,points,counts,geom,db,draw,power,truth,signal,shared=shared)
+
+
+@torch.no_grad()
+def decode_window(root,receivers,points,counts,geom,db,draw,power,truth,signal,*,shared=False,upper=None):
     frozen,local,scale,tree,curve = receivers
     fixed,net,heads = frozen
-    truth = analyze(points,counts)[:8]
-    wire,fine,msg,extra = transmit(frozen,truth,counts,db,draw)
+    wire,fine,msg,extra = signal
     logs = scale_decode(fixed,wire,counts,fine,msg,power,scale)
     features,means,labels,units = [],[],[],[]
     for j,sizes,unit,x,c in candidate_rows(net,heads,wire,counts,extra,logs,power,local,tree,shared=shared):
@@ -90,7 +101,7 @@ def prepare_window(root,receivers,points,counts,geom,db,draw,power,*,shared=Fals
         labels.append(normalize(truth[j],sizes)[0].flatten())
         units.append(unit)
     x,c,y = map(torch.cat,(features,means,labels))
-    centers,bounds,fields = upper_geometry(root,curve,points,counts,geom,db,draw,power)
+    centers,bounds,fields = upper_geometry(root,curve,points,counts,geom,db,draw,power,models=upper)
     fields.update(lower=len(wire),range_refinement=len(fine),range_third=len(msg),
                   detail_round_2=len(extra[0]),detail_round_3=len(extra[1]))
     target = points*geom.span.numpy()+geom.lower.numpy()

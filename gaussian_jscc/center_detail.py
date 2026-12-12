@@ -53,13 +53,15 @@ def reconstruct(centers, details, counts):
 
 
 @torch.no_grad()
-def transmit_details(net, ranges, values, counts, snr, seed):
+def transmit_details(net, ranges, values, counts, snr, seed, *, sender_snr=None):
+    # Cached clean signals still use the transmitter's operating SNR.
+    condition = snr if sender_snr is None else sender_snr
     fields = []
     for j, v in enumerate(values):
         sizes = lengths_for(counts, j, len(v))
         unit, logs = normalize(v, sizes)
         levels = torch.full_like(sizes, j)
-        r = ranges.sender(logs, levels, sizes.float(), 10. if snr is None else snr)
+        r = ranges.sender(logs, levels, sizes.float(), 10. if condition is None else condition)
         curve = net[j]
         z = curve.encode(unit, curve.dictionary())
         fields.extend((r+noise(r, seed+2*j, snr), z+noise(z, seed+2*j+1, snr)))
