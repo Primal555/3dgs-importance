@@ -58,12 +58,15 @@ class CurveReceiver(RangeRepair):
         self.difference = nn.Linear(WIDTH, WIDTH, bias=False)
         nn.init.zeros_(self.difference.weight)
 
-    def inverse(self, iq, pilot):
+    def inverse(self, iq, pilot, *, channel_power=None):
         # The receiver reconstructs its reference curves from its own weights and pilot.
         # All candidates have the same energy, so only the I/Q inner product is needed.
         curve = self.curve
         angles = curve.phases()
-        snr = min(15., max(5., -10. * math.log10(pilot))) if pilot else 10.
+        # The mapper saw the physical channel. Combining copies changes the
+        # posterior width, but does not change the energy chosen at transmission.
+        physical = pilot if channel_power is None else channel_power
+        snr = min(15., max(5., -10. * math.log10(physical))) if physical else 10.
         obs = iq.reshape(-1, 5, 2) * curve.amplitude(snr)[:, None]
         ref = torch.stack((angles.cos(), angles.sin()), -1).flatten(1)
         scores = obs.flatten(1) @ ref.T
@@ -86,12 +89,12 @@ class CurveReceiver(RangeRepair):
             x = posterior @ curve.grid
         return x.reshape(len(iq), 3)
 
-    def forward(self, y, levels, lengths, pilot, *, repair=True):
+    def forward(self, y, levels, lengths, pilot, *, repair=True, channel_power=None):
         restored, c = self.restore(y, levels, lengths, pilot, repair)
         iq = restored
         if repair and pilot:
             iq = restored + self.difference(y - restored)
-        return self.inverse(iq, pilot), restored, c
+        return self.inverse(iq, pilot, channel_power=channel_power), restored, c
 
 
 class CurveRangeJSCC(RangeLink):

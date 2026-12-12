@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 from .center_jscc import CenterJSCC
-from .center_link import Section, noise, pilot, received_scales, subcenters, transmit
+from .center_link import Section, pilot, receive, send, subcenters, transmit
 from .range_curve import CurveRangeJSCC
 from .range_evaluation import trained
 from .range_experiment import CONDITIONS, TRAIN, scene_data, tier_vector, write
@@ -42,20 +42,18 @@ def objective(err):
     return err.mean().add(1.e-12).sqrt() + .05*err.topk(max(1, math.ceil(len(err)*.01))).values.mean().add(1.e-12).sqrt()
 
 
-def visit(net, ranges, pack, snr, draw, length, again):
+def visit(net, ranges, pack, snr, draw, length, again, *, joint=False):
     x, page, weight, span = pack
     tables = net.tables()
-    root, delta, r, extra = transmit(net, ranges, page, x, tables, snr)
+    streams = transmit(net, ranges, page, x, tables, snr)
     power = pilot(x, draw, snr)
-    obs = root+noise(root, draw, snr), delta+noise(delta, draw+1, snr)
-    scales = received_scales(ranges, page, r+noise(r, draw+2, snr), power,
-                             r+noise(r, draw+3, snr) if again else None)
-    first = net.primary(page, obs, scales, tables, power)
-    y = (extra+noise(extra, draw+4, snr))[..., :2*length]
-    both, second = net.combine(first, y, tables[2], power)
-    errors = [error(v, x[page.valid], span, weight) for v in (first[0], second, both)]
-    main, direct, joint = map(objective, errors)
-    return main + .25*direct + joint, [float(e.detach().mean().sqrt()) for e in errors]
+    mode = 'joint' if joint else 'absolute'
+    wave = send(page, streams, mode, length, again, draw, snr)
+    decoded = receive(net, ranges, page, tables, wave, power, mode, length, again,
+                      training_branches=True)
+    errors = [error(v, x[page.valid], span, weight) for v in decoded]
+    main, direct, fused = map(objective, errors)
+    return main + .25*direct + fused, [float(e.detach().mean().sqrt()) for e in errors]
 
 
 def batches(data):
@@ -65,7 +63,31 @@ def batches(data):
         yield x[start:start+32], section, weight[4*start:4*(start+32)].float(), span / span.norm()
 
 
-def run(root, base, out, seed=42):
+def make_schedule(train, seed, joint):
+    rng = random.Random(seed)
+    snrs = random.Random(seed+4000000)
+    schedule, pools = [], {}
+    for cycle in range(50):
+        visits = [(scene, t, db) for scene, t in train for db in CONDITIONS]
+        rng.shuffle(visits)
+        for name, t, db in visits:
+            pool = pools.setdefault((name, t, db), [])
+            if not pool:
+                pool.extend(range(len(train[name, t])))
+                rng.shuffle(pool)
+            if joint:
+                # One uniform draw in each quarter of [5,15] per layout and cycle.
+                # Sampling is independent of the permutation and both rate budgets.
+                if db is not None:
+                    db = 5. + 2.5 * (CONDITIONS.index(db) + snrs.random())
+                k, twice = (6, 9)[(cycle+t) % 2], True
+            else:
+                k, twice = (3, 6, 9)[(cycle+t) % 3], bool((cycle+t)%2)
+            schedule.append((name, t, db, pool.pop(), k, twice, seed+1000000+20*len(schedule)))
+    return schedule
+
+
+def run(root, base, out, seed=42, *, joint=False):
     torch.set_num_threads(4)
     torch.manual_seed(seed)
     if out.exists() and any(out.iterdir()):
@@ -75,7 +97,6 @@ def run(root, base, out, seed=42):
     ranges, tag = load_ranges(base)
     net = CenterJSCC()
     opt = torch.optim.AdamW(net.parameters(), lr=.002, weight_decay=0.)
-    rng = random.Random(seed)
     train, valid, hashes = {}, {}, {}
     for i, name in enumerate(TRAIN):
         loaded = scene_data(root, name)
@@ -88,30 +109,21 @@ def run(root, base, out, seed=42):
             else:
                 train[name, tier] = blocks
         del loaded
-    schedule = []
-    pools = {}
-    for cycle in range(50):
-        visits = [(scene, t, db) for scene, t in train for db in CONDITIONS]
-        rng.shuffle(visits)
-        for name, t, db in visits:
-            pool = pools.setdefault((name, t, db), [])
-            if not pool:
-                pool.extend(range(len(train[name, t])))
-                rng.shuffle(pool)
-            k = (3, 6, 9)[(cycle+t) % 3]
-            schedule.append((name, t, db, pool.pop(), k, bool((cycle+t)%2), seed+1000000+20*len(schedule)))
-    write(out/'plan.json', dict(version='center_jscc_v1', seed=seed, ranges=tag, schedule=schedule,
+    schedule = make_schedule(train, seed, joint)
+    files = ('center_link.py', 'center_jscc.py', 'center_experiment.py', 'range_curve.py')
+    write(out/'plan.json', dict(version='center_joint_v2' if joint else 'center_jscc_v1',
+          seed=seed, ranges=tag, schedule=schedule, channel='uniform 5..15 dB and clean' if joint else 'fixed and clean',
           layout_sha256=hashes, train_scenes=TRAIN, steps=len(schedule), optimizer='AdamW', lr=.002,
           objective='A + 0.25 B + AB, each RMS + 0.05 worst 1 percent RMS',
           selection='minimum mean primary and joint validation RMS over two scenes and five channels',
-          source_hashes={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                         for p in Path(__file__).parent.glob('center_*.py')}))
+          source_hashes={f: hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
+                         for f in files}))
     best = math.inf
     with (out/'train.jsonl').open('w', encoding='utf8') as log:
         for step, (scene, tier, snr, idx, k, twice, draw) in enumerate(schedule, 1):
             net.train()
             opt.zero_grad(set_to_none=True)
-            loss, metrics = visit(net, ranges, train[scene, tier][idx], snr, draw, k, twice)
+            loss, metrics = visit(net, ranges, train[scene, tier][idx], snr, draw, k, twice, joint=joint)
             loss.backward()
             grad = float(torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=True))
             opt.step()
@@ -131,9 +143,11 @@ def run(root, base, out, seed=42):
                         # Fixed windows, lengths and independent noise, never the test layouts.
                         for i in range(3):
                             pack = blocks[(i*len(blocks))//3]
-                            _, met = visit(net, ranges, pack, db, seed+3000000+20*len(rows),
-                                           (3, 6, 9)[(i+j)%3], True)
-                            rows.append(dict(scene=name, snr=db, rmse=met))
+                            draw = seed+3000000+20*(len(rows)//(2 if joint else 1))
+                            budgets = (6, 9) if joint else ((3, 6, 9)[(i+j)%3],)
+                            for length in budgets:
+                                _, met = visit(net, ranges, pack, db, draw, length, True, joint=joint)
+                                rows.append(dict(scene=name, snr=db, prefix=length, rmse=met))
             score = float(np.mean([r['rmse'][::2] for r in rows]))
             write(out/f'validation_{step:05d}.json', dict(score=score, rows=rows))
             print('validation',step,score,flush=True)
@@ -151,5 +165,7 @@ if __name__ == '__main__':
     parser.add_argument('--root', type=Path, default=Path('.'))
     parser.add_argument('--ranges', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--joint', action='store_true',
+                        help='share one model across both repeated-root budgets and continuous SNR')
     args = parser.parse_args()
-    run(args.root, args.ranges, args.out)
+    run(args.root, args.ranges, args.out, joint=args.joint)

@@ -3,7 +3,6 @@ import math
 
 import numpy as np
 import torch
-from torch.nn import functional as F
 
 from .center_jscc import Page
 from .pair_frame import source_order
@@ -89,11 +88,20 @@ def pilot(template, seed, snr):
 @torch.no_grad()
 def received_scales(ranges, page, y, power, again=None):
     # Two independent observations of identical neural symbols have half the noise power.
+    physical = power
     if again is not None:
         y = (y+again)*.5
         power *= .5
-    logs = ranges.receiver(y, page.levels, page.lengths, power)[0]
+    logs = ranges.receiver(y, page.levels, page.lengths, power, channel_power=physical)[0]
     return page.scales(logs)
+
+
+def repeated_root_mask(page, joint):
+    # Each real child contributes three uses per axis to the joint root copy.
+    # For the repeat-only control each detail already consumes eight.
+    n = page.valid.sum(1)
+    length = 3*n if joint else 8+n
+    return torch.arange(12, device=n.device)[None, :] < length[:, None]
 
 
 def repeat_prefix(page, root, detail, k):
@@ -102,9 +110,7 @@ def repeat_prefix(page, root, detail, k):
         return root[..., :2*k], detail[..., :2*k]
     if k != 9:
         raise ValueError('unknown prefix')
-    # 12 + 3*8 equals 4*9. A partial page needs 9, 10 or 11 root symbols.
-    count = 8 + page.valid.sum(1)
-    used = torch.arange(12, device=root.device)[None, :] < count[:, None]
+    used = repeated_root_mask(page, False)
     return root * used.repeat_interleave(2, 1)[:, None], detail
 
 
@@ -117,10 +123,14 @@ def pack(page, streams, mode, k, repeat_range):
     if mode == 'repeat':
         a, b = repeat_prefix(page, root, detail, k)
         if k == 9:
-            count = 8 + page.valid.sum(1)
-            used = torch.arange(12, device=a.device)[None, :] < count[:, None]
+            used = repeated_root_mask(page, False)
             a = a.view(len(a), 3, 12, 2).transpose(1, 2)[used]
         fields.extend((a, b))
+    elif mode == 'joint' and repeat_range and k in (6, 9):
+        used = repeated_root_mask(page, True)
+        fields.extend((root.reshape(-1, 3, 12, 2).transpose(1, 2)[used], extra[..., :12]))
+        if k == 9:
+            fields.append(extra[..., 12:])
     elif mode == 'absolute' and k in (3, 6, 9):
         fields.append(extra[..., :2*k])
     elif mode != 'base' or k:
@@ -135,7 +145,16 @@ def send(page, streams, mode, k, repeat_range, seed, snr):
     sections = [x + noise(x, seed+i, snr) for i, x in enumerate(prefix)]
     if repeat_range:
         sections.append(fields[3]+noise(fields[3], seed+3, snr))
-    if k:
+    if mode == 'joint':
+        # Keep the same direct observations as the absolute-only control.
+        # The copied parent has independent noise. The small budget is the
+        # literal prefix of the large one on both sides of the channel.
+        sections.append(fields[4] + noise(fields[4], seed+5, snr))
+        eps = noise(streams[3], seed+4, snr)
+        sections.append(fields[5] + eps[..., :12].reshape(-1, 2))
+        if k == 9:
+            sections.append(fields[6] + eps[..., 12:].reshape(-1, 2))
+    elif k:
         z = torch.cat(fields[3+int(repeat_range):])
         # Generate at the longest length before slicing for coupled prefix diagnostics.
         eps = noise(streams[3], seed+4, snr)[..., :2*k].reshape(-1, 2)
@@ -145,7 +164,7 @@ def send(page, streams, mode, k, repeat_range, seed, snr):
     return torch.cat(sections)
 
 
-def receive(net, ranges, page, tables, y, power, mode, k, repeat_range):
+def receive(net, ranges, page, tables, y, power, mode, k, repeat_range, *, training_branches=False):
     """Receiver needs only the public layout, negotiated mode, shared weights, pilot and samples."""
     if y.ndim != 2 or y.shape[1] != 2 or not torch.isfinite(y).all():
         raise ValueError('invalid geometry waveform')
@@ -166,18 +185,22 @@ def receive(net, ranges, page, tables, y, power, mode, k, repeat_range):
     again = take(nr*15, nr, 30) if repeat_range else None
     scales = received_scales(ranges, page, r, power, again)
     copies = extra = None
+    def read_root_copy(joint):
+        used = repeated_root_mask(page, joint)
+        dup = y.new_zeros(nroot, 12, 3, 2)
+        n = int(used.sum())
+        dup[used] = take(n*3, n, 3, 2)
+        return dup.transpose(1, 2).reshape(nroot, 3, 24)
+
     if mode == 'repeat' and k in (3, 6, 9):
-        if k == 9:
-            count = 8+page.valid.sum(1)
-            used = torch.arange(12, device=y.device)[None, :] < count[:, None]
-            dup = y.new_zeros(nroot, 12, 3, 2)
-            n = int(count.sum())
-            dup[used] = take(n*3, n, 3, 2)
-            rr = dup.transpose(1, 2).reshape(nroot, 3, 24)
-        else:
-            rr = take(nroot*3*k, nroot, 3, 2*k)
+        rr = read_root_copy(False) if k == 9 else take(nroot*3*k, nroot, 3, 2*k)
         width = min(k, 8)
         copies = (rr, take(nd*3*width, nd, 3, 2*width))
+    elif mode == 'joint' and repeat_range and k in (6, 9):
+        copies = (read_root_copy(True), None)
+        extra = take(nc*18, nc, 3, 12)
+        if k == 9:
+            extra = torch.cat((extra, take(nc*9, nc, 3, 6)), dim=-1)
     elif mode == 'absolute' and k in (3, 6, 9):
         extra = take(nc*3*k, nc, 3, 2*k)
     elif mode != 'base' or k:
@@ -187,4 +210,10 @@ def receive(net, ranges, page, tables, y, power, mode, k, repeat_range):
     primary = net.primary(page, (root, detail), scales, tables, power, copies)
     if extra is None:
         return primary[0]
-    return net.combine(primary, extra, tables[2], power)[0]
+    combined, direct = net.combine(primary, extra, tables[2], power)
+    if training_branches:
+        # Preserve the original auxiliary objective on the first description
+        # alone, even when the fused prediction uses a repeated root.
+        first = primary[0] if copies is None else net.primary(page, (root, detail), scales, tables, power)[0]
+        return first, direct, combined
+    return combined
