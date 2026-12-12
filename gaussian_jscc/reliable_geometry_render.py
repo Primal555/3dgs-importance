@@ -17,21 +17,36 @@ from .geometry_rounds import detail_rounds, range_round
 from .geometry_rounds_render import load_lower, receivers, upper_pair
 from .lower_experiment import scene
 from .lower_jscc import supplement
-from .observation_reliability import decode_trust
+from .observation_reliability import candidate_rows, decode_trust
 from .observation_trust_experiment import load_trust
 from .range_experiment import write
+from .receiver_risk_experiment import ARMS,load_models
 from .scale_reliability_experiment import LOWER, PARENT
 from .tree_reliability import decode_tree
 from .tree_reliability_experiment import restored
 
 
 @torch.no_grad()
+def risk_bands(net,heads,wire,counts,extra,logs,power,local,tree,routers):
+    """Share the frozen receiver's four candidates across all matched interventions."""
+    outputs = {k:[] for k in ('context',*routers)}
+    for _,_,unit,x,c in candidate_rows(net,heads,wire,counts,extra,logs,power,local,tree):
+        for key,parts in outputs.items():
+            pred = c[:,0] if key=='context' else routers[key](x,c)[0]
+            parts.append(((2*pred.view(-1,3)-1)*unit).numpy())
+    return outputs
+
+
+@torch.no_grad()
 def run(root, parent, lower, out, db, seed, modes, *, noise_from_gains=False, context_dir=None,
-        new_pair=False):
+        new_pair=False, risk_dir=None):
     archive = root/'output/center_full_render_truck_20261212'
     upper = root/'output/center_screen_stages_20261212'
     name = f'render_{db:g}_{seed}_8_prior_gain3_prior_scale'
-    path = out/name
+    risk_modes = set(modes).intersection(ARMS)
+    if risk_modes and (risk_dir is None or not noise_from_gains or risk_modes!=set(modes)):
+        raise ValueError('use --risk-dir and --noise-from-gains for the matched risk experiment')
+    path = (risk_dir if risk_modes else out)/name
     path.mkdir(parents=True,exist_ok=True)
     context_dir = out if context_dir is None else context_dir
     # A new draw reuses only the archived checkpoint and layout fingerprints.
@@ -48,7 +63,7 @@ def run(root, parent, lower, out, db, seed, modes, *, noise_from_gains=False, co
     inputs.update(scale_context=digest(context_dir/'scale/best.pt'),
                   detail_context=digest(context_dir/'details/best.pt'))
     if noise_from_gains:
-        baseline = read(path/'pilot_context.json' if new_pair else context_dir/name/'context.json')
+        baseline = read(out/name/'pilot_context.json' if new_pair else context_dir/name/'context.json')
         if (any(baseline[k]!=v for k,v in inputs.items()) or baseline['fields']!=ref['fields']
                 or baseline['seed']!=seed or baseline['snr']!=db or baseline.get('noise_from_gains',False)):
             raise ValueError('unmatched receiver reference')
@@ -80,8 +95,15 @@ def run(root, parent, lower, out, db, seed, modes, *, noise_from_gains=False, co
     frozen = ranges,scale,third,load(parent/'scale/prior.pt')
     logs = scale_decode(frozen,wire,counts,fine,msg,power,context)
     variants = set(modes).intersection(('local','tree','trust','ranking'))
-    if variants:
+    if variants or risk_modes:
         priors = restored(out,context_dir)
+    if risk_modes:
+        previous = read(out/name/'context.json')
+        if (any(previous[k]!=v for k,v in inputs.items()) or previous['fields']!=costs
+                or not previous['noise_from_gains'] or abs(previous['rx_power']-power)>1.e-12):
+            raise ValueError('changed baseline for spatial loss')
+        routers = load_models(risk_dir,out,context_dir,modes)
+        trials = risk_bands(net,heads,wire,counts,extra,logs,power,details,priors['tree'],routers)
     for mode in modes:
         prefix = 'pilot_' if not noise_from_gains and (new_pair or variants) else ''
         dest = path/(prefix+mode+'.json')
@@ -89,7 +111,10 @@ def run(root, parent, lower, out, db, seed, modes, *, noise_from_gains=False, co
             raise FileExistsError(dest)
         print('decoding',db,seed,mode,flush=True)
         checkpoint = {}
-        if mode in ('trust','ranking'):
+        if mode in risk_modes:
+            bands = trials[mode]
+            checkpoint.update(tree_model=digest(out/'tree/tree.pt'),trust_model=digest(risk_dir/(mode+'.pt')))
+        elif mode in ('trust','ranking'):
             model = load_trust(out,mode)
             bands = decode_trust(net,heads,wire,counts,extra,logs,power,details,priors['tree'],model)['trust']
             checkpoint.update(tree_model=digest(out/'tree/tree.pt'),trust_model=digest(out/mode/'best.pt'))
@@ -98,7 +123,9 @@ def run(root, parent, lower, out, db, seed, modes, *, noise_from_gains=False, co
             checkpoint['tree_model'] = digest(out/'tree'/(mode+'.pt'))
         else:
             bands = resolve_details(net,heads,wire,counts,extra,logs,power,details,mode=mode)[mode]
-        quality = render(centers,bands=bands)
+        quality = render(centers,bands=bands,reference_bands=trials['context'] if risk_modes else None)
+        if risk_modes and abs(quality['correction']['baseline_rmse']-previous['world_rmse'])>1.e-5:
+            raise ValueError('local receiver does not match archived coordinates')
         if [r['view'] for r in ref['views']] != [r['view'] for r in quality['views']]:
             raise ValueError('test views differ')
         write(dest,dict(**inputs,**checkpoint,seed=seed,snr=db,noise_from_gains=noise_from_gains,rx_power=power,
@@ -114,15 +141,17 @@ if __name__ == '__main__':
     parser.add_argument('--lower',type=Path,default=LOWER)
     parser.add_argument('--out',type=Path,required=True)
     parser.add_argument('--context-dir',type=Path)
+    parser.add_argument('--risk-dir',type=Path)
     parser.add_argument('--noise-from-gains',action='store_true')
     parser.add_argument('--new-pair',action='store_true',help='Use a new draw with the same public layout')
     parser.add_argument('--snr',type=float,required=True)
     parser.add_argument('--seed',type=int,default=2211)
     parser.add_argument('--threads',type=int,default=4)
-    parser.add_argument('modes',nargs='+',choices=('context','context_median','tree','local','trust','ranking'))
+    parser.add_argument('modes',nargs='+',choices=('context','context_median','tree','local','trust','ranking',*ARMS))
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
     if args.new_pair and not args.noise_from_gains and 'context' not in args.modes:
         parser.error('generate the pilot context for each new noise draw first')
     run(args.root,args.parent,args.lower,args.out,args.snr,args.seed,args.modes,
-        noise_from_gains=args.noise_from_gains,context_dir=args.context_dir,new_pair=args.new_pair)
+        noise_from_gains=args.noise_from_gains,context_dir=args.context_dir,new_pair=args.new_pair,
+        risk_dir=args.risk_dir)
