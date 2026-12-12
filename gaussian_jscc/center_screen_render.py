@@ -109,18 +109,24 @@ def setup(root, archive, seed, views, *, snr=10., gain_rounds=1, gain_code=None,
         assert abs(paired.source_photo_psnr-old['source_photo_psnr']) < .0001
     print('source vs photo', paired.source_photo_psnr, round(time.monotonic()-start, 1), flush=True)
 
-    def render(centers, *, bands=details, world=bounds, reference_bands=None):
+    def render(centers, *, bands=details, world=bounds, reference_bands=None, fraction=None):
         if centers is None:  # Evaluator-only XYZ16 reference, with the same received attributes.
             unit, world = exact, frame
         else:
             unit = reconstruct(centers.numpy(), bands, counts)
+        if reference_bands is not None:
+            baseline = reconstruct(centers.numpy(), reference_bands, counts)
+        if fraction is not None:
+            if (reference_bands is None or fraction.shape != (len(unit),)
+                    or not np.all((fraction >= 0) & (fraction <= 1))):
+                raise ValueError('expected one valid fraction per received Gaussian')
+            unit = baseline + fraction[:, None]*(unit-baseline)
         message = received_scene(unit, world, received_gains, counts, tiers, attributes)
         decoded = decode_gaussians(message, model, power*.5)
         print('attributes decoded', round(time.monotonic()-start, 1), flush=True)
         quality = score(paired, decoded, unit, world, exact, frame)
         if reference_bands is not None:
             from .receiver_world_risk import correction_metrics
-            baseline = reconstruct(centers.numpy(),reference_bands,counts)
             target = exact*frame[3:]+frame[:3]
             quality['correction'] = correction_metrics(baseline*world[3:]+world[:3]-target,
                                                         unit*world[3:]+world[:3]-target)
