@@ -21,7 +21,7 @@ from .sibling_geometry_audit import source_symbols
 
 
 @torch.no_grad()
-def setup(root, archive, seed, views):
+def setup(root, archive, seed, views, *, snr=10., gain_rounds=1, gain_code=None, gain_prior=None):
     start = time.monotonic()
     net, ranges, head, info = original(root)
     raw, degree, geom, grid, q, model, rec, code = truck(root)
@@ -46,25 +46,45 @@ def setup(root, archive, seed, views):
     page = Section(sizes)
     batch = x, page, geom.span, geom.lower, count.float(), None
     draw = seed*64
-    power = pilot(x, draw, 10.)
+    power = pilot(x, draw, snr)
     frame = np.r_[geom.lower.numpy(), geom.span.numpy()]
     table = net.root.dictionary()
-    wave = world_signal(frame, net.root, table, draw+36, 10.)
+    wave = world_signal(frame, net.root, table, draw+36, snr)
     bounds = world_decode(wave, net.root, table, power)
     lower = detail_network()
     lower.load_state_dict(load(archive/'details/final.pt'))
-    wire = transmit_details(lower, ranges, analyze(exact, counts)[:8], counts, 10., draw+16)
+    wire = transmit_details(lower, ranges, analyze(exact, counts)[:8], counts, snr, draw+16)
     details = receive_details(lower, ranges, wire, counts, power)
-    g = lower[0].dictionary()
-    sig = gain_signal(gains, lower[0], g, draw+37, 10.)
-    received_gains = gain_decode(sig, lower[0], g, power)
-    attributes, slots = attribute_observations(clean, ids, len(q), tiers, seed, 10.)
-    fields = dict(pilot=32, lower=len(wire), frame=wave.numel()//2, gain=sig.numel()//2, attributes=slots)
-    base, _ = link(net, ranges, head, batch, 10., draw)
+    if gain_rounds not in (1, 2, 3):
+        raise ValueError('invalid gain message count')
+    if gain_code is None:
+        g = lower[0].dictionary()
+        sig = gain_signal(gains, lower[0], g, draw+37, snr)
+        for i in range(gain_rounds-1):
+            sig = sig + gain_signal(gains, lower[0], g, draw+33+i, snr)
+        decode_gain = gain_decode if gain_prior is None else gain_prior.receive
+        received_gains = decode_gain(sig/gain_rounds, lower[0], g, power/gain_rounds)
+        gain_uses = sig.numel()//2*gain_rounds
+    else:
+        if gain_prior is not None:
+            raise ValueError('gain prior requires original waveform')
+        sender, receiver, identity = gain_code
+        if identity != code:
+            raise ValueError('wrong frozen attribute codec for gain code')
+        sig = sender.send(torch.from_numpy(gains), snr, draw, gain_rounds)
+        received_gains = receiver.receive(sig, (len(counts), 3), power, gain_rounds).numpy()
+        gain_uses = len(sig)
+    attributes, slots = attribute_observations(clean, ids, len(q), tiers, seed, snr)
+    fields = dict(pilot=32, lower=len(wire), frame=wave.numel()//2, attributes=slots)
+    base, _ = link(net, ranges, head, batch, snr, draw)
     xyz = reconstruct(base.numpy(), details, counts)
     if any(v != old['fields'][k] for k,v in fields.items()):
         raise ValueError('fixed payload cost changed')
-    if seed == 2211 and (archive/'inputs_2211.npz').is_file():
+    if gain_uses != old['fields']['gain']*gain_rounds:
+        raise ValueError('unexpected gain payload length')
+    fields['gain'] = gain_uses
+    if (gain_code is None and gain_prior is None and gain_rounds == 1 and snr == 10. and seed == 2211
+            and (archive/'inputs_2211.npz').is_file()):
         with np.load(archive/'inputs_2211.npz') as ref:
             for key, actual in (('two_checked', xyz), ('world', bounds), ('attributes', attributes),
                                 ('gains', received_gains), ('counts', counts), ('tiers', tiers)):
@@ -77,7 +97,10 @@ def setup(root, archive, seed, views):
     print('source vs photo', paired.source_photo_psnr, round(time.monotonic()-start, 1), flush=True)
 
     def render(centers, *, bands=details, world=bounds):
-        unit = reconstruct(centers.numpy(), bands, counts)
+        if centers is None:  # Evaluator-only XYZ16 reference, with the same received attributes.
+            unit, world = exact, frame
+        else:
+            unit = reconstruct(centers.numpy(), bands, counts)
         message = received_scene(unit, world, received_gains, counts, tiers, attributes)
         decoded = decode_gaussians(message, model, power*.5)
         print('attributes decoded', round(time.monotonic()-start, 1), flush=True)
