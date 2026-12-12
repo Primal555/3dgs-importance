@@ -42,7 +42,7 @@ def range_runs(counts, level, n):
     return np.minimum(BUCKET, n-np.arange(0, n, BUCKET))
 
 
-def send_geometry(profile, bands, counts, seed, snr, repeat, *, paired_ids=None):
+def send_geometry(profile, bands, counts, seed, snr, repeat, *, paired_ids=None, range_encoder=None):
     wire = []
     ledger = dict(range=0, position=0, center_repeat=0)
     for level, values in enumerate(bands):
@@ -53,7 +53,11 @@ def send_geometry(profile, bands, counts, seed, snr, repeat, *, paired_ids=None)
             starts = np.cumsum(lengths)-lengths
             peaks = np.maximum.reduceat(abs(values), starts, axis=0) if len(starts) else np.empty((0, 3))
             logs = np.log2(np.maximum(1., peaks*65535))
-            ranges = observed(phase(logs/8.-1., RANGE_FREQ), base_seed+673, snr)
+            clean_ranges = (phase(logs/8.-1., RANGE_FREQ) if level < 3 or range_encoder is None
+                            else range_encoder(level, lengths, logs))
+            if clean_ranges.shape != (len(lengths), 3, len(RANGE_FREQ)) or clean_ranges.dtype != np.complex64:
+                raise ValueError('range payload length or IQ format mismatch')
+            ranges = observed(clean_ranges, base_seed+673, snr)
             wire.append(ranges.ravel())
             ledger['range'] += ranges.size
             bound = np.repeat(np.exp2(logs)/65535., lengths, axis=0)
@@ -75,7 +79,7 @@ def send_geometry(profile, bands, counts, seed, snr, repeat, *, paired_ids=None)
     return np.concatenate(wire), ledger
 
 
-def read_geometry(wire, start, profile, counts, repeat):
+def read_geometry(wire, start, profile, counts, repeat, *, range_decoder=None, pilot=None):
     bands = []
     offset = start
     for level, n in enumerate(band_rows(counts)):
@@ -84,8 +88,13 @@ def read_geometry(wire, start, profile, counts, repeat):
             lengths = range_runs(counts, level, n)
             end = offset + 3*len(lengths)*len(RANGE_FREQ)
             ranges = wire[offset:end].reshape(len(lengths), 3, len(RANGE_FREQ))
-            u = _fit_phase(ranges, RANGE_FREQ)
-            bound = np.repeat(np.exp2((u+1.)*8.)/65535., lengths, axis=0)
+            if level < 3 or range_decoder is None:
+                logs = (_fit_phase(ranges, RANGE_FREQ)+1.)*8.
+            else:
+                logs = range_decoder(level, lengths, ranges, pilot)
+                if logs.shape != (len(lengths), 3) or not np.isfinite(logs).all():
+                    raise ValueError('invalid received ranges')
+            bound = np.repeat(np.exp2(logs)/65535., lengths, axis=0)
             offset = end
         k = RATES[level]
         end = offset + 3*n*k

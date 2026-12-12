@@ -77,7 +77,7 @@ def teacher_tiers(teacher, count, identity, record):
 
 
 @torch.inference_mode()
-def source_symbols(raw, model, geometry, q, batch):
+def source_symbols(raw, model, geometry, q, batch, *, retained_only=False):
     features, _ = to_features(raw, geometry, model)
     padding = (-len(q)) % BLOCK
     features = F.pad(features, (0, 0, 0, padding)).reshape(-1, BLOCK, features.shape[-1])
@@ -91,7 +91,7 @@ def source_symbols(raw, model, geometry, q, batch):
             continue
         # The historical receiver's encoder caches y before the teacher selects the q0 rows.
         slots = torch.arange(len(tiers_b) * BLOCK).reshape(-1, BLOCK) + ib * BLOCK
-        y = model.semantic.encode(features_b, slots < len(q))
+        y = model.semantic.encode(features_b, tiers_b > 0 if retained_only else slots < len(q))
         unit = delivered_positions(features_b[..., :3], tiers_b, model.cfg)
         z, scale = model.encode(y, tiers_b, 10., first_block=ib, xyz=unit)
         zz = z.contiguous().numpy().view(np.complex64).reshape(len(y) * BLOCK, -1)

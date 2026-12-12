@@ -26,14 +26,15 @@ def gain_observations(codec, gains, seed, snr):
     return result
 
 
-def transmit(counts, schedules, tiers, received_attributes, gains, world_wave, xyz_wave, xyz_ledger, width, copies):
+def transmit(counts, schedules, tiers, received_attributes, gains, world_wave, xyz_wave, xyz_ledger, width, copies,
+             *, neural_ranges=False):
     """All arrays of samples here already have their paired, per-physical-section AWGN if appropriate."""
     if copies not in (1, 2) or np.any((counts < 1) | (counts > frame.BLOCK)):
         raise ValueError('invalid gain schedule or occupancy')
     if not len(counts):
         if len(tiers) or len(schedules) or len(received_attributes) or len(gains):
             raise ValueError('empty scene has payload')
-        head = frame.framing(counts, [], [], width, copies)
+        head = frame.framing(counts, [], [], width, copies, neural_ranges=neural_ranges)
         return head, dict(framing=len(head), world=0, range=0, position=0, center_repeat=0, gain=0, attributes=0)
     levels = maxima(counts, tiers)
     spans, sections = [], []
@@ -52,7 +53,7 @@ def transmit(counts, schedules, tiers, received_attributes, gains, world_wave, x
             gain_uses += side.size
             attr_uses += data.size
         spans.append(size)
-    head = frame.framing(counts, spans, schedules, width, copies)
+    head = frame.framing(counts, spans, schedules, width, copies, neural_ranges=neural_ranges)
     ledger = dict(framing=len(head), world=len(world_wave), **xyz_ledger, gain=gain_uses, attributes=attr_uses)
     wire = np.concatenate([head, world_wave, xyz_wave, gains[:, 0, :copies].ravel(),
                            received_attributes[:, :8].ravel(), *sections])
@@ -81,17 +82,24 @@ def gain_noise_from_repeats(reception):
     return (len(SYNC)*reception.power + energy)/(len(SYNC)+len(samples))
 
 
-def estimate_gains(codec, samples, levels, power):
+def estimate_gains(codec, samples, levels, power, *, separate=False):
     gain = np.ones((len(levels), 3), np.float32)
     for k in range(3):
         active = levels > k
-        gain[active, k] = np.exp2(codec.estimate(samples[active, k], k, power))
+        obs = samples[active, k]
+        if separate:
+            if obs.shape[1] != 2:
+                raise ValueError('separate gain estimates require two observations')
+            logs = .5*(codec.estimate(obs[:, :1], k, power) + codec.estimate(obs[:, 1:], k, power))
+        else:
+            logs = codec.estimate(obs, k, power)
+        gain[active, k] = np.exp2(logs)
     return gain
 
 
-def receive(wire, position_profile, gain_codec):
+def receive(wire, position_profile, gain_codec, *, range_decoder=None, separate_gains=False):
     """The only receiver inputs are the burst and two preinstalled, scene-independent models."""
-    counts, q, spans, valid, width, copies, offset = frame.parse_frame(wire)
+    counts, q, spans, valid, width, copies, offset = frame.parse_frame(wire, neural_ranges=range_decoder is not None)
     power = pilot_noise(wire)
     if not len(counts) and offset == len(wire):
         empty = np.empty((0,3),np.float32)
@@ -101,7 +109,8 @@ def receive(wire, position_profile, gain_codec):
     head = offset
     end = offset + analog.WORLD_COPIES*6*len(analog.WORLD_FREQ)
     bounds = analog.read_world(wire[offset:end])
-    unit, offset = analog.read_geometry(wire, end, position_profile, counts, repeat_level(width))
+    unit, offset = analog.read_geometry(wire, end, position_profile, counts, repeat_level(width),
+                                        range_decoder=range_decoder, pilot=power)
     if not np.isfinite(unit).all():
         raise ValueError('nonfinite received coordinates')
     xyz_uses = offset-head
@@ -135,7 +144,7 @@ def receive(wire, position_profile, gain_codec):
             offset, end = end, end + np.count_nonzero(points)*(hi-lo)
             attributes[rows, lo:hi][points] = wire[offset:end].reshape(-1, hi-lo)
             offset = end
-    gain = estimate_gains(gain_codec, samples, levels, power)
+    gain = estimate_gains(gain_codec, samples, levels, power, separate=separate_gains)
     scene = Received(counts, q, bounds, gain, unit, attributes, False, valid.count(False),
                      (head, xyz_uses, len(wire)-head-xyz_uses))
     return Reception(scene, valid, samples, power, copies)

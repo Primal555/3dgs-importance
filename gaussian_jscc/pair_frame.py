@@ -14,6 +14,9 @@ from .sibling_geometry import BLOCK
 CHUNK, TILE = 32, 8  # Live rows per spatial chunk; original nonempty blocks per integrity check.
 PAIRS = np.asarray([(1, 1), (2, 1), (2, 2), (3, 1), (3, 2), (3, 3)], np.uint8)
 BOOT = struct.Struct('<4sB3xI')
+RANGE_BOOT = struct.Struct('<4sBBBBI')
+# One pretrained triplet codec in slot 1, no enhancement observations.
+RANGE_MODE = (1, 0, 1)
 CHANNELS = (4, 8, 16)
 
 
@@ -160,10 +163,14 @@ def read_signal(wire, offset, nbytes, width, sequence):
     return raw[:-4], end
 
 
-def framing(counts, spans, schedules, width, copies):
+def framing(counts, spans, schedules, width, copies, *, neural_ranges=False):
     mode = 2*CHANNELS.index(width)+copies-1
     magic = b'PFR1' if len(counts) else b'PFE1'
-    boot = signal(checked(BOOT.pack(magic, mode, len(counts)), -2), 16)
+    if neural_ranges:
+        header = RANGE_BOOT.pack(b'PFR2' if len(counts) else b'PFE2', mode, *RANGE_MODE, len(counts))
+    else:
+        header = BOOT.pack(magic, mode, len(counts))
+    boot = signal(checked(header, -2), 16)
     if not len(counts):
         return np.concatenate((SYNC, boot))
     primary = (np.asarray(counts)-1).astype(np.uint8).tobytes() + np.asarray(spans, '<u4').tobytes()
@@ -171,12 +178,16 @@ def framing(counts, spans, schedules, width, copies):
     return np.concatenate([SYNC, boot, protected, *[signal(checked(s, i), width) for i, s in enumerate(schedules)]])
 
 
-def parse_frame(wire):
+def parse_frame(wire, *, neural_ranges=False):
     if (wire.ndim != 1 or wire.dtype != np.complex64 or len(wire) < len(SYNC)
             or not np.isfinite(wire).all() or np.vdot(SYNC, wire[:len(SYNC)]).real < .65*len(SYNC)):
         raise ValueError('invalid burst or synchronization')
     bootstrap, start = read_signal(wire, len(SYNC), BOOT.size, 16, -2)
     magic, mode, n = BOOT.unpack(bootstrap)
+    if neural_ranges:
+        if RANGE_BOOT.unpack(bootstrap)[2:5] != RANGE_MODE or magic not in (b'PFR2', b'PFE2'):
+            raise ValueError('range model or frame version mismatch')
+        magic = magic[:3] + b'1'
     if magic not in (b'PFR1',b'PFE1') or mode >= 2*len(CHANNELS):
         raise ValueError('unknown burst schedule')
     width, copies = CHANNELS[mode//2], 1+mode%2
