@@ -56,14 +56,29 @@ def lane_labels(n, rank):
     return np.repeat(PAIRS, lengths, axis=0).ravel()
 
 
-def arrange(q):
-    """Return sender indices, nonempty original blocks and one packed length schedule per tile."""
+def source_order(q):
+    """Order source points inside each block without constructing any side message."""
     q = np.asarray(q)
     if q.ndim != 1 or q.dtype.kind not in 'iu' or (q > 3).any() or (q < 0).any():
         raise ValueError('expected a q0..q3 tier vector')
     ids = np.flatnonzero(q)
     original, counts = np.unique(ids // BLOCK, return_counts=True)
     order = ids.copy()
+    for i, n in chunks(counts):
+        pairs = ids[i:i+2*(n//2)].reshape(-1, 2).copy()
+        labels = q[pairs]
+        swap = labels[:, 0] < labels[:, 1]
+        pairs[swap] = pairs[swap, ::-1]
+        high, low = q[pairs].astype(np.int64).T
+        kind = high * (high-1)//2 + low-1
+        order[i:i+2*len(pairs)] = pairs[np.argsort(kind, kind='stable')].ravel()
+    return order, original, counts
+
+
+def arrange(q):
+    """Return sender indices, nonempty original blocks and one packed length schedule per tile."""
+    q = np.asarray(q)
+    order, original, counts = source_order(q)
     schedules = []
     offset = 0
     for first in range(0, len(counts), TILE):
@@ -71,19 +86,15 @@ def arrange(q):
         bits = []
         for local, n in chunks(group):
             i = offset + local
-            pairs = ids[i:i+2*(n//2)].reshape(-1, 2).copy()
-            labels = q[pairs]
-            swap = labels[:, 0] < labels[:, 1]
-            pairs[swap] = pairs[swap, ::-1]
+            pairs = order[i:i+2*(n//2)].reshape(-1, 2)
             high, low = q[pairs].astype(np.int64).T
             kind = high * (high-1)//2 + low-1
-            order[i:i+2*len(pairs)] = pairs[np.argsort(kind, kind='stable')].ravel()
             width = rank_width(n)
             rank = rank_lanes(np.bincount(kind, minlength=6))
             if width:
                 bits.extend((rank >> j) & 1 for j in range(width-1, -1, -1))
             if n % 2:
-                tail = int(q[ids[i+n-1]])-1
+                tail = int(q[order[i+n-1]])-1
                 bits.extend((tail >> 1, tail & 1))
         schedules.append(np.packbits(np.asarray(bits, np.uint8)).tobytes())
         offset += int(group.sum())
