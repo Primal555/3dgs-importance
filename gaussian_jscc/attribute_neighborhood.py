@@ -107,7 +107,7 @@ def diagnostic_edge(q, ids, valid, focus, *, lower):
     return options & (options.long().cumsum(-1) == 1)
 
 
-def received_context(layers, states, q, graph, sigma, *, mode='full', focus=None):
+def received_context(layers, states, q, graph, sigma, *, mode='full', focus=None, prefix_trace=None):
     """One synchronous read per arrival. Replace the old correction only where a prefix arrived."""
     correction = torch.zeros_like(states[0])
     base_difference = None
@@ -132,4 +132,7 @@ def received_context(layers, states, q, graph, sigma, *, mode='full', focus=None
             current = current + base_difference
         arrived = (q >= level) | (valid & (donors >= level)).any(-1)
         correction = torch.where(arrived[..., None], current, correction)
+        if prefix_trace is not None:
+            # 只在接收端记录当层可见的结果。发送端模拟前缀时保持原路径。
+            prefix_trace.append((states[level-1] + correction, tiers, donors, graph, sigma))
     return states[-1] + correction

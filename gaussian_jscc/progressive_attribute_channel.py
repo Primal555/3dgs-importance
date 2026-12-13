@@ -337,7 +337,7 @@ class LayeredAttributeCodec(nn.Module):
         return signal, gains
 
     def receive(self, received, scales, q, xyz, snr, *, neighbor=True, noise_variance=None, wire_target=None,
-                wire_details=None, context_mode='full', context_focus=None):
+                wire_details=None, context_mode='full', context_focus=None, prefix_trace=None):
         validate_tiers(q, self.layer_config.layer_count)
         highest = int(q.max())
         if (received.shape != (*q.shape, self.prefix_widths[highest]) or
@@ -376,7 +376,7 @@ class LayeredAttributeCodec(nn.Module):
             graph = neighborhood(self.neighbor, xyz, q > 0)
             variance = 10**(-snr/10)/2 if noise_variance is None else noise_variance
             previous = received_context(self.attribute_context, states, q, graph, math.sqrt(variance),
-                                        mode=context_mode, focus=context_focus)
+                                        mode=context_mode, focus=context_focus, prefix_trace=prefix_trace)
         if neighbor and self.q1_receiver is not None:
             # Select by original block so batching a uniform and a mixed block cannot change either.
             ids = (q.amax(1) == 1).nonzero(as_tuple=True)[0]
