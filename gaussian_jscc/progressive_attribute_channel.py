@@ -268,7 +268,7 @@ class LayeredAttributeCodec(nn.Module):
             total.add_(self.advance(1, signal + sample, scales, previous, active, snr))
         return total / samples
 
-    def encode(self, y, q, snr, *, first_block=0, q2_proxy=None, xyz=None):
+    def encode(self, y, q, snr, *, first_block=0, q2_proxy=None, xyz=None, q2_adjust=None):
         """Encode a fixed delivery plan; each layer uses its actual donors.
 
         Progressive reception caps this plan at a layer boundary. It preserves
@@ -310,6 +310,9 @@ class LayeredAttributeCodec(nn.Module):
                 raw = self.encoders[j-1](pair.transform(inputs), snr, pair.high)
             else:
                 raw = self.encoders[j-1](inputs, snr)
+            if j == 2 and q2_adjust is not None:
+                # 新旧分量共用原来的符号槽、功率归一化和块尺度。
+                raw = q2_adjust(raw, y, estimate, q, graph, snr)
             power = self.symbol_power[j-1] if self.symbol_power is not None else None
             if power is not None:
                 raw = power.amplify(raw, donors)
