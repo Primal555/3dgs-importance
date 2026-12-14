@@ -50,7 +50,9 @@ def vector_optimizer(module, lr, feature_lr):
     ], weight_decay=0.)
 
 
-def update(model, scene, spec, packet_, module, optimizer=None):
+def update(model, scene, spec, packet_, module, optimizer=None, *, render_backward=None):
+    if render_backward is not None and optimizer is None:
+        raise ValueError('渲染梯度只用于训练')
     if optimizer is not None:
         optimizer.zero_grad(set_to_none=True)
     install(model, module)
@@ -70,7 +72,15 @@ def update(model, scene, spec, packet_, module, optimizer=None):
         if model.vector is not None:
             stats['vector'] = module.energy_report()
         if optimizer is not None:
-            loss.backward()
+            if render_backward is None:
+                loss.backward()
+            else:
+                xyz = torch.log1p(error.mean()/(span/65535.).square().sum().clamp_min(1.e-20))
+                stats.update(xyz_loss=xyz.item(), leaf_loss=stats['loss'])
+                value = render_backward(packet_, rx, xyz, stats)
+                if not torch.isfinite(value):
+                    raise FloatingPointError('渲染损失异常')
+                stats['loss'] = value.item()
             norms = [torch.nn.utils.clip_grad_norm_(g['params'], 1., error_if_nonfinite=True).item()
                      for g in optimizer.param_groups]
             stats['grad_norm'] = math.hypot(*norms)

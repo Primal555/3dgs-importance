@@ -47,11 +47,14 @@ def snapshot(path, source_hash, device, model=None):
         return 0, {'base': None}
     ck = load(path)
     version = ck['plan']['version']
-    if (version not in ('displacement_cooperation_v1', 'vector_displacement_v1')
+    if (version not in ('displacement_cooperation_v1', 'vector_displacement_v1', 'vector_render_v1')
             or ck['plan']['source_sha256'] != source_hash):
         raise ValueError('位移模型和坐标起点不一致')
-    arms = ({'vector': VectorDisplacement(model).to(device)} if version == 'vector_displacement_v1'
-            else make_arms(device))
+    if version == 'displacement_cooperation_v1':
+        arms = make_arms(device)
+    else:
+        names = ('relative', 'render') if version == 'vector_render_v1' else ('vector',)
+        arms = {name: VectorDisplacement(model).to(device) for name in names}
     for name, module in arms.items():
         module.load_state_dict(ck['arms'][name])
         module.eval().requires_grad_(False)

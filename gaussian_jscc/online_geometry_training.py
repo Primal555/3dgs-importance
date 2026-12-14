@@ -89,19 +89,24 @@ def deliver(model, attribute, scene, spec, batch):
     return p, rx, xyz, stats
 
 
+def backward_render(attribute, scene, spec, args, views, p, rx, xyz, stats):
+    camera_map, ref = views
+    objective = PerceptualImageObjective('mse_ssim', 1/3, rx.unit.device)
+    task = PerceptualMultiViewRenderTask([camera_map[n] for n in spec.views], ref, scene.degree,
+                                         scene.record['white_background'], objective)
+    image_loss, gradient = render_gradient(attribute, p, rx, args.attribute_batch, task)
+    # VJP through the exact same observation. No second send, optimizer step or fresh noise.
+    loss = image_loss+args.xyz_weight*xyz
+    torch.autograd.backward((loss, rx.unit), (None, gradient))
+    stats.update(image_loss=float(image_loss), image_mse=task.stats['image_mse'],
+                 ssim_loss=task.stats['image_ssim_loss'], xyz_image_grad=float(gradient.norm()))
+    return loss
+
+
 def train_pass(model, attribute, scene, stage, spec, args, views=None):
     p, rx, xyz, stats = deliver(model, attribute, scene, spec, args.attribute_batch)
     if stage == 'render':
-        camera_map, ref = views
-        objective = PerceptualImageObjective('mse_ssim', 1/3, rx.unit.device)
-        task = PerceptualMultiViewRenderTask([camera_map[n] for n in spec.views], ref, scene.degree,
-                                             scene.record['white_background'], objective)
-        image_loss, gradient = render_gradient(attribute, p, rx, args.attribute_batch, task)
-        # VJP through the exact same observation. No second send, optimizer step or fresh noise.
-        loss = image_loss+args.xyz_weight*xyz
-        torch.autograd.backward((loss, rx.unit), (None, gradient))
-        stats.update(image_loss=float(image_loss), image_mse=task.stats['image_mse'],
-                     ssim_loss=task.stats['image_ssim_loss'], xyz_image_grad=float(gradient.norm()))
+        loss = backward_render(attribute, scene, spec, args, views, p, rx, xyz, stats)
     else:
         loss = xyz
         if stage == 'codec':
