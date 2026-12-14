@@ -11,7 +11,8 @@ import torch
 
 from .data import Geometry
 from .displacement_cooperation import leaf_errors
-from .displacement_experiment import base_args, frozen_base, make_arms
+from .displacement_experiment import base_args, frozen_base, install, make_arms
+from .vector_displacement import VectorDisplacement
 from .modular_config import ModularCodecConfig
 from .online_geometry import tree_sizes, upper_batch
 from .online_geometry_scene import BLOCK, decoded_scene, packet, sources
@@ -41,14 +42,16 @@ def context_endpoint(path, records, device):
     return attr.to(device).eval().requires_grad_(False)
 
 
-def snapshot(path, source_hash, device):
+def snapshot(path, source_hash, device, model=None):
     if path is None:
         return 0, {'base': None}
     ck = load(path)
-    if (ck['plan']['version'] != 'displacement_cooperation_v1'
+    version = ck['plan']['version']
+    if (version not in ('displacement_cooperation_v1', 'vector_displacement_v1')
             or ck['plan']['source_sha256'] != source_hash):
         raise ValueError('位移模型和坐标起点不一致')
-    arms = make_arms(device)
+    arms = ({'vector': VectorDisplacement(model).to(device)} if version == 'vector_displacement_v1'
+            else make_arms(device))
     for name, module in arms.items():
         module.load_state_dict(ck['arms'][name])
         module.eval().requires_grad_(False)
@@ -172,7 +175,7 @@ def run(args):
     if args.context:
         attr = context_endpoint(args.context, records, device)
     source_hash = digest(args.source)
-    step, arms = snapshot(args.snapshot, source_hash, device)
+    step, arms = snapshot(args.snapshot, source_hash, device, model)
     archive = {(d['scene'], d['snr']): d for d in
                map(json.loads, (args.source.parent/'validation.jsonl').read_text().splitlines())
                if d['stage'] == 'render' and d['step'] == start}
@@ -198,13 +201,15 @@ def run(args):
                 row = dict(scene=scene.name, step=step, snr=db, trial=trial, points=len(p.points),
                            draw=spec.draw, layout=spec.layout, views=list(spec.views), arms={})
                 for name, adapter in arms.items():
-                    model.cooperation = adapter
+                    install(model, adapter)
                     rx = model(p.points, p.counts, scene.geom, p.gains, db, spec.draw)
                     fields = real_cost(p, rx)
                     if fields != parent['fields'] or len(p.points) != parent['points']:
                         raise ValueError('交付预算和保留点数必须与坐标组一致')
                     row.update(fields=fields, uses=sum(fields.values()))
                     entry = inspect(model, attr, p, scene, spec, config, measure, rx, args.diagnostics)
+                    if model.vector is not None:
+                        entry['vector'] = model.vector.energy_report()
                     row['arms'][name] = entry
                     del rx
                 if not args.context and step == trial == 0:

@@ -166,17 +166,25 @@ def detail_rounds(net, heads, values, counts, db, seed, profile, *, rounds=2, re
 
 
 def detail_waves(net, heads, values, counts, db, seed, profile, *, rounds=2, repeat=False,
-                 cooperation=None):
+                 cooperation=None, vector_extra=None):
     """The profile is shared per level. No source-dependent indices or feedback are needed."""
     widths = detail_widths(heads, profile, repeat)
     if rounds not in (1, 2) or not any(widths):
         raise ValueError('empty or unsupported displacement messages')
-    if cooperation is not None and (repeat or rounds != 2 or widths != (1,)*8):
+    if vector_extra is not None and cooperation is not None:
+        raise ValueError('两种位移编码不能叠加')
+    if (cooperation is not None or vector_extra is not None) and (repeat or rounds != 2 or widths != (1,)*8):
         raise ValueError('grouped details require the three-round unit-width profile')
     parts = [[] for _ in range(rounds)]
     leaves = []
     for j, k in enumerate(widths):
         if not k:
+            continue
+        if vector_extra is not None and j < 3:
+            # 使用原随机数张量的尺寸和种子。每个补充轮只取第一个 I/Q。
+            for r in range(2):
+                x = vector_extra[r][j]
+                parts[r].append((j, torch.nn.functional.pad(x, (0, 2*heads[j].width-2)), k))
             continue
         curve, value = net[j], values[j]
         sizes = lengths_for(counts, j, len(value)).to(curve.grid.device)

@@ -72,6 +72,7 @@ class OnlineGeometry(nn.Module):
         self.ranker = ObservationTrust()
         self.gate = SplitTrust()
         self.cooperation = None
+        self.vector = None
         # Independent installed models for scene bounds and block gains.
         self.frame_curve = IqCurve((3, 3, 3, 1, 1, 1), 1024)
         self.gain_curve = IqCurve((2,), 64)
@@ -152,7 +153,13 @@ class OnlineGeometry(nn.Module):
         return c[:, 0], c[:, 0]+gate*(proposal-c[:, 0]), gate
 
     def lower(self, wire, counts, extra, logs, power, span, support):
-        fields = list(messages(self.net, self.heads, wire, counts, extra))
+        net, heads = self.net, self.heads
+        if self.vector is not None:
+            net = [*self.vector.features, *list(net)[3:]]
+            heads = [*self.vector.embeddings, *list(heads)[3:]]
+        fields = list(messages(net, heads, wire, counts, extra))
+        if self.vector is not None:
+            fields[:3] = self.vector.receive(fields[:3], counts, logs[:3], power, span)
         if self.cooperation is not None:
             fields[:3] = self.cooperation.receive(fields[:3], counts, logs[:3], power)
         previews, scales = [], []
@@ -184,11 +191,15 @@ class OnlineGeometry(nn.Module):
         centers, high = self.upper(points, counts, geom, frame, power, db, seed)
         truth = [torch.as_tensor(t, device=frame.device, dtype=torch.float32)
                  for t in analyze(points, counts)[:8]]
-        wire = detail_wave(self.net, self.ranges, truth, counts, db, seed+16)
+        vector = None
+        if self.vector is not None:
+            vector = self.vector.transmit(truth[:3], counts, geom.span.to(frame), db)
+        wire = detail_wave(self.net, self.ranges, truth, counts, db, seed+16,
+                           vector_first=None if vector is None else vector[0])
         fine = supplement_wave(self.scale, truth, counts, 3, db, seed+40)
         msg = range_wave(self.third, truth, counts, db, seed+48)
         extra = detail_waves(self.net, self.heads, truth, counts, db, seed+100000000, (1,)*8,
-                             cooperation=self.cooperation)
+                             cooperation=self.cooperation, vector_extra=None if vector is None else vector[1:])
         fields.update(**high, lower=len(wire), range_refinement=len(fine), range_third=len(msg),
                       detail_round_2=len(extra[0]), detail_round_3=len(extra[1]))
         logs = self.scales(wire, counts, fine, msg, power)

@@ -58,7 +58,7 @@ def transmit_details(net, ranges, values, counts, snr, seed, *, sender_snr=None)
     return detail_wave(net, ranges, values, counts, snr, seed, sender_snr=sender_snr)
 
 
-def detail_wave(net, ranges, values, counts, snr, seed, *, sender_snr=None):
+def detail_wave(net, ranges, values, counts, snr, seed, *, sender_snr=None, vector_first=None):
     # Cached clean signals still use the transmitter's operating SNR.
     condition = snr if sender_snr is None else sender_snr
     fields = []
@@ -68,7 +68,7 @@ def detail_wave(net, ranges, values, counts, snr, seed, *, sender_snr=None):
         levels = torch.full_like(sizes, j)
         r = ranges.sender(logs, levels, sizes.float(), 10. if condition is None else condition)
         curve = net[j]
-        z = curve.encode(unit, curve.dictionary())
+        z = vector_first[j] if vector_first is not None and j < 3 else curve.encode(unit, curve.dictionary())
         fields.extend((r+noise(r, seed+2*j, snr), z+noise(z, seed+2*j+1, snr)))
     return torch.cat([f.reshape(-1,2) for f in fields])
 

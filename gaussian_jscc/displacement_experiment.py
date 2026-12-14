@@ -13,6 +13,7 @@ from .displacement_cooperation import DisplacementCooperation, leaf_errors
 from .online_geometry_bundle import restore
 from .online_geometry_scene import packet, sources
 from .online_geometry_training import append, digest, load, read, visit, write
+from .vector_displacement import VectorDisplacement
 
 
 def frozen_base(args, device):
@@ -37,10 +38,22 @@ def make_arms(device):
     return {'point': point, 'group': group}
 
 
+def install(model, module):
+    model.vector = module if isinstance(module, VectorDisplacement) else None
+    model.cooperation = None if model.vector is not None else module
+
+
+def vector_optimizer(module, lr, feature_lr):
+    return torch.optim.AdamW([
+        dict(params=[*module.sender.parameters(), *module.receiver.parameters()], lr=lr),
+        dict(params=[*module.features.parameters(), *module.embeddings.parameters()], lr=feature_lr)
+    ], weight_decay=0.)
+
+
 def update(model, scene, spec, packet_, module, optimizer=None):
     if optimizer is not None:
         optimizer.zero_grad(set_to_none=True)
-    model.cooperation = module
+    install(model, module)
     with torch.set_grad_enabled(optimizer is not None):
         rx = model(packet_.points, packet_.counts, scene.geom, packet_.gains, spec.snr, spec.draw)
         ref = rx.unit.new_tensor(packet_.points)
@@ -54,10 +67,13 @@ def update(model, scene, spec, packet_, module, optimizer=None):
         stats = dict(loss=loss.item(), leaf_rmse=local.mean().sqrt().item(),
                      world_rmse=error.mean().sqrt().item(), fields=rx.fields,
                      uses=sum(rx.fields.values()), estimated_snr=-10*math.log10(rx.power))
+        if model.vector is not None:
+            stats['vector'] = module.energy_report()
         if optimizer is not None:
             loss.backward()
-            stats['grad_norm'] = torch.nn.utils.clip_grad_norm_(
-                module.parameters(), 1., error_if_nonfinite=True).item()
+            norms = [torch.nn.utils.clip_grad_norm_(g['params'], 1., error_if_nonfinite=True).item()
+                     for g in optimizer.param_groups]
+            stats['grad_norm'] = math.hypot(*norms)
             for name in ('sender', 'receiver'):
                 params = getattr(module, name).parameters()
                 norm = sum(p.grad.square().sum() for p in params if p.grad is not None)
@@ -75,9 +91,9 @@ def paired(model, attr, scene, spec, config, arms, optimizers=None):
     stats = {name: update(model, scene, spec, p, module,
                           None if optimizers is None else optimizers[name])
              for name, module in arms.items()}
-    if any(r['fields'] != stats['point']['fields'] for r in stats.values()):
+    fields = next(iter(stats.values()))['fields']
+    if any(r['fields'] != fields for r in stats.values()):
         raise ValueError('各组实际复符号数不一致')
-    fields = stats['point']['fields']
     for row in stats.values():
         row.pop('fields')
     return dict(**asdict(spec), points=len(p.points), fields=fields, arms=stats)
@@ -85,10 +101,10 @@ def paired(model, attr, scene, spec, config, arms, optimizers=None):
 
 def check_identity(arms):
     # 同一冻结模型在 CUDA 上重复进行浮点归约，末几位也会波动。
-    for name in ('point', 'group'):
+    for name in arms.keys() - {'base'}:
         for key, reference in arms['base'].items():
             value = arms[name][key]
-            match = (reference == value if key in ('uses', 'estimated_snr') else
+            match = (reference == value if key in ('uses', 'estimated_snr', 'fields') else
                      math.isclose(reference, value, rel_tol=2.e-5, abs_tol=1.e-7))
             if not match:
                 raise ValueError(f'{name} 零修正与基线的 {key} 不匹配，{value} / {reference}')
@@ -145,8 +161,12 @@ def run(args):
     model, attr, records, config, start = frozen_base(args, device)
     scenes = list(sources(args.manifest, args.root, records))
     torch.manual_seed(config.seed)
-    arms = make_arms(device)
-    opts = {k: torch.optim.AdamW(m.parameters(), lr=args.lr, weight_decay=0.) for k, m in arms.items()}
+    if args.vector:
+        arms = {'vector': VectorDisplacement(model).to(device)}
+        opts = {'vector': vector_optimizer(arms['vector'], args.lr, args.feature_lr)}
+    else:
+        arms = make_arms(device)
+        opts = {k: torch.optim.AdamW(m.parameters(), lr=args.lr, weight_decay=0.) for k, m in arms.items()}
     plan = dict(version='displacement_cooperation_v1', source_sha256=digest(args.source),
                 attribute_id=attr.identity(), start_step=start, start_plan=vars(config),
                 steps=args.steps, lr=args.lr, render_every=args.render_every,
@@ -154,6 +174,10 @@ def run(args):
                 trainable='third description of levels 0..2, sender and receiver',
                 target='within-group displacement MSE in world units, log1p relative to XYZ16',
                 arms=['point', 'group'], costs='window uses exclude attributes, same public layout as parent')
+    if args.vector:
+        plan.update(version='vector_displacement_v1', arms=['vector'], feature_lr=args.feature_lr,
+                    trainable='levels 0..2, nonlinear features, joint 3-round encoder and decoder',
+                    normalization='one energy budget for all complex symbols per live group')
     if args.resume:
         begin = resume(args.out, plan, arms, opts)
     else:
@@ -200,12 +224,14 @@ def main():
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--steps', type=int, default=8000)
     parser.add_argument('--lr', type=float, default=2.e-4)
+    parser.add_argument('--vector', action='store_true', help='使用整组位移的三轮联合收发网络')
+    parser.add_argument('--feature-lr', type=float, default=1.e-5)
     parser.add_argument('--save-every', type=int, default=250)
     parser.add_argument('--validate-every', type=int, default=500)
     parser.add_argument('--render-every', type=int, default=2000, help='保存可独立渲染的阶段权重')
     args = parser.parse_args()
     if (min(args.steps, args.save_every, args.validate_every, args.render_every) < 1 or
-            args.steps > 1400000 or not math.isfinite(args.lr) or args.lr <= 0):
+            args.steps > 1400000 or any(not math.isfinite(v) or v <= 0 for v in (args.lr, args.feature_lr))):
         parser.error('训练步数或学习率无效')
     run(args)
 
