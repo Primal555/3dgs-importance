@@ -107,9 +107,11 @@ def diagnostic_edge(q, ids, valid, focus, *, lower):
     return options & (options.long().cumsum(-1) == 1)
 
 
-def received_context(layers, states, q, graph, sigma, *, mode='full', focus=None, prefix_trace=None):
+def received_context(layers, states, q, graph, sigma, *, mode='full', focus=None, prefix_trace=None,
+                     observations=None):
     """One synchronous read per arrival. Replace the old correction only where a prefix arrived."""
     correction = torch.zeros_like(states[0])
+    result = states[0]
     base_difference = None
     donor_q = gather(q, graph.ids)
     edge = None
@@ -131,8 +133,17 @@ def received_context(layers, states, q, graph, sigma, *, mode='full', focus=None
                 base_difference = layer.receiver(states[:1], tiers, graph, sigma) - current
             current = current + base_difference
         arrived = (q >= level) | (valid & (donors >= level)).any(-1)
-        correction = torch.where(arrived[..., None], current, correction)
+        if hasattr(layer, 'cooperation'):
+            # 做高档邻居消融时，选中边也必须从新增消息中消失。
+            usable = valid if mode != 'high_base' else valid & ~edge
+            visible = Neighborhood(graph.ids, usable, graph.position)
+            result = layer.cooperation.decode(result, states[level-1] + current, tiers,
+                                              visible, sigma, observations)
+            correction = result - states[level-1]
+        else:
+            correction = torch.where(arrived[..., None], current, correction)
+            result = states[level-1] + correction
         if prefix_trace is not None:
             # 只在接收端记录当层可见的结果。发送端模拟前缀时保持原路径。
-            prefix_trace.append((states[level-1] + correction, tiers, donors, graph, sigma))
-    return states[-1] + correction
+            prefix_trace.append((result, tiers, donors, graph, sigma))
+    return result

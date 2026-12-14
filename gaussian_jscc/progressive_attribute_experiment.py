@@ -52,6 +52,8 @@ def parser():
                    help='use covariance gradients and bounded native tile sorting for the attribute-context experiment')
     p.add_argument('--q2-sender-layout-from', metavar='Q1_CHECKPOINT',
                    help='fork a completed q1 context checkpoint; condition q2 sender messages on planned neighbor tiers')
+    p.add_argument('--cooperative-from', metavar='PREVIOUS_LAYER',
+                   help='从上一档渲染结束的权重开始，在当前增强段内训练邻居残差协同')
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--three-tier-scratch', action='store_true',
                    help='8/24/48 symbols with frozen prefixes and a completed private128 semantic checkpoint')
@@ -135,6 +137,9 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if args.cooperative_from and (args.q2_sender_layout_from or not args.attribute_context
+                                  or args.through_tier not in (2, 3)):
+        raise ValueError('残差协同需要属性邻域模型和单独的目标增强档位')
     if args.q2_sender_layout_from and (not args.attribute_context or args.through_tier != 2):
         raise ValueError('q2 sender layout requires --attribute-context and --through-tier 2')
     if args.stable_context_render and not args.attribute_context:
@@ -193,7 +198,8 @@ def prepare(args):
     validate_settings(args)
     cfg = LayerConfig(rates=THREE_RATES if three else EIGHT_RATES, hidden=args.hidden,
                       symbol_power=args.symbol_power, wire_repair=args.wire_repair, attribute_context=args.attribute_context,
-                      q2_sender_final_tiers=bool(args.q2_sender_layout_from))
+                      q2_sender_final_tiers=bool(args.q2_sender_layout_from),
+                      cooperative_through=args.through_tier if args.cooperative_from else 0)
     last_tier = 1 if args.q1_content_gate or args.q1_shape_supervision else args.through_tier or cfg.layer_count
     phases = schedule(args, last_tier)
     plan = dict(version=cfg.family, channel=cfg.to_dict(), schedule=phases,
@@ -205,7 +211,7 @@ def prepare(args):
                                'q1_content_gate', 'q1_shape_supervision', 'record_symbol_diagnostics',
                                'local_response_weight', 'symbol_power', 'wire_repair', 'through_tier',
                                'bootstrap_finite_steps', 'render_finite_steps', 'attribute_context', 'train_scenes',
-                               'stable_context_render', 'q2_sender_layout_from')},
+                               'stable_context_render', 'q2_sender_layout_from', 'cooperative_from')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -219,6 +225,13 @@ def prepare(args):
         plan['initialization'] = dict(q1_checkpoint=str(Path(args.q2_sender_layout_from).resolve()),
                                       inherited_steps=sum(p['steps'] for p in phases[:2]),
                                       sender='q2 relative planned tier on each live edge; values from the q1 prefix')
+    if args.cooperative_from:
+        plan['initialization'] = dict(checkpoint=str(Path(args.cooperative_from).resolve()),
+                                      inherited_steps=sum(p['steps'] for p in phases[:-2]),
+                                      train_tier=last_tier)
+        plan['cooperation'] = dict(sender='directed prefix residuals before shared power normalization',
+                                   receiver='retain lower prefix plus messages from received increments, pair and agreement',
+                                   route=False, first_layer=2, last_layer=last_tier)
     if args.attribute_context:
         plan['attribute_context'] = dict(groups=['geometry_opacity_40', 'dc_16', 'sh_72'],
             layouts='per scene and condition, add one mixed/retention update per four uniform updates',
@@ -320,7 +333,8 @@ def prepare(args):
         raise ValueError('channel output must be separate from the semantic checkpoint')
     semantic, saved = load_semantic_slot(source)
     old_plan = out/'plan.json'
-    source_plan = Path(args.q2_sender_layout_from).resolve().parent.parent/'plan.json' if args.q2_sender_layout_from else None
+    fork = args.q2_sender_layout_from or args.cooperative_from
+    source_plan = Path(fork).resolve().parent.parent/'plan.json' if fork else None
     if (args.resume and old_plan.is_file()) or source_plan is not None:
         inherited_plan = old_plan if args.resume else source_plan
         wire_cfg = json.loads(inherited_plan.read_text(encoding='utf8'))['semantic_slot']['config']
@@ -614,6 +628,38 @@ def fork_q1(model, checkpoint, plan):
     return saved
 
 
+def fork_cooperation(model, checkpoint, plan):
+    saved = torch.load(checkpoint, map_location='cpu', weights_only=True)
+    parent, progress = saved['plan'], saved['progress']
+    level = model.layer_config.cooperative_through
+    if level not in (2, 3):
+        raise ValueError('需要已配置的协同增强层')
+    old_channel = dict(plan['channel'])
+    if level == 2:
+        del old_channel['cooperative_through']
+    else:
+        old_channel['cooperative_through'] = 2
+    first = 2*(level-1)
+    previous = plan['schedule'][:first]
+    expected = (first-1, previous[-1]['steps'], sum(v['steps'] for v in previous))
+    keys = ('semantic_slot', 'selected_scenes', 'scene_records', 'settings', 'wire_repair',
+            'local_response', 'render_stability', 'attribute_context')
+    if (parent['channel'] != old_channel or saved['family'] != plan['version']
+            or parent['schedule'][:first] != previous
+            or any(parent.get(k) != plan.get(k) for k in keys)
+            or (progress['phase_index'], progress['phase_step'], progress['step']) != expected):
+        raise ValueError('协同训练需要同场景、同配置、上一档渲染结束的检查点')
+    stem = f'attribute_context.{level-1}.cooperation.'
+    extra = {k: v for k, v in model.state_dict().items() if k.startswith(stem)}
+    if not extra or set(extra) & set(saved['state']):
+        raise ValueError('新增协同层与上一档状态不匹配')
+    model.load_state_dict({**saved['state'], **extra}, strict=True)
+    saved['optimizer'] = None
+    saved['progress'] = dict(progress, phase_index=first, phase_step=0, frozen=None, evaluated=[])
+    print(f'Cooperation q{level} from step {expected[-1]}, inherited all original parameters', flush=True)
+    return saved
+
+
 def write_review(out):
     out = Path(out)
     rows = []
@@ -714,6 +760,9 @@ def run(args, max_updates, semantic, source, plan):
         if log.exists():
             lines = [line for line in log.read_text().splitlines() if json.loads(line)['step'] <= progress['step']]
             log.write_text(''.join(line+'\n' for line in lines), encoding='utf8')
+    elif args.cooperative_from:
+        saved = fork_cooperation(model, args.cooperative_from, plan)
+        progress = saved['progress']
     elif args.q2_sender_layout_from:
         saved = fork_q1(model, args.q2_sender_layout_from, plan)
         progress = saved['progress']
@@ -880,6 +929,11 @@ def run(args, max_updates, semantic, source, plan):
                      if args.stable_context_render and phase['phase'] == 'render' else float('inf'))
             norm = torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad],
                                                  limit, error_if_nonfinite=True)
+            if args.cooperative_from and mixed:
+                share = model.attribute_context[phase['stage']-1].cooperation
+                for part, module in [('tx', share.tx), ('rx', share.rx)]:
+                    values = [p.grad.detach().square().sum() for p in module.parameters() if p.grad is not None]
+                    metrics['cooperative_'+part+'_grad_norm'] = float(torch.stack(values).sum().sqrt()) if values else 0.
             if math.isfinite(limit):
                 metrics.update(grad_clipped=bool(norm > limit), grad_norm_limit=limit)
             optimizer.step()
@@ -921,7 +975,7 @@ def run(args, max_updates, semantic, source, plan):
             if phase['phase'] == 'bootstrap' and (step in plan.get('bootstrap_validation_steps', ()) or
                     (args.attribute_context and step == phase['steps'])):
                 label = 'joint' if joint else f'layer_{phase["stage"]:02d}'
-                early_layout = args.q2_sender_layout_from and step == min(plan['bootstrap_validation_steps'])
+                early_layout = (args.q2_sender_layout_from or args.cooperative_from) and step == min(plan['bootstrap_validation_steps'])
                 check_mixed = args.attribute_context and (step == phase['steps'] or early_layout)
                 validation(f'{label}_bootstrap_{step:05d}', list(results)+(['mixed'] if check_mixed else []),
                            phase['stage'] if check_mixed else None)

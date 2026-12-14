@@ -5,7 +5,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .attribute_residual_sharing import GROUPS, attention, zero_linear
+from .attribute_residual_sharing import GROUPS, ShareReceiver, ShareSender, attention, zero_linear
 from .pointnet_context import gather
 
 
@@ -74,6 +74,47 @@ class RefinedMessage(nn.Module):
         return (attention(logits)[..., None] * values).sum(2)
 
 
+class CooperativeIncrement(nn.Module):
+    """同一增强段内传递低档邻居的残差。仅使用当前前缀内的角色与接收观测。"""
+
+    def __init__(self, level, start, end):
+        super().__init__()
+        self.level = level
+        self.start, self.end = start, end
+        self.tx = ShareSender(end-start)
+        self.rx = ShareReceiver(end-start)
+        self.rx.refinements = agreement_readers(self.rx, 'agreement')
+
+    def roles(self, q):
+        # 0 为缺失点，1 为保持上一前缀的点，2 为本次收到增量的点。
+        return (q > 0).long() + (q >= self.level).long()
+
+    def encode(self, raw, y, estimate, q, graph, snr):
+        roles = self.roles(q)
+        if not (roles == 1).any():
+            return raw
+        return self.tx(raw, y, estimate, roles, graph, snr, residual=True)
+
+    def decode(self, prefix, candidate, q, graph, sigma, observations):
+        roles = self.roles(q)
+        if not (roles == 1).any():
+            return candidate
+        restored, received, scales = observations
+        active = (roles == 2)[..., None]
+        suffix = restored[..., self.start:self.end].masked_fill(~active, 0.)
+        repair = (suffix - received[..., self.start:self.end]).masked_fill(~active, 0.)
+        delta = (candidate-prefix).masked_fill(~active, 0.)
+        update = self.rx(prefix, suffix, scales[:, self.level-1], roles, graph, sigma,
+                         increment=delta, repair=repair)
+        return torch.where(active, candidate, prefix) + update
+
+
+def agreement_readers(rx, variant):
+    return nn.ModuleList(
+        RefinedMessage(variant, end-start, layer.value.in_features, layer.value.out_features)
+        for (start, end), layer in zip(GROUPS, rx.messages))
+
+
 class DemandRoute(nn.Module):
     """先在同一 A 可用的多个 B 间分工，再由原有的 B 汇总模块编码。"""
     def __init__(self, inputs, hidden):
@@ -102,9 +143,7 @@ def configure(model, reader, *, joint=False, route=False):
         raise ValueError('需要未改动的残差协同起点以及有效的收发配置')
     model.eval().requires_grad_(False)
     if reader != 'continued':
-        model.rx.refinements = nn.ModuleList(
-            RefinedMessage(reader, end-start, layer.value.in_features, layer.value.out_features)
-            for (start, end), layer in zip(GROUPS, model.rx.messages))
+        model.rx.refinements = agreement_readers(model.rx, reader)
     if route:
         model.tx.routes = nn.ModuleList(
             DemandRoute(layer.value.in_features, layer.value.out_features) for layer in model.tx.messages)

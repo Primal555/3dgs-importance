@@ -46,6 +46,7 @@ class LayerConfig:
     wire_repair: bool = False
     attribute_context: bool = False
     q2_sender_final_tiers: bool = False
+    cooperative_through: int = 0
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
@@ -62,6 +63,9 @@ class LayerConfig:
                 type(self.wire_repair) is not bool or
                 type(self.attribute_context) is not bool or
                 type(self.q2_sender_final_tiers) is not bool or (self.q2_sender_final_tiers and not self.attribute_context) or
+                type(self.cooperative_through) is not int or self.cooperative_through not in (0, 2, 3) or
+                (self.cooperative_through and (not self.attribute_context or not self.wire_repair or
+                                              self.q2_sender_final_tiers)) or
                 (self.attribute_context and (self.rates != THREE_RATES or self.pair_mode != 'none'
                  or self.symbol_power != 'none' or self.q2_proxy_samples or self.uniform_q1_receiver != 'none')) or
                 (self.wire_repair and (self.rates != THREE_RATES or self.symbol_power != 'none' or
@@ -92,6 +96,8 @@ class LayerConfig:
             del config['attribute_context']
         if not self.q2_sender_final_tiers:
             del config['q2_sender_final_tiers']
+        if not self.cooperative_through:
+            del config['cooperative_through']
         return config
 
     def receiver_config(self):
@@ -193,6 +199,11 @@ class LayeredAttributeCodec(nn.Module):
             with torch.random.fork_rng(devices=[]):
                 self.attribute_context = nn.ModuleList(AttributeContextLayer(planned_sender=c.q2_sender_final_tiers and j == 2)
                                                        for j, _ in enumerate(self.segment_widths, 1))
+                if c.cooperative_through:
+                    from .attribute_sharing_refinement import CooperativeIncrement
+                    for j in range(2, c.cooperative_through+1):
+                        self.attribute_context[j-1].cooperation = CooperativeIncrement(
+                            j, self.prefix_widths[j-1], self.prefix_widths[j])
         self.active_stage = None
         self.train_semantic = False
 
@@ -277,6 +288,8 @@ class LayeredAttributeCodec(nn.Module):
         """
         validate_tiers(q, self.layer_config.layer_count)
         active = q > 0
+        if self.layer_config.cooperative_through and q2_adjust is not None:
+            raise ValueError('共享增强段已在信道内编码')
         if y.shape != (*q.shape, self.cfg.latent_dim) or not torch.isfinite(y[active]).all():
             raise ValueError('invalid semantic latent')
         highest = int(q.max())
@@ -313,6 +326,8 @@ class LayeredAttributeCodec(nn.Module):
             if j == 2 and q2_adjust is not None:
                 # 新旧分量共用原来的符号槽、功率归一化和块尺度。
                 raw = q2_adjust(raw, y, estimate, q, graph, snr)
+            if 2 <= j <= self.layer_config.cooperative_through:
+                raw = self.attribute_context[j-1].cooperation.encode(raw, y, estimate, q, graph, snr)
             power = self.symbol_power[j-1] if self.symbol_power is not None else None
             if power is not None:
                 raw = power.amplify(raw, donors)
@@ -334,7 +349,12 @@ class LayeredAttributeCodec(nn.Module):
                     proxy = self.sender_advance(j, torch.cat(prefix, -1), torch.stack(scales, 1), previous, donors, snr)
                     if graph is not None:
                         states.append(proxy)
-                        proxy = received_context(self.attribute_context, states, q.clamp_max(j), graph, 0.)
+                        observations = None
+                        if 2 <= j <= self.layer_config.cooperative_through:
+                            clean = torch.cat(prefix, -1)
+                            observations = (clean, clean, torch.stack(scales, 1))
+                        proxy = received_context(self.attribute_context, states, q.clamp_max(j), graph, 0.,
+                                                 observations=observations)
         signal = torch.cat(segments, -1)
         gains = torch.stack(scales, 1)
         return signal, gains
@@ -379,7 +399,8 @@ class LayeredAttributeCodec(nn.Module):
             graph = neighborhood(self.neighbor, xyz, q > 0)
             variance = 10**(-snr/10)/2 if noise_variance is None else noise_variance
             previous = received_context(self.attribute_context, states, q, graph, math.sqrt(variance),
-                                        mode=context_mode, focus=context_focus, prefix_trace=prefix_trace)
+                                        mode=context_mode, focus=context_focus, prefix_trace=prefix_trace,
+                                        observations=(signal, received, scales))
         if neighbor and self.q1_receiver is not None:
             # Select by original block so batching a uniform and a mixed block cannot change either.
             ids = (q.amax(1) == 1).nonzero(as_tuple=True)[0]
