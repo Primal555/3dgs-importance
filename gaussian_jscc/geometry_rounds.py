@@ -165,17 +165,22 @@ def detail_rounds(net, heads, values, counts, db, seed, profile, *, rounds=2, re
     return detail_waves(net, heads, values, counts, db, seed, profile, rounds=rounds, repeat=repeat)
 
 
-def detail_waves(net, heads, values, counts, db, seed, profile, *, rounds=2, repeat=False):
+def detail_waves(net, heads, values, counts, db, seed, profile, *, rounds=2, repeat=False,
+                 cooperation=None):
     """The profile is shared per level. No source-dependent indices or feedback are needed."""
     widths = detail_widths(heads, profile, repeat)
     if rounds not in (1, 2) or not any(widths):
         raise ValueError('empty or unsupported displacement messages')
+    if cooperation is not None and (repeat or rounds != 2 or widths != (1,)*8):
+        raise ValueError('grouped details require the three-round unit-width profile')
     parts = [[] for _ in range(rounds)]
+    leaves = []
     for j, k in enumerate(widths):
         if not k:
             continue
         curve, value = net[j], values[j]
-        unit, _ = normalize(value, lengths_for(counts, j, len(value)).to(curve.grid.device))
+        sizes = lengths_for(counts, j, len(value)).to(curve.grid.device)
+        unit, logs = normalize(value, sizes)
         width = heads[j].width
         if repeat:
             obs = curve.encode(unit, curve.dictionary())[..., :2*width]
@@ -183,11 +188,22 @@ def detail_waves(net, heads, values, counts, db, seed, profile, *, rounds=2, rep
         else:
             t = curve.to_uniform(unit, curve.knots())
             parts_j = heads[j].encode(t, rounds, width).split(2*width, -1)
+        if cooperation is not None and j < 3:
+            leaves.append((unit, logs, sizes, parts_j[1][..., :2]))
         for r, z in enumerate(parts_j):
+            parts[r].append((j, z, k))
+    if cooperation is not None:
+        third = cooperation.transmit(leaves, counts, db)
+    messages = []
+    for r, entries in enumerate(parts):
+        blocks = []
+        for j, z, k in entries:
             # Common noise per physical I/Q slot for the repeat and the neural control.
             eps = noise(z, seed+8*r+j, db)
-            parts[r].append((z+eps)[..., :2*k].reshape(-1, 2))
-    return tuple(torch.cat(message) for message in parts)
+            sent = third[j] if cooperation is not None and j < 3 and r == 1 else z[..., :2*k]
+            blocks.append((sent + eps[..., :2*k]).reshape(-1, 2))
+        messages.append(torch.cat(blocks))
+    return tuple(messages)
 
 
 def unpack_rounds(messages, counts, widths):

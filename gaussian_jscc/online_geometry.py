@@ -71,6 +71,7 @@ class OnlineGeometry(nn.Module):
         self.scale_context = ScaleContext()
         self.ranker = ObservationTrust()
         self.gate = SplitTrust()
+        self.cooperation = None
         # Independent installed models for scene bounds and block gains.
         self.frame_curve = IqCurve((3, 3, 3, 1, 1, 1), 1024)
         self.gain_curve = IqCurve((2,), 64)
@@ -152,6 +153,8 @@ class OnlineGeometry(nn.Module):
 
     def lower(self, wire, counts, extra, logs, power, span, support):
         fields = list(messages(self.net, self.heads, wire, counts, extra))
+        if self.cooperation is not None:
+            fields[:3] = self.cooperation.receive(fields[:3], counts, logs[:3], power)
         previews, scales = [], []
         for j, sizes, obs, refs, values, prior in fields:
             previews.append(torch.cat([recompute(provisional, y, refs, values, prior, power)
@@ -184,7 +187,8 @@ class OnlineGeometry(nn.Module):
         wire = detail_wave(self.net, self.ranges, truth, counts, db, seed+16)
         fine = supplement_wave(self.scale, truth, counts, 3, db, seed+40)
         msg = range_wave(self.third, truth, counts, db, seed+48)
-        extra = detail_waves(self.net, self.heads, truth, counts, db, seed+100000000, (1,)*8)
+        extra = detail_waves(self.net, self.heads, truth, counts, db, seed+100000000, (1,)*8,
+                             cooperation=self.cooperation)
         fields.update(**high, lower=len(wire), range_refinement=len(fine), range_third=len(msg),
                       detail_round_2=len(extra[0]), detail_round_3=len(extra[1]))
         logs = self.scales(wire, counts, fine, msg, power)
