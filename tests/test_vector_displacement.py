@@ -58,7 +58,9 @@ def test_all_slots_change_and_noise_matches(sample):
         torch.nn.init.normal_(head.mix.weight, std=.08)
     values = inputs(p)
     first, second, third = codec.transmit(values[:3], p.counts, scene.geom.span, spec.snr)
-    ref_first, *ref_extra = VectorDisplacement(model).transmit(values[:3], p.counts, scene.geom.span, spec.snr)
+    original = VectorDisplacement(model)
+    ref_first, *ref_extra = original.transmit(values[:3], p.counts, scene.geom.span, spec.snr)
+    assert original.energy_report()['projection_rms'] == 0.
     args = model.net, model.ranges, values, p.counts, spec.snr, spec.draw
     base = detail_wave(*args)
     actual = detail_wave(*args, vector_first=first)

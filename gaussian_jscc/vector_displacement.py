@@ -41,7 +41,11 @@ class VectorMap(nn.Module):
         gain, offset = self.context(torch.cat((h, side), -1)).chunk(2, -1)
         value = self.mix(h)*(1+gain) + offset
         if self.transmit:
-            value = F.normalize(value, dim=1)*math.sqrt(value.shape[1]//2)
+            # 输入的各段已按每个复符号单位功率归一化。保留该组的实际总能量，
+            # 使恒等初始化时比例精确为 1，避免第二次归一化引入舍入误差。
+            energy = h.square().sum(1, keepdim=True)
+            actual = value.square().sum(1, keepdim=True)
+            value = value * (energy / actual.clamp_min(1.e-20)).sqrt()
         return value
 
 
