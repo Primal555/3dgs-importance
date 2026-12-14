@@ -124,7 +124,24 @@ def real_cost(p, rx):
     return fields
 
 
-def inspect(model, attr, p, scene, spec, config, measure, rx, diagnostics):
+def split_relative_errors(actual, corrected, counts):
+    """以完全纠正位移的坐标为参照，只替换第 1～3 层或第 4～8 层。"""
+    sizes, _ = tree_sizes(counts)
+    if actual.shape != corrected.shape or actual.shape != (int(sizes.sum()), 3):
+        raise ValueError('分层诊断的坐标和保留点数量不符')
+    # 各个 1、2、4、8 点小组内部的三层位移按点求和为零。
+    # 组内共有的误差只来自其余五层，corrected 已保留实收中心和场景范围。
+    owner = np.repeat(np.arange(len(sizes)), sizes)
+    slot = np.arange(len(owner)) - (sizes.cumsum() - sizes)[owner]
+    rows = torch.as_tensor(owner, device=actual.device)
+    idx = torch.as_tensor(8*owner+slot, device=actual.device)
+    error = actual-corrected
+    buf = error.new_zeros((8*len(sizes), 3)).index_copy(0, idx, error)
+    shared = (buf.view(-1, 8, 3).sum(1)/error.new_tensor(sizes)[:, None])[rows]
+    return {'correct_1_3': corrected + shared, 'correct_4_8': actual - shared}
+
+
+def inspect(model, attr, p, scene, spec, config, measure, rx, diagnostics, *, split_bands=False):
     xyz = rx.unit.new_tensor(p.points)
     span = scene.geom.span.to(xyz)
     origin = scene.geom.lower.to(xyz)
@@ -133,7 +150,7 @@ def inspect(model, attr, p, scene, spec, config, measure, rx, diagnostics):
     result = dict(full=measure(actual), leaf_rmse=float(leaf_errors(rx.unit, xyz, span, p.counts).mean().sqrt()),
                   world_rmse=float(err.square().mean().sqrt()), p99=float(err.quantile(.99)),
                   neighbors=neighbor_change(attr, p, rx, scene, xyz))
-    if diagnostics:
+    if diagnostics or split_bands:
         groups, _ = tree_sizes(p.counts)
         owner = torch.as_tensor(np.repeat(np.arange(len(groups))//32, groups), device=xyz.device)
         centers = upper_batch(p.points, p.counts, scene.geom)[0].reshape(-1, 3).to(xyz)
@@ -141,6 +158,12 @@ def inspect(model, attr, p, scene, spec, config, measure, rx, diagnostics):
         # 纠正相对位移时保留实收共享中心、场景边界、块增益和属性码字。
         unit = xyz+(hat-centers[:len(hat)])[owner]
         repaired = decoded_scene(attr, p, replace(rx, unit=unit), config.attribute_batch)
+        if split_bands:
+            for name, points in split_relative_errors(rx.unit, unit, p.counts).items():
+                result[name] = measure(decoded_scene(attr, p, replace(rx, unit=points), config.attribute_batch))
+            if not diagnostics:
+                result['relative'] = measure(repaired)
+                return result
         result.update(split_effects(actual, repaired, measure))
         exact = replace(rx, unit=xyz, frame=torch.cat((origin, span)))
         result['exact_xyz'] = measure(decoded_scene(attr, p, exact, config.attribute_batch))
@@ -186,6 +209,8 @@ def run(args):
                 costs='actual I/Q pairs, public tier order and lengths, substitutions are diagnostics only')
     if args.dense_centers:
         plan['center_grid_factor'] = 4
+    if args.split_bands:
+        plan['split_bands'] = 'oracle offsets 1-3, 4-8, 1-8 with received centers, frame and attribute signal'
     args.out.mkdir(parents=True, exist_ok=True)
     if (args.out/'plan.json').exists() and read(args.out/'plan.json') != plan:
         raise ValueError('评估配置发生变化')
@@ -211,7 +236,8 @@ def run(args):
                     if fields != parent['fields'] or len(p.points) != parent['points']:
                         raise ValueError('交付预算和保留点数必须与坐标组一致')
                     row.update(fields=fields, uses=sum(fields.values()))
-                    entry = inspect(model, attr, p, scene, spec, config, measure, rx, args.diagnostics)
+                    entry = inspect(model, attr, p, scene, spec, config, measure, rx, args.diagnostics,
+                                    split_bands=args.split_bands)
                     if model.vector is not None:
                         entry['vector'] = model.vector.energy_report()
                     row['arms'][name] = entry
@@ -233,6 +259,8 @@ if __name__ == '__main__':
     parser.add_argument('--snapshot', type=Path)
     parser.add_argument('--context', type=Path)
     parser.add_argument('--diagnostics', action='store_true')
+    parser.add_argument('--split-bands', action='store_true',
+                        help='同包分别纠正第 1～3 层、第 4～8 层和全部八层相对位移')
     parser.add_argument('--dense-centers', action='store_true',
                         help='仅将共享中心精修的接收端积分间距减至原来的四分之一')
     parser.add_argument('--trials', type=int, default=1, choices=range(1, 33))

@@ -7,7 +7,23 @@ import torch
 from gaussian_jscc.channel_spatial import ChannelSpatialDenoiser
 from gaussian_jscc.data import Geometry
 from gaussian_jscc.displacement_evaluation import (neighbor_change, presentation, real_cost,
-                                                   split_effects, verify_replay)
+                                                   split_effects, split_relative_errors, verify_replay)
+from gaussian_jscc.sibling_position_channel import analyze, synthesize
+
+
+def test_band_diagnostics_preserve_received_centers_and_incomplete_groups():
+    counts = np.array([1, 2, 3, 7, 8, 9, 27, 248, 256, 31, 213, 50, 256, 250, 153])
+    rng = np.random.default_rng(131)
+    x = rng.random((counts.sum(), 3))
+    y = x + rng.normal(0., .04, x.shape)
+    source, rx = analyze(x, counts), analyze(y, counts)
+    repaired = synthesize(source[:8]+rx[8:], counts)
+    parts = split_relative_errors(torch.from_numpy(y), torch.from_numpy(repaired), counts)
+    for name, expected in [('correct_1_3', source[:3]+rx[3:]),
+                           ('correct_4_8', rx[:3]+source[3:8]+rx[8:])]:
+        np.testing.assert_allclose(parts[name].numpy(), synthesize(expected, counts), atol=1e-12)
+    with pytest.raises(ValueError):
+        split_relative_errors(torch.from_numpy(y), torch.from_numpy(repaired[:-1]), counts)
 
 
 def test_geometry_does_not_move_padding_or_use_other_blocks():
