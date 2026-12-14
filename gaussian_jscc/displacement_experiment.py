@@ -83,6 +83,17 @@ def paired(model, attr, scene, spec, config, arms, optimizers=None):
     return dict(**asdict(spec), points=len(p.points), fields=fields, arms=stats)
 
 
+def check_identity(arms):
+    # 同一冻结模型在 CUDA 上重复进行浮点归约，末几位也会波动。
+    for name in ('point', 'group'):
+        for key, reference in arms['base'].items():
+            value = arms[name][key]
+            match = (reference == value if key in ('uses', 'estimated_snr') else
+                     math.isclose(reference, value, rel_tol=2.e-5, abs_tol=1.e-7))
+            if not match:
+                raise ValueError(f'{name} 零修正与基线的 {key} 不匹配，{value} / {reference}')
+
+
 @torch.no_grad()
 def validate(args, model, attr, scenes, config, arms, done):
     # 基线只在第 0 步写一次。所有步骤使用完全相同的验证窗口、布局和标准噪声。
@@ -93,9 +104,7 @@ def validate(args, model, attr, scenes, config, arms, done):
                 spec = visit(scene, 'codec', 0, config, (i*16+j*16//config.validation_windows, db))
                 row = paired(model, attr, scene, spec, config, variants)
                 if done == 0:
-                    a = row['arms']
-                    if a['base'] != a['group'] or a['base'] != a['point']:
-                        raise ValueError('启动时的零修正未能复现基线')
+                    check_identity(row['arms'])
                 append(args.out/'validation.jsonl', dict(step=done, **row))
     print('validation', done, flush=True)
 

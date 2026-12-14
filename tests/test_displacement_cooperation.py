@@ -117,3 +117,12 @@ def test_paired_window_log(monkeypatch):
     assert row['scene'] == 'truck' and row['points'] == len(p.points)
     assert row['arms']['point'] == row['arms']['base'] == row['arms']['group']
     assert sum(row['fields'].values()) == row['arms']['base']['uses']
+    row['arms']['point']['world_rmse'] += 3.e-8
+    training.check_identity(row['arms'])
+    row['arms']['point']['uses'] += 1
+    with pytest.raises(ValueError, match='uses'):
+        training.check_identity(row['arms'])
+    row['arms']['point']['uses'] -= 1
+    row['arms']['group']['leaf_rmse'] *= 1.01
+    with pytest.raises(ValueError, match='leaf_rmse'):
+        training.check_identity(row['arms'])
