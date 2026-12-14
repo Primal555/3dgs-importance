@@ -34,6 +34,7 @@ class Refinement(nn.Module):
         self.curve = IqCurve((3, 3, 3), intervals)
         self.precision = nn.Sequential(nn.Linear(3, 16), nn.SiLU(), nn.Linear(16, 1))
         self.joint = joint
+        self.dense_grid = False
         if joint:
             # Equivariant allocation. One power constraint for the entire triple, per prefix.
             self.allocator = nn.Sequential(nn.Linear(3, 24), nn.SiLU(), nn.Linear(24, 3))
@@ -58,9 +59,13 @@ class Refinement(nn.Module):
         if rx.power == 0.:
             return Estimate(rx.coarse, torch.zeros_like(rx.coarse), torch.ones_like(rx.coarse))
         # The likelihood uses the received span and pilot. No source knots, offsets or indices on the wire.
-        n = 4*(len(table)-1)
-        center = (rx.coarse.clamp(0., 1.)*n).round().long()
-        indices = center[..., None]+torch.arange(-64, 65, device=table.device)
+        # 先固定旧网格的两个端点，只在相邻候选之间增加积分采样。
+        factor = 4 if self.dense_grid else 1
+        base = 4*(len(table)-1)
+        n = base*factor
+        center = (rx.coarse.clamp(0., 1.)*base).round().long()*factor
+        radius = 64*factor
+        indices = center[..., None]+torch.arange(-radius, radius+1, device=table.device)
         grid = indices.clamp(0, n).float()/n
         width = observed.shape[-1]
         power = rx.power

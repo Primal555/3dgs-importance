@@ -170,8 +170,9 @@ def run(args):
     device = torch.device(args.device)
     if device.type != 'cuda':
         raise ValueError('全场景渲染需要 CUDA')
-    torch.cuda.set_per_process_memory_fraction(.22)
+    torch.cuda.set_per_process_memory_fraction(.14 if args.dense_centers else .22)
     model, attr, records, config, start = frozen_base(args, device)
+    model.fine.dense_grid = args.dense_centers
     if args.context:
         attr = context_endpoint(args.context, records, device)
     source_hash = digest(args.source)
@@ -183,14 +184,17 @@ def run(args):
                 snapshot_sha256=digest(args.snapshot) if args.snapshot else None, step=step,
                 context=bool(args.context), trials=args.trials, diagnostics=args.diagnostics,
                 costs='actual I/Q pairs, public tier order and lengths, substitutions are diagnostics only')
+    if args.dense_centers:
+        plan['center_grid_factor'] = 4
     args.out.mkdir(parents=True, exist_ok=True)
     if (args.out/'plan.json').exists() and read(args.out/'plan.json') != plan:
         raise ValueError('评估配置发生变化')
     write(args.out/'plan.json', plan)
+    snrs = sorted(config.validation_snr, reverse=True) if args.dense_centers else config.validation_snr
     for i, scene in enumerate(sources(args.manifest, args.root, records)):
         measure = reference_views(scene, presentation(scene, i, config, 0, 10.), device)
         for trial in range(args.trials):
-            for db in config.validation_snr:
+            for db in snrs:
                 path = args.out/f'{scene.name}_{trial}_{db:g}.json'
                 if path.is_file():
                     continue
@@ -212,7 +216,7 @@ def run(args):
                         entry['vector'] = model.vector.energy_report()
                     row['arms'][name] = entry
                     del rx
-                if not args.context and step == trial == 0:
+                if not args.context and not args.dense_centers and step == trial == 0:
                     verify_replay(row, parent)
                 write(path, row)
                 print(step, scene.name, db, trial,
@@ -229,5 +233,7 @@ if __name__ == '__main__':
     parser.add_argument('--snapshot', type=Path)
     parser.add_argument('--context', type=Path)
     parser.add_argument('--diagnostics', action='store_true')
+    parser.add_argument('--dense-centers', action='store_true',
+                        help='仅将共享中心精修的接收端积分间距减至原来的四分之一')
     parser.add_argument('--trials', type=int, default=1, choices=range(1, 33))
     run(parser.parse_args())

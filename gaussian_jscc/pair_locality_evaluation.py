@@ -122,6 +122,7 @@ def run(args):
     done = read(args.reference/'complete.json')
     if (reference['source_sha256'] != src or reference['snapshot_sha256'] != digest(args.snapshot)
             or reference['attribute_id'] != attr.identity() or not reference['context']
+            or reference.get('center_grid_factor', 1) != 1
             or not reference['diagnostics'] or done['step'] != step or done['arms'] != ['vector']
             or done['trials'] != reference['trials']):
         raise ValueError('需要同一坐标存档、属性模型及完整验证归档')

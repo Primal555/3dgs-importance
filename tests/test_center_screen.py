@@ -111,6 +111,36 @@ def test_prefix_power_paired_noise_and_blind_receiver(joint):
         receiver.decode(obs[:,:,:-1], receiver.curve.dictionary(), rx)
 
 
+@pytest.mark.parametrize('factor', [1, 4])
+@torch.no_grad()
+def test_center_quadrature_keeps_original_window_and_wave(factor):
+    torch.manual_seed(794)
+    model = Refinement(intervals=128)
+    table = model.curve.dictionary()
+    x = torch.tensor([[0., .282, 1.], [.371, .512, .997]])
+    span = torch.tensor([12., 2., 45.])
+    coarse = x + .00061
+    rx = Reception(coarse, coarse, coarse, span, .1)
+    signal = channel(model, x, span, 10., 123, 6, table)
+    assert not model.dense_grid
+    model.dense_grid = factor == 4
+    assert torch.equal(channel(model, x, span, 10., 123, 6, table), signal)
+    wave = signal.view(len(x), 3, 12)
+    pred = model.decode(wave, table, rx)
+    scale = model.precision(torch.tensor([0., .1, 12/18])).clamp(-8., 8.).exp()
+    for i in range(len(x)):
+        for j in range(3):
+            value = coarse[i, j]
+            mid = round(512*float(value.clamp(0, 1)))
+            lo, hi = max(mid-64, 0), min(mid+64, 512)
+            grid = torch.linspace(lo/512, hi/512, (hi-lo)*factor+1)
+            code = model.curve.encode(grid, table)[:, :12]
+            score = (code*wave[i, j]).sum(-1)*20 - .5*scale*((grid-value)*4096).square()
+            mass = score.softmax(0)
+            torch.testing.assert_close(pred.center[i, j], (mass*grid).sum())
+            torch.testing.assert_close(pred.peak[i, j], mass.max())
+
+
 @pytest.mark.parametrize('n', [1, 3, 4, 5, 8, 17])
 def test_neighbors_use_only_valid_children_and_external_pages(n):
     xyz, span = torch.rand(n, 3), torch.tensor([3., 5., 2.])
