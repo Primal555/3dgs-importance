@@ -80,7 +80,7 @@ def paired(model, attr, scene, spec, config, arms, optimizers=None):
     fields = stats['point']['fields']
     for row in stats.values():
         row.pop('fields')
-    return dict(scene=scene.name, **asdict(spec), points=len(p.points), fields=fields, arms=stats)
+    return dict(**asdict(spec), points=len(p.points), fields=fields, arms=stats)
 
 
 @torch.no_grad()

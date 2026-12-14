@@ -104,3 +104,16 @@ def test_match_and_train_both_sides(tmp_path):
     assert (tmp_path/'training.jsonl').read_bytes() == b'{}\n'
     for k, m in saved.items():
         assert update(model, scene, spec, p, m, new[k]) == update(model, scene, spec, p, arms[k], opts[k])
+
+
+def test_paired_window_log(monkeypatch):
+    from gaussian_jscc import displacement_experiment as training
+    from gaussian_jscc.online_geometry_training import Visit
+    model, p, scene, spec = sample()
+    v = Visit('truck', 0, len(p.counts), 30, spec.draw, spec.snr, ())
+    monkeypatch.setattr(training, 'packet', lambda *args, **kwargs: p)
+    row = training.paired(model, None, scene, v, SimpleNamespace(attribute_batch=8),
+                          dict(base=None, **make_arms('cpu')))
+    assert row['scene'] == 'truck' and row['points'] == len(p.points)
+    assert row['arms']['point'] == row['arms']['base'] == row['arms']['group']
+    assert sum(row['fields'].values()) == row['arms']['base']['uses']
