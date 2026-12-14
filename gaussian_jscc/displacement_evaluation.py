@@ -21,13 +21,17 @@ from .progressive_attribute_channel import LayerConfig, LayeredAttributeCodec, T
 from .semantic_attribute_codec import SemanticAttributeCodec
 
 
-def context_endpoint(path, records, device):
+def context_endpoint(path, records, device, *, through=3):
     state = load(path)
     p = state['plan']
     channel = LayerConfig(**p['channel'])
-    if (not channel.attribute_context or not channel.wire_repair or channel.rates != THREE_RATES or
-            p['settings']['snr'] != 10. or state['progress']['step'] != p['total_updates']):
-        raise ValueError('需要经过完整三档训练且启用码字和属性邻域恢复的检查点')
+    phases = [s for s in p['schedule'] if s['stage'] <= through]
+    if (through not in (2, 3) or not phases or phases[-1]['stage'] != through or
+            phases[-1]['phase'] != 'render' or not channel.attribute_context or
+            not channel.wire_repair or channel.rates != THREE_RATES or p['settings']['snr'] != 10. or
+            state['progress']['step'] != sum(s['steps'] for s in phases) or
+            (through == 3 and state['progress']['step'] != p['total_updates'])):
+        raise ValueError(f'需要完成 q{through} 渲染并启用码字和属性邻域恢复的检查点')
     for name, reference in records.items():
         scene = p['scene_records'][name]
         for key, value in reference.items():

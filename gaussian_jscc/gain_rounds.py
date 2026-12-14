@@ -33,7 +33,7 @@ class GainPrior(nn.Module):
         return self.receive_tensor(y, curve, table, power).cpu().numpy()
 
     def receive_tensor(self, y, curve, table, power):
-        if y.ndim != 3 or y.shape[1:] != (3, 4) or not torch.isfinite(y).all():
+        if y.ndim != 3 or y.shape[1] not in (2, 3) or y.shape[2] != 4 or not torch.isfinite(y).all():
             raise ValueError('invalid received gain symbols')
         if power == 0.:
             return gain_tensor(y, curve, table, power)
@@ -43,7 +43,9 @@ class GainPrior(nn.Module):
         # The Jacobian converts the fitted log-gain density into density per unit u.
         u = (torch.arange(1024, device=y.device)+.5)/1024.
         logs = u.logit()
-        prior = -.5*((logs-self.mean[:,None])/self.std[:,None]).square() - (u*(1-u)).log()
+        # 交付前缀时，收发双方只处理实际存在的段，不补发 q3 的增益。
+        n = y.shape[1]
+        prior = -.5*((logs-self.mean[:n, None])/self.std[:n, None]).square() - (u*(1-u)).log()
         ref = curve.encode(u, table)
         score = (y @ ref.T)*(2./power) + prior
         return (score.softmax(-1) @ logs).exp2()

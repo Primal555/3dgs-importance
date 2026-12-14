@@ -74,26 +74,29 @@ class Packet:
     attribute_uses: int
 
 
-def layout(scene, start, blocks, seed):
+def layout(scene, start, blocks, seed, *, highest=3):
+    if highest not in (2, 3):
+        raise ValueError('混档交付仅支持 q2 或 q3 为最高档')
     if start < 0 or blocks < 1 or start+blocks > scene.blocks:
         raise ValueError('window is outside this scene')
     sl = slice(start*BLOCK, (start+blocks)*BLOCK)
     grid = scene.grid[sl]
     positions = F.pad(torch.tensor(grid/65535., dtype=torch.float32), (0, 0, 0, -len(grid) % BLOCK))
     active = torch.arange(len(positions)).reshape(-1, BLOCK) < len(grid)
-    q = sample_layout(positions.reshape(-1, BLOCK, 3), active, 3, scene.geom.span,
+    q = sample_layout(positions.reshape(-1, BLOCK, 3), active, highest, scene.geom.span,
                       torch.Generator().manual_seed(seed))
     return sl, q
 
 
 @torch.no_grad()
-def packet(scene, attr, start, blocks, layout_seed, db, draw, batch, *, attributes, sender_order=None):
+def packet(scene, attr, start, blocks, layout_seed, db, draw, batch, *, attributes, sender_order=None,
+           highest=3):
     """Only the sender reads source attributes and source XYZ. Keep q0 out of the wire."""
-    sl, q = layout(scene, start, blocks, layout_seed)
+    sl, q = layout(scene, start, blocks, layout_seed, highest=highest)
     labels = q.flatten()[:len(scene.grid[sl])].numpy()
     ids, active, counts = source_order(labels)
-    if len(active) != blocks or not (q.amax(1) == 3).all():
-        raise ValueError('the public mixed layout must have one q3 donor per block')
+    if len(active) != blocks or not (q.amax(1) == highest).all():
+        raise ValueError('每个非空计算块都需要包含当前最高档')
     if sender_order is not None:
         check_order(sender_order, counts, labels[ids])
         ids = ids[sender_order]
