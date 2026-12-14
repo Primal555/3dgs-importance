@@ -12,6 +12,7 @@ from .center_link import noise
 from .center_screen_experiment import read
 from .data import Geometry, morton_order, read_ply, to_features, to_raw
 from .pair_frame import source_order
+from .pair_locality import check_order
 from .position_delivery import delivered_positions
 from .rendering import RenderReference
 from .sibling_geometry import BLOCK
@@ -86,13 +87,16 @@ def layout(scene, start, blocks, seed):
 
 
 @torch.no_grad()
-def packet(scene, attr, start, blocks, layout_seed, db, draw, batch, *, attributes):
+def packet(scene, attr, start, blocks, layout_seed, db, draw, batch, *, attributes, sender_order=None):
     """Only the sender reads source attributes and source XYZ. Keep q0 out of the wire."""
     sl, q = layout(scene, start, blocks, layout_seed)
     labels = q.flatten()[:len(scene.grid[sl])].numpy()
     ids, active, counts = source_order(labels)
     if len(active) != blocks or not (q.amax(1) == 3).all():
         raise ValueError('the public mixed layout must have one q3 donor per block')
+    if sender_order is not None:
+        check_order(sender_order, counts, labels[ids])
+        ids = ids[sender_order]
     device = attr.attr_mean.device
     attr.set_scene_geometry(scene.geom)
     waves, gains = [], []
@@ -116,7 +120,13 @@ def packet(scene, attr, start, blocks, layout_seed, db, draw, batch, *, attribut
         uses = len(wire)
         # The geometry streams occupy offsets 0..55 and separate high seed bands.
         received = torch.zeros_like(z)
-        received[mask] = (wire+noise(wire, draw+56, db)).flatten()
+        eps = noise(wire, draw+56, db)
+        if sender_order is not None:
+            # 配对评估时让同一个高斯经历同一份属性噪声。接收端只看到重排后上链的行。
+            original = torch.zeros_like(z)
+            original[mask] = eps.flatten()
+            eps = original[torch.as_tensor(sender_order, device=device)][mask].reshape(-1, 2)
+        received[mask] = (wire+eps).flatten()
     return Packet(scene.grid[sl][ids]/65535., counts, torch.cat(gains), tiers, received, uses)
 
 
