@@ -132,7 +132,9 @@ def weights(models):
 
 
 def restore(models, state):
-    for name in ARMS[1:]:
+    if set(state) != set(models) - {'hold'}:
+        raise ValueError('实验分组与存档不一致')
+    for name in state:
         model = models[name]
         delta = state[name]
         if set(delta) != {k for k in model.state_dict() if k.startswith(('tx.', 'rx.'))}:
@@ -141,6 +143,8 @@ def restore(models, state):
 
 
 def train(models, scenes, settings, scales, parent, plan, out, resume):
+    arms = tuple(k for k in models if k != 'hold')
+    draw_offset = plan.get('training_draw_offset', 0)
     path = out/'checkpoints/latest.pt'
     log = out/'loss.jsonl'
     frozen = {n: frozen_digest(m) for n, m in models.items()}
@@ -165,11 +169,11 @@ def train(models, scenes, settings, scales, parent, plan, out, resume):
             offset += steps
             continue
         opts = {arm: torch.optim.Adam([p for p in models[arm].parameters() if p.requires_grad], lr=phase['lr'])
-                for arm in ARMS[1:]}
+                for arm in arms}
         if start:
             for arm in opts:
                 opts[arm].load_state_dict(saved['opts'][arm])
-        cycles = [RefinementViewCycle(s.record['train_view_names'], settings.seed+offset, s.name, 2)
+        cycles = [RefinementViewCycle(s.record['train_view_names'], settings.seed+offset+draw_offset, s.name, 2)
                   for s in scenes]
         print('start', name, start, steps, flush=True)
         for local in range(steps):
@@ -180,10 +184,10 @@ def train(models, scenes, settings, scales, parent, plan, out, resume):
             scene = scenes[index]
             cameras = [scene.cameras[i] for i in view_ids]
             step = offset+local+1
-            seed = 1900000+settings.seed+step
+            seed = 1900000+settings.seed+step+draw_offset
             began = time.monotonic()
             work = prepare_work(models['hold'], scene, name, visit, pattern, seed,
-                                settings.seed+index*1009+2*100003)
+                                settings.seed+index*1009+2*100003+draw_offset)
             record = dict(step=step, phase=name, phase_step=local+1, scene=scene.name, clean=clean,
                           pattern=pattern%4, seed=seed, views=[str(c.image_name) for c in cameras])
             for arm, optimizer in opts.items():
@@ -191,8 +195,9 @@ def train(models, scenes, settings, scales, parent, plan, out, resume):
                 optimizer.zero_grad(set_to_none=True)
                 row = update(model, scene, work, name, cameras, clean, seed, scales, settings)
                 for key in ('tx', 'rx'):
-                    params = getattr(model, key).parameters()
-                    row[key+'_grad'] = float(torch.nn.utils.clip_grad_norm_(params, float('inf'), error_if_nonfinite=True))
+                    params = [p for p in getattr(model, key).parameters() if p.requires_grad]
+                    row[key+'_grad'] = (float(torch.nn.utils.clip_grad_norm_(params, float('inf'), error_if_nonfinite=True))
+                                        if params else 0.)
                 norm = torch.nn.utils.clip_grad_norm_(model.parameters(),
                     parent['render_stability']['render_parameter_grad_limit'], error_if_nonfinite=True)
                 record[arm] = dict(row, grad_norm=float(norm))
@@ -202,7 +207,7 @@ def train(models, scenes, settings, scales, parent, plan, out, resume):
             append_json(log, record)
             last = local+1 == steps
             if local == 0 or (local+1) % (60 if name == 'bootstrap' else 3) == 0 or last:
-                print(step, name, scene.name, 'control/residual',
+                print(step, name, scene.name, '/'.join(arms),
                       *(round(record[n]['loss'], 8) for n in opts), round(record['seconds'], 2), flush=True)
             if local == 0 or (local+1) % (300 if name == 'bootstrap' else 12) == 0 or last:
                 state = dict(plan=plan, step=step, weights=weights(models), log_bytes=log.stat().st_size,

@@ -34,12 +34,17 @@ class Messages(nn.Module):
         self.value = nn.Linear(width, hidden)
         self.position = nn.Sequential(nn.Linear(5, hidden), nn.SiLU(), nn.Linear(hidden, 1))
 
-    def forward(self, features, graph, valid):
+    def logits(self, features, graph, valid):
         query, key = self.query(features), self.key(features)
         logits = (query[:, :, None] * gather(key, graph.ids)).sum(-1) / math.sqrt(query.shape[-1])
-        logits = (logits + self.position(graph.position).squeeze(-1)).masked_fill(~valid, -torch.inf)
+        return (logits + self.position(graph.position).squeeze(-1)).masked_fill(~valid, -torch.inf)
+
+    def forward(self, features, graph, valid, route=None):
+        logits = self.logits(features, graph, valid)
         values = self.value(features)
         if self.reverse:
+            if route is not None:
+                logits = logits + route(features, graph, valid)
             # 原块内每行 topk 的索引唯一。转置后保留所有入边，不做第二次近邻截断。
             matrix = logits.new_full((*features.shape[:2], features.shape[1]), -torch.inf)
             matrix.scatter_(-1, graph.ids, logits)
@@ -67,9 +72,10 @@ class ShareSender(nn.Module):
         known = (q == 2) | ((q == 1) & residual)
         missing = (y - estimate).masked_fill(~known[..., None], 0.)
         parts = []
-        for layer, (start, end) in zip(self.messages, GROUPS):
+        for i, (layer, (start, end)) in enumerate(zip(self.messages, GROUPS)):
             features = torch.cat((estimate[..., start:end], missing[..., start:end]), -1)
-            parts.append(layer(features, graph, valid))
+            route = self.routes[i] if hasattr(self, 'routes') else None
+            parts.append(layer(features, graph, valid, route))
         count = torch.zeros_like(q).scatter_add(1, graph.ids.flatten(1), valid.long().flatten(1))
         delta = self.update(torch.cat((raw, torch.log1p(count.to(raw))[..., None], *parts), -1))
         return raw + delta.masked_fill((count == 0)[..., None], 0.)
@@ -86,15 +92,19 @@ class ShareReceiver(nn.Module):
             self.outputs.append(nn.Sequential(nn.Linear(width+hidden+1, 48), nn.SiLU(),
                                               zero_linear(48, width)))
 
-    def forward(self, prefix, suffix, gain, q, graph, sigma):
+    def forward(self, prefix, suffix, gain, q, graph, sigma, *, increment=None, repair=None):
         valid = recipient_edges(q, graph)
         noise = prefix.new_full((*q.shape, 1), sigma)
         scale = gain[:, None, None].expand_as(noise).log2().masked_fill((q != 2)[..., None], 0.)
         corrections = []
-        for block, head, (start, end) in zip(self.messages, self.outputs, GROUPS):
+        for i, (block, head, (start, end)) in enumerate(zip(self.messages, self.outputs, GROUPS)):
             own = prefix[..., start:end]
             signals = torch.cat((own, suffix, scale, noise), -1)
-            message = block(signals, graph, valid)
+            if hasattr(self, 'refinements'):
+                message = self.refinements[i](block, signals, graph, valid,
+                                              increment[..., start:end], repair, noise)
+            else:
+                message = block(signals, graph, valid)
             corrections.append(head(torch.cat((own, message, noise), -1)))
         return torch.cat(corrections, -1).masked_fill(~valid.any(-1)[..., None], 0.)
 
@@ -138,5 +148,11 @@ class SharingCodec(LayeredAttributeCodec):
         if self.arm == 'hold':
             return held, core
         suffix = details['restored'][..., self.prefix_widths[1]:]
-        correction = self.rx(prefix, suffix, scales[:, 1], q, graph, sigma)
+        evidence = {}
+        if hasattr(self.rx, 'refinements'):
+            # B 的两次解码均来自收到的同一份码包。q1 点不可读取未发送的后缀。
+            absent = (q != 2)[..., None]
+            evidence['increment'] = (trace[1][0] - prefix).masked_fill(absent, 0.)
+            evidence['repair'] = (suffix - received[..., self.prefix_widths[1]:]).masked_fill(absent, 0.)
+        correction = self.rx(prefix, suffix, scales[:, 1], q, graph, sigma, **evidence)
         return held + correction, core

@@ -113,7 +113,9 @@ def summarize(out, specs, settings):
 
 
 @torch.no_grad()
-def evaluate(models, scene, settings, out, validation=False):
+def evaluate(models, scene, settings, out, validation=False, *, validation_trials=1, reuse_hold=None):
+    if next(iter(models)) != 'hold':
+        raise ValueError('局部干预需要先解码原始保留组')
     for model in models.values():
         model.eval().set_scene_geometry(scene.geometry)
     root = out/scene.name
@@ -124,7 +126,7 @@ def evaluate(models, scene, settings, out, validation=False):
     photos = [cam.original_image[:3].cpu() for cam in views.test_cameras]
     layouts, a, b = pair_layouts(models['hold'], scene)
     cached = cache_scene(models['hold'], scene)['batches']
-    trials = 1 if validation else settings.trials
+    trials = validation_trials if validation else settings.trials
     scope = 'validation' if validation else 'test'
     for layout in (PRIMARY,) if validation else LAYOUTS:
         tiers = layouts[layout]
@@ -137,6 +139,10 @@ def evaluate(models, scene, settings, out, validation=False):
             seed = 702100+i if validation else settings.seed+1000+(0 if clean else i)
             target = root/layout/(tag+'.json')
             if target.exists():
+                old = read(target)
+                if (old['scope'] != scope or old['seed'] != seed or old['tier_sha256'] != digest
+                        or set(old['arms']) != set(models)):
+                    raise ValueError('已有评估记录与当前实验不匹配')
                 continue
             rows = {}
             for arm, model in models.items():
@@ -158,8 +164,8 @@ def evaluate(models, scene, settings, out, validation=False):
             del held
             json_write(target, dict(scope=scope, seed=seed, tier_sha256=digest, pairs=int(a.sum()),
                                     tiers=torch.bincount(table, minlength=3).tolist(), arms=rows))
-            print(scope, scene.name, layout, tag, 'hold/control/residual photo',
-                  *(round(rows[h]['metrics']['photo_psnr'], 5) for h in ARMS), flush=True)
+            print(scope, scene.name, layout, tag, '/'.join(models), 'photo',
+                  *(round(rows[h]['metrics']['photo_psnr'], 5) for h in models), flush=True)
     if validation:
         return
     # 换档诊断保留可靠侧信息。主布局另用原有数字参照链路核对实际交付。
@@ -169,6 +175,20 @@ def evaluate(models, scene, settings, out, validation=False):
             folder = root/'delivery'/arm/str(i)
             folder.mkdir(exist_ok=True, parents=True)
             if (folder/'result.json').exists():
+                continue
+            if arm == 'hold' and reuse_hold is not None:
+                # 固定底座已实际交付。只有分档、种子、模型、账本和重算画质都相同才复用实测。
+                old_root = reuse_hold/'evaluation'/scene.name
+                source = read(old_root/PRIMARY/f'awgn_{i}.json')
+                ref, now = source['arms'][arm], trial['arms'][arm]
+                old_path = old_root/'delivery'/arm/str(i)/'result.json'
+                result = read(old_path)
+                if (source['seed'] != trial['seed'] or source['tier_sha256'] != trial['tier_sha256']
+                        or any(ref[k] != now[k] for k in ('codec_id', 'accounting', 'packet'))
+                        or any(abs(ref['metrics'][k]-now['metrics'][k]) > .005 for k in KEYS[:2])
+                        or result['total_channel_uses'] != now['accounting']['total_channel_uses']):
+                    raise RuntimeError('保留组与历史实测不匹配')
+                json_write(folder/'result.json', dict(result, reused_from=str(old_path)))
                 continue
             with TemporaryDirectory(dir=folder) as tmp:
                 tx, rx = Path(tmp)/'sender', Path(tmp)/'receiver'
