@@ -14,6 +14,7 @@ from .data import Geometry, morton_order, read_ply, to_features, to_raw
 from .pair_frame import source_order
 from .pair_locality import check_order
 from .position_delivery import delivered_positions
+from .progressive_attribute_channel import THREE_RATES
 from .rendering import RenderReference
 from .sibling_geometry import BLOCK
 from .sibling_geometry_audit import cameras
@@ -28,6 +29,7 @@ class Source:
     degree: int
     record: dict
     source: Path
+    order: np.ndarray | None = None  # Morton index -> original PLY row, sender only
 
     @property
     def blocks(self):
@@ -61,7 +63,7 @@ def sources(manifest, root, records):
         geom = Geometry.fit(raw[:, :3], 16)
         grid = geom.quantize(raw[:, :3]).numpy()
         order = morton_order(grid)
-        yield Source(name, raw[order], grid[order], geom, degree, record, root/entry['source'])
+        yield Source(name, raw[order], grid[order], geom, degree, record, root/entry['source'], order)
 
 
 @dataclass
@@ -72,6 +74,10 @@ class Packet:
     tiers: torch.Tensor
     received: torch.Tensor | None
     attribute_uses: int
+
+    def gain_counts(self):
+        """The public positive tier sequence determines which increments have donors."""
+        return np.maximum.reduceat(self.tiers.cpu().numpy(), np.r_[0, self.counts.cumsum()[:-1]])
 
 
 def layout(scene, start, blocks, seed, *, highest=3):
@@ -86,6 +92,16 @@ def layout(scene, start, blocks, seed, *, highest=3):
     q = sample_layout(positions.reshape(-1, BLOCK, 3), active, highest, scene.geom.span,
                       torch.Generator().manual_seed(seed))
     return sl, q
+
+
+def encode_block_batch(scene, attr, raw, plan, first_block):
+    """Recompute the semantic support and the sender graph after any change to q0."""
+    f, _ = to_features(raw.to(plan.device), scene.geom, attr)
+    f = F.pad(f, (0, 0, 0, -len(f) % BLOCK)).reshape(-1, BLOCK, f.shape[-1])
+    y = attr.semantic.encode(f, plan > 0)
+    exact = delivered_positions(f[..., :3], plan, attr.cfg)
+    code, scale = attr.encode(y, plan, 10., first_block=first_block, xyz=exact)
+    return code, scale, y, exact
 
 
 @torch.no_grad()
@@ -105,12 +121,8 @@ def packet(scene, attr, start, blocks, layout_seed, db, draw, batch, *, attribut
     waves, gains = [], []
     raw = scene.raw[sl]
     for i in range(0, blocks, batch):
-        f, _ = to_features(raw[i*BLOCK:(i+batch)*BLOCK].to(device), scene.geom, attr)
-        f = F.pad(f, (0, 0, 0, -len(f) % BLOCK)).reshape(-1, BLOCK, f.shape[-1])
         plan = q[i:i+batch].to(device)
-        y = attr.semantic.encode(f, plan > 0)
-        exact = delivered_positions(f[..., :3], plan, attr.cfg)
-        code, scale = attr.encode(y, plan, 10., first_block=start+i, xyz=exact)
+        code, scale, _, _ = encode_block_batch(scene, attr, raw[i*BLOCK:(i+batch)*BLOCK], plan, start+i)
         gains.append(scale)
         if attributes:
             waves.append(code.flatten(0, 1))
@@ -152,7 +164,10 @@ def _decode_batches(attr, packet, rx, batch, unit):
         xyz = unit.new_zeros(n, BLOCK, 3)
         part = unit[rows]
         xyz[live] = part
-        y, _ = attr.receive(z, rx.gains[i:i+n], q, xyz, 10., noise_variance=rx.power*.5)
+        highest = int(q.max())
+        width = 2*THREE_RATES[highest]
+        y, _ = attr.receive(z[..., :width], rx.gains[i:i+n, :highest], q, xyz, 10.,
+                            noise_variance=rx.power*.5)
         f = attr.semantic.decode(y, live, xyz)
         yield rows, part, to_raw(f[live], geom, attr)
 

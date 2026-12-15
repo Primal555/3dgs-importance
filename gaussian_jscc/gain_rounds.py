@@ -33,7 +33,7 @@ class GainPrior(nn.Module):
         return self.receive_tensor(y, curve, table, power).cpu().numpy()
 
     def receive_tensor(self, y, curve, table, power):
-        if y.ndim != 3 or y.shape[1] not in (2, 3) or y.shape[2] != 4 or not torch.isfinite(y).all():
+        if y.ndim != 3 or y.shape[1] not in (1, 2, 3) or y.shape[2] != 4 or not torch.isfinite(y).all():
             raise ValueError('invalid received gain symbols')
         if power == 0.:
             return gain_tensor(y, curve, table, power)

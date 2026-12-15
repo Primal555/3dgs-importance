@@ -24,7 +24,7 @@ def phase_visits(lane, noisy, finite, interval):
             for clean, mixed in context_visits(noisy//8, finite//8)]
 
 
-def configure_plan(plan, parent, saved, noisy, finite, scenes):
+def configure_plan(plan, parent, saved, noisy, finite, scenes, *, mixed_finish=False):
     interval = plan['finite_noiseless_every']
     if not interval or noisy % 8 or finite % 8 or finite*interval != noisy:
         raise ValueError('context alternation requires complete balanced rotations')
@@ -33,6 +33,10 @@ def configure_plan(plan, parent, saved, noisy, finite, scenes):
     if not all(math.isfinite(w) and w > 0 for w in plan['wire_weights'].values()):
         raise ValueError('invalid inherited wire supervision weights')
     phases = plan['alternating_schedule']
+    if phases[-1]['lane'] != 'mixed' or phases[-2]['lane'] != 'q3':
+        raise ValueError('expected two complete alternating passes followed by the optional mixed phase')
+    if not mixed_finish:
+        phases.pop()
     end = awgn = clean = 0
     for phase in phases:
         visits = phase_visits(phase['lane'], noisy, finite, interval)
@@ -48,14 +52,27 @@ def configure_plan(plan, parent, saved, noisy, finite, scenes):
                 refinement_awgn_steps_per_scene=awgn-noisy, finite_noiseless_steps_per_scene=clean,
                 render_stability=parent['render_stability'], wire_repair=parent['wire_repair'],
                 attribute_context=parent['attribute_context'],
-                primary_test_step=phases[-2]['end_step'],
+                primary_test_step=phases[-2 if mixed_finish else -1]['end_step'],
                 mixed_layout='retained Morton blocks, q0 holes and crossed tiers capped at the active stage',
                 trainable='joint: semantic decoder and active increments including wire and attribute context; '
                           'refinement: current increment; mixed finish: existing attribute receivers only',
                 sampling='per-scene uniform and retained layouts; separate camera cycles; continuous channel RNG')
+    if not mixed_finish:
+        plan['optimizer'] = 'persistent separate Adam states for joint, q1, q2 and q3'
+        plan['trainable'] = ('joint: semantic decoder and active increments including wire and attribute context; '
+                             'refinement: current increment')
+        plan['mixed_training'] = 'interleaved in joint and each capped refinement'
     plan['objective'] += ' + mean calibrated active wire losses on noisy channel updates'
     plan['attribute_supervision']['semantic_anchor_path'] = 'joint finite steps, on the transmitted support'
     plan['clean_photo_supervision']['layout'] = 'full source point set on every joint camera batch'
+
+
+def use_mixed_finish(requested, resume, out):
+    """Keep a saved schedule identical when resuming a pre-change run."""
+    if requested or not resume:
+        return requested
+    previous = json.loads((out/'plan.json').read_text(encoding='utf8'))
+    return previous['alternating_schedule'][-1]['lane'] == 'mixed'
 
 
 def select_parameters(model, lane, layout):

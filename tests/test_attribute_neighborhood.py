@@ -182,13 +182,23 @@ def test_boundary_labels_use_delivered_global_neighbors_and_ignore_dropped_point
     assert samples[2][1]['block_boundary'].tolist() == [3]
 
 
-def test_context_alternation_budgets_and_endpoints():
+def test_context_alternation_budgets_and_endpoints(tmp_path):
     plan = dict(finite_noiseless_every=5, alternating_schedule=joint.alternating_schedule(1000, 200, 3),
                 objective='render', attribute_supervision={}, clean_photo_supervision={})
     saved = dict(progress=dict(wire_calibration={str(k): dict(weight=.1*k) for k in (1, 2, 3)}))
-    context_alternation.configure_plan(plan, dict(render_stability={}, wire_repair={}, attribute_context={}),
-                                       saved, 1000, 200, 3)
-    assert (plan['primary_test_step'], plan['total_updates']) == (6966, 7866)
+    parent = dict(render_stability={}, wire_repair={}, attribute_context={})
+    legacy = deepcopy(plan)
+    context_alternation.configure_plan(legacy, parent, saved, 1000, 200, 3, mixed_finish=True)
+    context_alternation.configure_plan(plan, parent, saved, 1000, 200, 3)
+    assert (legacy['primary_test_step'], legacy['total_updates']) == (6966, 7866)
+    assert (plan['primary_test_step'], plan['total_updates']) == (6966, 6966)
+    assert plan['alternating_schedule'] == legacy['alternating_schedule'][:-1]
+    assert 3*sum(layout == 'mixed' for p in plan['alternating_schedule']
+                 for layout, _, _ in context_alternation.phase_visits(p['lane'], 1000, 200, 5)) == 1566
+    for previous, finish in [(legacy, True), (plan, False)]:
+        (tmp_path/'plan.json').write_text(json.dumps(previous), encoding='utf8')
+        assert context_alternation.use_mixed_finish(False, True, tmp_path) == finish
+        assert not context_alternation.use_mixed_finish(False, False, tmp_path)
     visits = context_alternation.phase_visits('q2', 1000, 200, 5)
     assert Counter(visits) == {(2, False, 2):125, (2, True, 2):25,
                                ('mixed', False, 2):31, ('mixed', True, 2):6}

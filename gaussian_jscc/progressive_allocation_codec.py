@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 from torch.nn import functional as F
 
@@ -13,11 +14,101 @@ from .modular_config import ModularCodecConfig
 from .data import to_raw
 from .multiscene import manifest
 from .position_delivery import MORTON_XYZ, PositionCostMeter, delivered_positions, encode_positions
-from .progressive_attribute_channel import LayerConfig, LayeredAttributeCodec, THREE_RATES
+from .progressive_attribute_channel import LayerConfig, LayeredAttributeCodec, THREE_FAMILY, THREE_RATES
 from .progressive_attribute_evaluation import decode_cached
 from .progressive_attribute_packet import packet_metadata
 from .semantic_attribute_codec import PRIVATE_ONLY, SemanticAttributeCodec
 from .student_digital_cost import PROTOCOL
+
+
+def allocation_endpoint(checkpoint, records, device):
+    """Bind a policy to an evaluated context checkpoint, including an intermediate trained prefix."""
+    from .displacement_evaluation import restore_context
+    saved = torch.load(checkpoint, map_location='cpu', weights_only=True)
+    plan, step = saved['plan'], saved['progress']['step']
+    if saved['family'] == THREE_FAMILY:
+        end = through = 0
+        for phase in plan['schedule']:
+            end += phase['steps']
+            if end == step and phase['phase'] == 'render':
+                through = phase['stage']
+                break
+        if not through:
+            raise ValueError('分配器只接收已经完成渲染训练的档位')
+        tag = f'layer_{through:02d}'
+        settings = plan['settings']
+    elif saved['family'] == 'progressive_attribute_context_alternating_v1':
+        through = 3
+        tag = 'final' if step == plan['total_updates'] else 'primary_test'
+        settings = plan['render_weights']
+    else:
+        raise ValueError('当前分配入口需要属性邻域编解码器')
+    attr = restore_context(saved, records, device, through=through)
+    if (attr.semantic.arm != PRIVATE_ONLY or attr.cfg.latent_dim != 128 or
+            attr.layer_config.q2_proxy_samples or bool(attr.neighbor_enabled)):
+        raise ValueError('分配接口需要 private128 邻域和码字恢复模型')
+    identity = attr.identity()
+    for name in records:
+        summary = checkpoint.parent.parent/'evaluation'/tag/name/'summary.json'
+        rows = json.loads(summary.read_text(encoding='utf8'))['rows']
+        if ({r['codec_id'] for r in rows} != {identity} or
+                not any(r['layer'] == through and r['path'] == 'awgn' for r in rows)):
+            raise ValueError(f'{name} 的已验证档位或权重身份不匹配')
+    seed = plan['settings' if saved['family'] == THREE_FAMILY else 'evaluation']['seed']
+    return attr, dict(codec_id=identity, step=step, through=through, evaluation=tag, seed=seed,
+                      ssim_weight=settings['ssim_weight'])
+
+
+def checked_tiers(original_q, n, through):
+    q = torch.as_tensor(original_q, device='cpu')
+    if (q.shape != (n,) or q.dtype not in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+            or through not in (1, 2, 3) or (q < 0).any() or (q > through).any()):
+        raise ValueError(f'分配表须按原 PLY 行号逐点给出 q0 至已训练的 q{through}')
+    return q.long()
+
+
+@torch.no_grad()
+def allocated_packet(scene, attr, original_q, through, db, draw, batch, *, clean=False):
+    """Keep original Morton blocks at the sender. Only retained rows reach the receiver."""
+    from .online_geometry_scene import BLOCK, Packet, encode_block_batch
+    from .pair_frame import source_order
+    if scene.order is None or batch < 1:
+        raise ValueError('缺少发送端 PLY 行序或块批量无效')
+    original = checked_tiers(original_q, len(scene.raw), through)
+    labels = original[scene.order]
+    ids, _, counts = source_order(labels.numpy())
+    if not len(ids):
+        raise ValueError('整场景均为 q0，没有可发送的点')
+    q = F.pad(labels, (0, -len(labels) % BLOCK)).reshape(-1, BLOCK)
+    highest = int(q.max())
+    device = attr.attr_mean.device
+    attr.set_scene_geometry(scene.geom)
+    generator = torch.Generator(device=device).manual_seed(draw+56)
+    waves, scales, direct = [], [], []
+    uses = 0
+    for start in range(0, len(q), batch):
+        end = start+batch
+        plan = q[start:end].to(device)
+        raw = scene.raw[start*BLOCK:end*BLOCK]
+        code, gain, y, exact = encode_block_batch(scene, attr, raw, plan, start)
+        # Draw noise on fixed original slots before packing. A deletion cannot slide
+        # all later attribute noise draws by 8, 24 or 48 complex symbols.
+        z = attr.transmit(code, db, generator=generator)
+        live = plan > 0
+        z = z[live]
+        used = attr.symbol_mask(plan[live], z.shape[-1])
+        uses += z[used].numel()//2
+        waves.append(F.pad(z.masked_fill(~used, 0), (0, attr.prefix_widths[highest]-z.shape[-1])))
+        scales.append(F.pad(gain[live.any(1)], (0, highest-gain.shape[1]), value=1.))
+        if clean and live.any():
+            decoded = attr.semantic.decode(y, live, exact)
+            direct.append(to_raw(decoded[live], scene.geom, attr))
+    tiers = labels[ids].to(device)
+    # Rank in the compact kept list, then order coordinates and attribute slots together.
+    packed = ((labels > 0).cumsum(0)[ids]-1).to(device)
+    received = torch.cat(waves)[packed]
+    result = Packet(scene.grid[ids]/65535., counts, torch.cat(scales), tiers, received, uses)
+    return result, torch.cat(direct) if clean else None
 
 
 class AllocationCodec(LayeredAttributeCodec):

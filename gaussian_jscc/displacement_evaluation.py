@@ -17,25 +17,39 @@ from .modular_config import ModularCodecConfig
 from .online_geometry import tree_sizes, upper_batch
 from .online_geometry_scene import BLOCK, decoded_scene, packet, sources
 from .online_geometry_training import digest, load, psnr, read, render, visit, write
-from .progressive_attribute_channel import LayerConfig, LayeredAttributeCodec, THREE_RATES
+from .progressive_attribute_channel import LayerConfig, LayeredAttributeCodec, THREE_FAMILY, THREE_RATES
 from .semantic_attribute_codec import SemanticAttributeCodec
 
 
 def context_endpoint(path, records, device, *, through=3):
     state = load(path)
+    return restore_context(state, records, device, through=through)
+
+
+def restore_context(state, records, device, *, through):
+    """Validate the trained prefix separately from the maximum rate supported by the architecture."""
     p = state['plan']
     channel = LayerConfig(**p['channel'])
-    phases = [s for s in p['schedule'] if s['stage'] <= through]
-    if (through not in (2, 3) or not phases or phases[-1]['stage'] != through or
-            phases[-1]['phase'] != 'render' or not channel.attribute_context or
-            not channel.wire_repair or channel.rates != THREE_RATES or p['settings']['snr'] != 10. or
-            state['progress']['step'] != sum(s['steps'] for s in phases) or
-            (through == 3 and state['progress']['step'] != p['total_updates'])):
+    step = state['progress']['step']
+    if p['version'] == THREE_FAMILY:
+        phases = [s for s in p['schedule'] if s['stage'] <= through]
+        ready = ([s['stage'] for s in phases if s['phase'] == 'render'] == list(range(1, through+1))
+                 and phases[-1]['phase'] == 'render' and step == sum(s['steps'] for s in phases)
+                 and (through != 3 or step == p['total_updates']) and p['settings']['snr'] == 10.)
+    elif p['version'] == 'progressive_attribute_context_alternating_v1':
+        ready = (through == 3 and p['evaluation']['snr'] == 10. and p.get('clean_photo_supervision')
+                 and step in (p['primary_test_step'], p['total_updates']))
+    else:
+        ready = False
+    if (through not in (1, 2, 3) or state['family'] != p['version'] or not ready or
+            not channel.attribute_context or not channel.wire_repair or channel.rates != THREE_RATES):
         raise ValueError(f'需要完成 q{through} 渲染并启用码字和属性邻域恢复的检查点')
     for name, reference in records.items():
         scene = p['scene_records'][name]
         for key, value in reference.items():
-            if key != 'ply_sha256' and scene[key] != value:
+            if key == 'ply_sha256' and key not in scene:
+                continue  # sources() checks this directly against the original PLY.
+            if scene[key] != value:
                 raise ValueError(f'新属性模型的 {name} {key} 与坐标组不一致')
     slot = p['semantic_slot']
     cfg = ModularCodecConfig.from_dict(slot['config'])
@@ -95,7 +109,7 @@ def neighbor_change(attr, p, rx, scene, xyz):
     return dict(zip(keys, torch.stack(totals).sum(0).tolist()))
 
 
-def reference_views(scene, spec, device):
+def reference_views(scene, spec, device, *, objective=None):
     lookup, ref = scene.views()
     views = []
     for name in spec.views:
@@ -110,10 +124,14 @@ def reference_views(scene, spec, device):
         for name, cam, photo in views:
             img = render(raw, cam, scene.degree, scene.record['white_background'])
             src = ref.get(cam, device)
-            values.append(dict(name=name, source_psnr=psnr(img, src), photo_psnr=psnr(img, photo),
-                               source_photo_psnr=psnr(src, photo)))
-        result = {k: mean(v[k] for v in values)
-                  for k in ('source_psnr', 'photo_psnr', 'source_photo_psnr')}
+            row = dict(name=name, source_psnr=psnr(img, src), photo_psnr=psnr(img, photo),
+                       source_photo_psnr=psnr(src, photo))
+            if objective is not None:
+                mse, structure = objective.components(img, src)
+                row.update(source_mse=float(mse), structure_error=float(structure),
+                           photo_mse=float((img.double()-photo.double()).square().mean()))
+            values.append(row)
+        result = {k: mean(v[k] for v in values) for k in values[0] if k != 'name'}
         return dict(**result, views=values)
     return metrics
 

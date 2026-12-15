@@ -97,12 +97,28 @@ class OnlineGeometry(nn.Module):
         return [p for p in self.parameters() if p.requires_grad]
 
     @torch.no_grad()
-    def common(self, geom, gains, db, seed):
+    def common(self, geom, gains, db, seed, *, gain_counts=None):
         table = self.gain_curve.dictionary()
-        copies = torch.stack([gain_signal(gains, self.gain_curve, table, seed+i, db)
+        live = None
+        if gain_counts is not None:
+            n = torch.as_tensor(gain_counts, device=gains.device)
+            if (gains.ndim != 2 or n.shape != gains.shape[:1] or n.is_floating_point()
+                    or (n < 1).any() or (n > gains.shape[1]).any()):
+                raise ValueError('invalid per-block gain counts')
+            live = torch.arange(gains.shape[1], device=n.device)[None] < n[:, None]
+        sent = gains if live is None else gains[live]
+        copies = torch.stack([gain_signal(sent, self.gain_curve, table, seed+i, db)
                               for i in (37, 33, 34)])
         power = variance_from_copies(copies)
-        received = self.gain_prior.receive_tensor(copies.mean(0), self.gain_curve, table, power/3)
+        observations = copies.mean(0)
+        if live is not None:
+            # Restore tier columns for their respective priors only after actual transmission.
+            dense = observations.new_zeros(*gains.shape, 4)
+            dense[live] = observations
+            observations = dense
+        received = self.gain_prior.receive_tensor(observations, self.gain_curve, table, power/3)
+        if live is not None:
+            received.masked_fill_(~live, 1.)
         bounds = torch.cat((geom.lower, geom.span)).to(gains.device)
         table = self.frame_curve.dictionary()
         wave = world_signal(bounds, self.frame_curve, table, seed+36, db)
@@ -186,13 +202,21 @@ class OnlineGeometry(nn.Module):
             raise ValueError('coordinate tree and received signal differ')
         return tuple(torch.cat(parts) for parts in zip(*result))
 
-    def forward(self, points, counts, geom, gains, db, seed):
-        frame, received, power, pilot_power, fields = self.common(geom, gains, db, seed)
+    def forward(self, points, counts, geom, gains, db, seed, *, gain_counts=None):
+        frame, received, power, pilot_power, fields = self.common(geom, gains, db, seed,
+                                                                 gain_counts=gain_counts)
         centers, high = self.upper(points, counts, geom, frame, power, db, seed)
+        if len(points) == 1:
+            # The sole leaf is the root itself. There is no displacement or range stream.
+            fields.update(**high, lower=0, range_refinement=0, range_third=0,
+                          detail_round_2=0, detail_round_3=0)
+            zero = centers.new_zeros(())
+            return ReceptionResult(centers, frame, received, power, pilot_power, fields,
+                                   centers, zero, zero)
         truth = [torch.as_tensor(t, device=frame.device, dtype=torch.float32)
                  for t in analyze(points, counts)[:8]]
         vector = None
-        if self.vector is not None:
+        if self.vector is not None and any(len(band) for band in truth[:3]):
             vector = self.vector.transmit(truth[:3], counts, geom.span.to(frame), db)
         wire = detail_wave(self.net, self.ranges, truth, counts, db, seed+16,
                            vector_first=None if vector is None else vector[0])

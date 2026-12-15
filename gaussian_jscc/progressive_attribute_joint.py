@@ -74,7 +74,9 @@ def parser():
     p.add_argument('--manifest', help='override scene paths, retaining the checkpoint splits')
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--alternate-tiers', action='store_true',
-                      help='alternate two rotation and fixed-channel refinement passes, then refine mixed')
+                      help='alternate two rotation and fixed-channel refinement passes')
+    p.add_argument('--context-mixed-finish', action='store_true',
+                   help='reproduce the additional receiver-only mixed phase on an attribute-context model')
     mode.add_argument('--rotate-tiers', action='store_true',
                    help='cycle q1/q2/q3/mixed each scene; freeze the semantic encoder')
     mode.add_argument('--refine-tiers', action='store_true',
@@ -140,6 +142,10 @@ def prepare(args):
     if (args.finite_noiseless_every or args.semantic_anchor_weight) and not finite_steps:
         raise ValueError('the budget must include a finite noiseless update to enable it or use a semantic anchor')
     context_run = parent['channel'].get('attribute_context', False)
+    if args.context_mixed_finish and not context_run:
+        raise ValueError('--context-mixed-finish requires an attribute-context source')
+    if context_run and max(s['stage'] for s in parent['schedule']) != 3:
+        raise ValueError('three-tier alternation requires a trained q3 endpoint')
     if context_run and not (args.alternate_tiers and args.clean_photo_supervision
                             and parent.get('render_stability') and parent.get('wire_repair')):
         raise ValueError('attribute-context continuation requires stable rendering and alternating photo supervision')
@@ -265,7 +271,9 @@ def prepare(args):
             views='same cameras as the channel reconstruction', phases='every joint update')
         plan['objective'] += ' + clean semantic RGB photo MSE on joint updates'
     if context_run:
-        context_alternation.configure_plan(plan, parent, saved, args.steps_per_scene, finite_steps, scene_count)
+        finish = context_alternation.use_mixed_finish(args.context_mixed_finish, args.resume, out)
+        context_alternation.configure_plan(plan, parent, saved, args.steps_per_scene, finite_steps, scene_count,
+                                           mixed_finish=finish)
     return model, json.loads(json.dumps(plan)), evaluation
 
 
@@ -738,7 +746,7 @@ def run_prepared(args, model, plan, settings):
                     checkpoint('latest', optimizer)
             checkpoint(name+'_end', optimizer)
             evaluate(name+'_end', train)
-            if context_run and end == plan['primary_test_step']:
+            if context_run and end == plan['primary_test_step'] and end < plan['total_updates']:
                 evaluate('primary_test', scenes, final=True)
                 progress['primary_codec_id'] = model.identity()
             if i < len(phases)-1:
@@ -816,7 +824,7 @@ def run_prepared(args, model, plan, settings):
             before[s.name] = read_endpoint(run, s.name, plan['source_codec_id'], settings, records[s.name])
     comparison = {s.name: photo_comparison(before[s.name],
         read_endpoint(out, s.name, identity, settings, records[s.name]), settings.trials) for s in scenes}
-    if context_run:
+    if context_run and plan['primary_test_step'] < plan['total_updates']:
         primary = {s.name: photo_comparison(before[s.name], read_endpoint(out, s.name,
             progress['primary_codec_id'], settings, records[s.name], 'primary_test'), settings.trials)
             for s in scenes}
