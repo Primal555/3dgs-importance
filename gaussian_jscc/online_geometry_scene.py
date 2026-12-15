@@ -35,31 +35,39 @@ class Source:
     def blocks(self):
         return (len(self.grid)+BLOCK-1)//BLOCK
 
-    def views(self):
+    def views(self, *, selected=None):
         rec = self.record
         train, valid = rec['train_view_names'], rec['validation_view_names']
         ids = train+valid+rec['test_view_names']
-        if len(set(ids)) != len(ids) or not train or not valid:
+        if len(set(ids)) != len(ids) or (selected is None and (not train or not valid)):
             raise ValueError('invalid camera partitions')
-        views = cameras(self.source, dict(rec, test_view_names=train+valid))
+        names = train+valid if selected is None else list(selected)
+        if not names or len(set(names)) != len(names) or not set(names).issubset(ids):
+            raise ValueError('invalid requested cameras')
+        views = cameras(self.source, dict(rec, test_view_names=names))
         reference = RenderReference(self.raw, self.degree, rec['white_background'])
         reference.max_cache_bytes = 512*1024**2
         return views, reference
 
 
-def sources(manifest, root, records):
+def sources(manifest, root, records, *, evaluation=False):
     spec = read(manifest)
     if root is None:
         root = (manifest.parent/spec.get('root', '.')).resolve()
     selected = {v['name']: v for v in spec['scenes'] if v['name'] in records}
     for name, record in records.items():
         entry = selected[name]
-        if entry.get('role', 'train') != 'train':
+        role = entry.get('role', 'train')
+        if role != 'train' and not (evaluation and role == 'heldout'):
             raise ValueError(f'{name} is not a training scene')
         path = root/entry['ply']
         if record['ply_sha256'] != digest(path):
             raise ValueError(f'{name} PLY differs from the online training bundle')
         raw, degree = read_ply(path)
+        if role == 'heldout':
+            from .allocation import scene_fingerprint
+            if scene_fingerprint(raw) != record['fingerprint']:
+                raise ValueError(f'{name} held-out PLY differs from the attribute checkpoint')
         geom = Geometry.fit(raw[:, :3], 16)
         grid = geom.quantize(raw[:, :3]).numpy()
         order = morton_order(grid)

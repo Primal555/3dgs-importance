@@ -109,8 +109,8 @@ def neighbor_change(attr, p, rx, scene, xyz):
     return dict(zip(keys, torch.stack(totals).sum(0).tolist()))
 
 
-def reference_views(scene, spec, device, *, objective=None):
-    lookup, ref = scene.views()
+def reference_views(scene, spec, device, *, objective=None, only_spec=False):
+    lookup, ref = scene.views(selected=spec.views) if only_spec else scene.views()
     views = []
     for name in spec.views:
         cam = lookup[name]
