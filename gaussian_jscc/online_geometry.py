@@ -77,6 +77,7 @@ class OnlineGeometry(nn.Module):
         self.frame_curve = IqCurve((3, 3, 3, 1, 1, 1), 1024)
         self.gain_curve = IqCurve((2,), 64)
         self.gain_prior = GainPrior(torch.zeros(3), torch.ones(3))
+        self.gain_normalizer = None
         self.register_buffer('mean', torch.zeros(8, 3))
         self.register_buffer('std', torch.ones(8, 3))
 
@@ -106,7 +107,8 @@ class OnlineGeometry(nn.Module):
                     or (n < 1).any() or (n > gains.shape[1]).any()):
                 raise ValueError('invalid per-block gain counts')
             live = torch.arange(gains.shape[1], device=n.device)[None] < n[:, None]
-        sent = gains if live is None else gains[live]
+        encoded = gains if self.gain_normalizer is None else self.gain_normalizer.encode(gains)
+        sent = encoded if live is None else encoded[live]
         copies = torch.stack([gain_signal(sent, self.gain_curve, table, seed+i, db)
                               for i in (37, 33, 34)])
         power = variance_from_copies(copies)
@@ -117,6 +119,8 @@ class OnlineGeometry(nn.Module):
             dense[live] = observations
             observations = dense
         received = self.gain_prior.receive_tensor(observations, self.gain_curve, table, power/3)
+        if self.gain_normalizer is not None:
+            received = self.gain_normalizer.decode(received)
         if live is not None:
             received.masked_fill_(~live, 1.)
         bounds = torch.cat((geom.lower, geom.span)).to(gains.device)

@@ -31,6 +31,7 @@ def arguments():
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--trials', type=int, default=3)
     parser.add_argument('--memory-fraction', type=float, default=.18)
+    parser.add_argument('--gain-checkpoint', type=Path)
     return parser
 
 
@@ -74,6 +75,11 @@ def bundle(args, names):
                 snr_db=10., trials=args.trials, batch=ref['batch'], gaps=list(ck['gaps']),
                 cost=ref['cost'], reference='per-scene measured full q2 at 10 dB',
                 ply_sha256={k: r['ply_sha256'] for k, r in records.items()})
+    if getattr(args, 'gain_checkpoint', None) is not None:
+        from .context_gain import configure
+        gains = load(args.gain_checkpoint)
+        configure(model, gains, gains['selected'], plan)
+        plan.update(gain_sha256=digest(args.gain_checkpoint), gain_mode=gains['selected'])
     return model, attr, net, records, config, objective, plan
 
 
