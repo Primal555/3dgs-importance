@@ -45,6 +45,8 @@ def parser():
     p.add_argument('--semantic-checkpoint', help='completed semantic attribute codec final.pt; required to train')
     p.add_argument('--out', required=True)
     p.add_argument('--manifest', help='relocated PLY/photo paths; scene fingerprints and camera split must match')
+    p.add_argument('--xyz-compression', choices=(MORTON_XYZ, 'delta_zlib'),
+                   help='指定 XYZ16 无损封装以复现历史开销，新训练默认使用 Morton-XOR')
     p.add_argument('--train-scenes', nargs='+', help='ordered subset of training scenes from the semantic checkpoint')
     p.add_argument('--attribute-context', action='store_true',
                    help='train per-attribute transmitter/receiver context on uniform and masked mixed layouts')
@@ -73,6 +75,8 @@ def parser():
                    help='learn symbol gains with either inverse scaling or a matched linear receiver')
     p.add_argument('--wire-repair', action='store_true',
                    help='jointly train the current transmitter, receiver and pre-decoder symbol repair')
+    p.add_argument('--repaired-prefix', action='store_true',
+                   help='q2、q3 码字修复同时读取原始观测与前面各段的接收端修正量')
     p.add_argument('--through-tier', type=int, choices=(1, 2, 3),
                    help='train and test through this uniform tier in a three-tier scratch run')
     p.add_argument('--bootstrap-steps', type=int,
@@ -137,6 +141,9 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if args.repaired_prefix and (not args.attribute_context or not args.wire_repair
+                                 or args.cooperative_from or args.q2_sender_layout_from or args.through_tier == 1):
+        raise ValueError('前缀修复需要从头训练属性邻域与码字修复，至少覆盖 q2')
     if args.cooperative_from and (args.q2_sender_layout_from or not args.attribute_context
                                   or args.through_tier not in (2, 3)):
         raise ValueError('残差协同需要属性邻域模型和单独的目标增强档位')
@@ -198,6 +205,7 @@ def prepare(args):
     validate_settings(args)
     cfg = LayerConfig(rates=THREE_RATES if three else EIGHT_RATES, hidden=args.hidden,
                       symbol_power=args.symbol_power, wire_repair=args.wire_repair, attribute_context=args.attribute_context,
+                      repaired_prefix=args.repaired_prefix,
                       q2_sender_final_tiers=bool(args.q2_sender_layout_from),
                       cooperative_through=args.through_tier if args.cooperative_from else 0)
     last_tier = 1 if args.q1_content_gate or args.q1_shape_supervision else args.through_tier or cfg.layer_count
@@ -206,10 +214,10 @@ def prepare(args):
         total_updates=sum(phase['steps'] for phase in phases),
         semantic_slot=dict(checkpoint=args.semantic_checkpoint, accepted=['shared128', 'shared256', 'split128', 'split256', 'split_full_geometry128']),
         settings={k: v for k, v in vars(args).items()
-                  if k not in ('resume', 'dry_run', 'out', 'device', 'three_tier_scratch', 'three_tier_joint',
+                  if k not in ('resume', 'dry_run', 'out', 'device', 'xyz_compression', 'three_tier_scratch', 'three_tier_joint',
                                'grouped_attribute_supervision', 'equal_attribute_weights', 'grouped_latent_supervision',
                                'q1_content_gate', 'q1_shape_supervision', 'record_symbol_diagnostics',
-                               'local_response_weight', 'symbol_power', 'wire_repair', 'through_tier',
+                               'local_response_weight', 'symbol_power', 'wire_repair', 'repaired_prefix', 'through_tier',
                                'bootstrap_finite_steps', 'render_finite_steps', 'attribute_context', 'train_scenes',
                                'stable_context_render', 'q2_sender_layout_from', 'cooperative_from')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
@@ -247,6 +255,8 @@ def prepare(args):
             train='current transmitter, channel decoder, pointwise and neighborhood symbol recovery',
             auxiliary='current normalized transmitted increment, detached target and receiver inputs',
             donor_censor=.2, query_dropout=.1, finite='identity', snr_db=args.snr)
+        if args.repaired_prefix:
+            plan['wire_repair']['prefix_input'] = 'raw I/Q and signed previous repairs on own and visible donor slots'
         for key in ('objective', 'bootstrap_objective'):
             plan[key] += ' + AWGN-only calibrated symbol reconstruction MSE'
     if args.through_tier is not None:
@@ -340,9 +350,11 @@ def prepare(args):
         wire_cfg = json.loads(inherited_plan.read_text(encoding='utf8'))['semantic_slot']['config']
         semantic.cfg.position_compression = wire_cfg.get('position_compression', 'delta_zlib')
         semantic.cfg.position_compression_level = wire_cfg.get('position_compression_level', 6)
+        if args.xyz_compression and args.xyz_compression != semantic.cfg.position_compression:
+            raise ValueError('继承的 XYZ16 无损封装与指定格式不符')
     else:
-        semantic.cfg.position_compression = MORTON_XYZ
-        semantic.cfg.position_compression_level = 3
+        semantic.cfg.position_compression = args.xyz_compression or MORTON_XYZ
+        semantic.cfg.position_compression_level = 3 if semantic.cfg.position_compression == MORTON_XYZ else 6
     if three and semantic.arm != PRIVATE_ONLY:
         raise ValueError(f'three-tier training requires {PRIVATE_ONLY}/checkpoints/final.pt')
     if semantic.arm not in plan['semantic_slot']['accepted']:

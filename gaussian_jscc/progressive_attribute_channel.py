@@ -47,6 +47,7 @@ class LayerConfig:
     attribute_context: bool = False
     q2_sender_final_tiers: bool = False
     cooperative_through: int = 0
+    repaired_prefix: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
@@ -61,6 +62,7 @@ class LayerConfig:
                 (self.q3_decoder_extra_hidden and (self.rates != THREE_RATES or self.pair_mode != 'none')) or
                 (self.pair_mode != 'none' and self.rates != THREE_RATES) or
                 type(self.wire_repair) is not bool or
+                type(self.repaired_prefix) is not bool or (self.repaired_prefix and not self.wire_repair) or
                 type(self.attribute_context) is not bool or
                 type(self.q2_sender_final_tiers) is not bool or (self.q2_sender_final_tiers and not self.attribute_context) or
                 type(self.cooperative_through) is not int or self.cooperative_through not in (0, 2, 3) or
@@ -92,6 +94,8 @@ class LayerConfig:
             del config['symbol_power']
         if not self.wire_repair:
             del config['wire_repair']
+        if not self.repaired_prefix:
+            del config['repaired_prefix']
         if not self.attribute_context:
             del config['attribute_context']
         if not self.q2_sender_final_tiers:
@@ -190,7 +194,7 @@ class LayeredAttributeCodec(nn.Module):
         self.wire_repair = None
         if c.wire_repair:
             with torch.random.fork_rng(devices=[]):
-                self.wire_repair = ProgressiveWireRepair(self.prefix_widths)
+                self.wire_repair = ProgressiveWireRepair(self.prefix_widths, repaired_prefix=c.repaired_prefix)
         self.attribute_context = None
         if c.attribute_context:
             from .semantic_attribute_codec import PRIVATE_ONLY
