@@ -130,7 +130,7 @@ class OnlineGeometry(nn.Module):
         return (frame, received, power, pilot(gains, seed, db),
                 dict(pilot=32, gain=copies.numel()//2, frame=wave.numel()//2))
 
-    def upper(self, points, counts, geom, frame, power, db, seed):
+    def coarse_centers(self, points, counts, geom, frame, power, db, seed):
         x, _, span = upper_batch(points, counts, geom)[:3]
         x, span = x.to(frame), span.to(frame)
         # Section sizes and tree topology are public. Values are carried only by the waves.
@@ -144,10 +144,14 @@ class OnlineGeometry(nn.Module):
         third = third_round(page, streams, 9, seed, db)
         obs = differentiable_evidence(self.center, self.ranges, page, curves, wave, power, 9, third)
         rx = Reception(obs.fuse(self.head)[0], obs.tree, obs.direct, frame[3:], power)
+        return x[page.valid], span, rx, dict(upper_two=len(wave), upper_third=len(third))
+
+    def upper(self, points, counts, geom, frame, power, db, seed):
+        x, span, rx, fields = self.coarse_centers(points, counts, geom, frame, power, db, seed)
         table = self.fine.curve.dictionary()
-        fine = channel(self.fine, x[page.valid], span, db, seed, 6, table)
+        fine = channel(self.fine, x, span, db, seed, 6, table)
         centers = self.fine.decode(fine.reshape(-1, 3, 12), table, rx).center
-        return centers, dict(upper_two=len(wave), upper_third=len(third), refinement=len(fine))
+        return centers, dict(**fields, refinement=len(fine))
 
     def scales(self, wire, counts, fine, msg, power):
         fields = list(unpack_details(wire, counts))
