@@ -172,6 +172,50 @@ def test_xyz_framing_matches_reference(tmp_path, monkeypatch):
         assert (cfg['position_compression'], cfg['position_compression_level']) == (name, level)
 
 
+def test_inherit_completed_q1_only(pair, tmp_path):
+    old, model, _, _, _ = pair
+    path = tmp_path/'layer_01.pt'
+    flags = ['--out', 'unused', '--dry-run', '--three-tier-scratch', '--attribute-context',
+             '--wire-repair', '--stable-context-render', '--train-scenes', 'truck', 'playroom', 'bonsai',
+             '--bootstrap-steps', '12000', '--bootstrap-finite-steps', '2400',
+             '--render-steps', '750', '--render-finite-steps', '150', '--hidden', '16']
+    parser = entry.parser()
+    with pytest.raises(ValueError):
+        entry.prepare(parser.parse_args(flags+['--repaired-prefix-from', str(path)]))
+    parent = entry.prepare(parser.parse_args(flags))[-1]
+    plan = entry.prepare(parser.parse_args(flags+['--repaired-prefix', '--repaired-prefix-from', str(path)]))[-1]
+    for cfg, codec in ((parent, old), (plan, model)):
+        cfg['channel'] = codec.layer_config.to_dict()
+        cfg.update(selected_scenes=['truck', 'playroom', 'bonsai'], scene_records={})
+    assert plan['initialization']['inherited_steps'] == 19122
+    assert plan['initialization']['remaining_steps'] == 38244
+    assert plan['total_updates'] == 57366
+    activate(model)
+    with torch.no_grad():
+        next(old.encoders[0].parameters()).add_(.1)
+    progress = dict(phase_index=1, phase_step=1122, step=19122, cycles={'2/truck': {'cursor': 0}},
+                    evaluated=['q1'], frozen='q1', wire_calibration={'1': {'weight': .26}})
+    entry.save(path, old, torch.optim.Adam(old.parameters()), progress, parent, {'x': 1.})
+    rng = torch.get_rng_state()
+    saved = entry.fork_q1(model, path, plan)
+    assert saved['optimizer'] is None and torch.equal(saved['rng']['torch'], rng)
+    assert saved['progress'] == dict(progress, phase_index=2, phase_step=0, frozen=None, evaluated=[])
+    assert saved['loss_scales'] == {'x': 1.}
+    assert all(torch.equal(model.state_dict()[k], v) for k, v in old.state_dict().items())
+    new = [v for k, v in model.state_dict().items() if k not in old.state_dict()]
+    assert len(new) == 4 and all(not torch.count_nonzero(t) for t in new)
+    configure_stage(model, 2, 1e-4)
+    assert model.wire_repair.layers[1].correction.requires_grad
+    assert not any(p.requires_grad for p in model.wire_repair.layers[0].parameters())
+    for change in (dict(step=19121), dict(wire_calibration={})):
+        entry.save(path, old, None, dict(progress, **change), parent, {})
+        with pytest.raises(ValueError):
+            entry.fork_q1(model, path, plan)
+    entry.save(path, old, None, progress, dict(parent, wire_repair={}), {})
+    with pytest.raises(ValueError):
+        entry.fork_q1(model, path, plan)
+
+
 def test_plan_and_audit():
     args = entry.parser().parse_args(['--out', 'unused', '--dry-run', '--three-tier-scratch',
         '--attribute-context', '--wire-repair', '--repaired-prefix', '--stable-context-render',

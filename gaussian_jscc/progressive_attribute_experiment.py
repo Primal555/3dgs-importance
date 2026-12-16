@@ -77,6 +77,8 @@ def parser():
                    help='jointly train the current transmitter, receiver and pre-decoder symbol repair')
     p.add_argument('--repaired-prefix', action='store_true',
                    help='q2、q3 码字修复同时读取原始观测与前面各段的接收端修正量')
+    p.add_argument('--repaired-prefix-from', metavar='Q1_CHECKPOINT',
+                   help='继承原版 q1 渲染末步，从 q2 开始训练前缀修复')
     p.add_argument('--through-tier', type=int, choices=(1, 2, 3),
                    help='train and test through this uniform tier in a three-tier scratch run')
     p.add_argument('--bootstrap-steps', type=int,
@@ -141,9 +143,11 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if args.repaired_prefix_from and not args.repaired_prefix:
+        raise ValueError('--repaired-prefix-from 需要同时启用 --repaired-prefix')
     if args.repaired_prefix and (not args.attribute_context or not args.wire_repair
                                  or args.cooperative_from or args.q2_sender_layout_from or args.through_tier == 1):
-        raise ValueError('前缀修复需要从头训练属性邻域与码字修复，至少覆盖 q2')
+        raise ValueError('前缀修复需要属性邻域与码字修复，至少覆盖 q2')
     if args.cooperative_from and (args.q2_sender_layout_from or not args.attribute_context
                                   or args.through_tier not in (2, 3)):
         raise ValueError('残差协同需要属性邻域模型和单独的目标增强档位')
@@ -219,7 +223,7 @@ def prepare(args):
                                'q1_content_gate', 'q1_shape_supervision', 'record_symbol_diagnostics',
                                'local_response_weight', 'symbol_power', 'wire_repair', 'repaired_prefix', 'through_tier',
                                'bootstrap_finite_steps', 'render_finite_steps', 'attribute_context', 'train_scenes',
-                               'stable_context_render', 'q2_sender_layout_from', 'cooperative_from')},
+                               'stable_context_render', 'q2_sender_layout_from', 'cooperative_from', 'repaired_prefix_from')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -229,6 +233,11 @@ def prepare(args):
         cache='frozen semantic latents in CPU RAM, rebuilt on resume; never cache noisy receiver outputs')
     if args.train_scenes:
         plan['settings']['train_scenes'] = args.train_scenes
+    if args.repaired_prefix_from:
+        inherited = sum(p['steps'] for p in phases[:2])
+        plan['initialization'] = dict(q1_checkpoint=str(Path(args.repaired_prefix_from).resolve()),
+                                      inherited_steps=inherited, remaining_steps=plan['total_updates']-inherited,
+                                      first_train_tier=2, new_parameters='zero-initialized prefix corrections')
     if args.q2_sender_layout_from:
         plan['initialization'] = dict(q1_checkpoint=str(Path(args.q2_sender_layout_from).resolve()),
                                       inherited_steps=sum(p['steps'] for p in phases[:2]),
@@ -343,7 +352,7 @@ def prepare(args):
         raise ValueError('channel output must be separate from the semantic checkpoint')
     semantic, saved = load_semantic_slot(source)
     old_plan = out/'plan.json'
-    fork = args.q2_sender_layout_from or args.cooperative_from
+    fork = args.q2_sender_layout_from or args.cooperative_from or args.repaired_prefix_from
     source_plan = Path(fork).resolve().parent.parent/'plan.json' if fork else None
     if (args.resume and old_plan.is_file()) or source_plan is not None:
         inherited_plan = old_plan if args.resume else source_plan
@@ -621,7 +630,8 @@ def fork_q1(model, checkpoint, plan):
     saved = torch.load(checkpoint, map_location='cpu', weights_only=True)
     parent, progress = saved['plan'], saved['progress']
     old_channel = dict(plan['channel'])
-    del old_channel['q2_sender_final_tiers']
+    repaired = old_channel.get('repaired_prefix', False)
+    del old_channel['repaired_prefix' if repaired else 'q2_sender_final_tiers']
     q1, q2 = parent['schedule'][:2], plan['schedule'][:2]
     if (parent['channel'] != old_channel or q1 != q2 or saved['family'] != plan['version']
             or parent['schedule'][:4] != plan['schedule'][:4]
@@ -629,8 +639,21 @@ def fork_q1(model, checkpoint, plan):
             or (progress['phase_index'], progress['phase_step'], progress['step']) !=
                (1, q1[1]['steps'], sum(p['steps'] for p in q1))):
         raise ValueError('expected matched q1 end-of-render checkpoint, scene set and schedule')
-    extra = {k: v for k, v in model.state_dict().items()
-             if k.startswith('attribute_context.1.sender.') and k.endswith('.tier_embedding')}
+    if repaired:
+        wire = dict(plan['wire_repair'])
+        del wire['prefix_input']
+        keys = ('local_response', 'render_stability', 'attribute_context', 'objective', 'bootstrap_objective')
+        if (parent.get('wire_repair') != wire or any(parent.get(k) != plan.get(k) for k in keys)
+                or set(progress.get('wire_calibration', {})) != {'1'}):
+            raise ValueError('q1 的监督、邻域配置或码字校准与计划不符')
+        # 旧存档包含从未训练的 q2、q3 初值。只补齐新增的四个前缀投影。
+        state = model.state_dict()
+        names = [f'wire_repair.layers.{i}.{part}' for i in (1, 2)
+                 for part in ('correction', 'context.correction')]
+        extra = {key: torch.zeros_like(state[key]) for key in names}
+    else:
+        extra = {k: v for k, v in model.state_dict().items()
+                 if k.startswith('attribute_context.1.sender.') and k.endswith('.tier_embedding')}
     if not extra or set(extra) & set(saved['state']):
         raise ValueError('expected an unconditioned historical q1 model')
     model.load_state_dict({**saved['state'], **extra}, strict=True)
@@ -775,8 +798,8 @@ def run(args, max_updates, semantic, source, plan):
     elif args.cooperative_from:
         saved = fork_cooperation(model, args.cooperative_from, plan)
         progress = saved['progress']
-    elif args.q2_sender_layout_from:
-        saved = fork_q1(model, args.q2_sender_layout_from, plan)
+    elif args.q2_sender_layout_from or args.repaired_prefix_from:
+        saved = fork_q1(model, args.q2_sender_layout_from or args.repaired_prefix_from, plan)
         progress = saved['progress']
     specs, scenes, train_raws = plan['selected_scenes'], [], []
     for spec in specs:
