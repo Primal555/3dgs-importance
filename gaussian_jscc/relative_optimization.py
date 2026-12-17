@@ -3,10 +3,24 @@ import math
 
 import torch
 
+from .relative_local import LocalBasis
+
 
 def make_optimizer(net, lr, frequency_scale=1., frequency_limits=None):
     if not math.isfinite(frequency_scale) or frequency_scale <= 0:
         raise ValueError('频率学习率倍数必须为有限正数')
+    if isinstance(net.levels[0].basis, LocalBasis):
+        if frequency_scale != 1. or frequency_limits is not None:
+            raise ValueError('局部位移网格没有频率参数')
+        groups = []
+        for i, level in enumerate(net.levels, 4):
+            for name, params in (
+                ('knots', [level.basis.offsets]),
+                ('phase', [*level.basis.features, *level.phase.parameters()]),
+                ('calibrate', list(level.calibrate.parameters())),
+            ):
+                groups.append(dict(params=params, component=name, level=i, clip_limit=1., lr_scale=1.))
+        return torch.optim.AdamW(groups, lr=lr, weight_decay=0.)
     if frequency_limits is None and frequency_scale == 1.:
         return torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=0.)
     if frequency_limits is not None and (len(frequency_limits) != len(net.levels)

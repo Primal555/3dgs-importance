@@ -6,6 +6,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .detail_reliability import offset_classes
+from .relative_local import LocalBasis
 
 
 RANGE_COUNT = 5
@@ -54,8 +55,11 @@ class AbsoluteTail(nn.Module):
         nn.init.constant_(self.calibrate[-1].bias, 0.)
 
     def encode(self, cells):
-        feature = torch.sin(self.basis(cells.unsqueeze(-1)))
-        phase = self.phase(feature).squeeze(-1)
+        if isinstance(self.basis, LocalBasis):
+            phase = self.basis(cells, self.phase)
+        else:
+            feature = torch.sin(self.basis(cells.unsqueeze(-1)))
+            phase = self.phase(feature).squeeze(-1)
         return torch.stack((phase.cos(), phase.sin()), -1)
 
     def forward(self, signal, units, logprob, ranges, power):
@@ -85,9 +89,13 @@ class AbsoluteTail(nn.Module):
 
 
 class RelativeChannel(nn.Module):
-    def __init__(self):
+    def __init__(self, local_grid=None):
         super().__init__()
         self.levels = nn.ModuleList(AbsoluteTail() for _ in range(5))
+        if local_grid is not None:
+            # 保持相同种子下的相位网络和接收端校准网络逐参数一致。
+            for layer, spec in zip(self.levels, local_grid, strict=True):
+                layer.basis = LocalBasis(**spec)
 
     def transmit(self, j, difference):
         if j not in range(3, 8):

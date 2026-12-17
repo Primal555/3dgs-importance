@@ -90,7 +90,7 @@ def run(args):
             or parent['batch_blocks'] != config.blocks or parent['trials'] != args.trials
             or curve['split'] != 'validation' or curve['trials'] != args.trials):
         raise ValueError('需要同源位移检查点、相机和验证布局')
-    tail = RelativeChannel()
+    tail = RelativeChannel(parent.get('local_grid'))
     tail.load_state_dict(ck['state'])
     model.relative_tail = tail.to(attr.attr_mean.device).requires_grad_(False).eval()
     receiver = IntervalReceiver(model)

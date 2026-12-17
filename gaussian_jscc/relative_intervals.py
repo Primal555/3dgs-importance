@@ -4,6 +4,7 @@ import math
 import torch
 
 from .center_jscc import IqCurve
+from .relative_local import LocalBasis
 
 
 SITES = 27
@@ -16,7 +17,7 @@ class IntervalGrid:
     @torch.no_grad()
     def __init__(self, curve, head, layer):
         self.layer = layer
-        self.omega = layer.basis.weight.abs().max()
+        self.omega = None if isinstance(layer.basis, LocalBasis) else layer.basis.weight.abs().max()
         n = len(curve.log_prior)
         self.offset = torch.arange(-MID, MID+1, device=curve.grid.device)
         center = torch.linspace(0., 1., n, device=curve.grid.device)
@@ -36,9 +37,11 @@ class IntervalGrid:
         scale = ranges.max(-1).values.exp2().repeat_interleave(32, 0)[:n].flatten()
         x = self.units[ids, MID-9:MID+10:9]*scale[:, None, None]
         arc = self.layer.encode(x).diff(dim=2).norm(dim=-1).sum(2)*1.5
-        width = (x[..., -1]-x[..., 0])*1.5
-        need = torch.maximum(torch.maximum(arc, self.prefix_arc[ids])/math.sqrt(power),
-                             width*self.omega/math.pi)
+        left, right = x[..., 0], x[..., -1]
+        # 局部曲线按跨越的插值段数约束采样密度，正弦曲线沿用半周期数。
+        spans = (self.layer.basis.sampling_span(left, right) if self.omega is None
+                 else (right-left)*self.omega/math.pi)
+        need = torch.maximum(torch.maximum(arc, self.prefix_arc[ids])/math.sqrt(power), spans*1.5)
         count = torch.where(need <= 3., 3, torch.where(need <= 9., 9, SITES))
         return count.masked_fill((ids == 0) | (ids == len(self.units)-1), 1)
 

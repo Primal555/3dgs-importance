@@ -19,6 +19,7 @@ from .online_geometry_training import append, backward_render, digest, load, rea
 from .progressive_allocation_codec import allocated_packet, checked_tiers
 from .relative_channel import CANDIDATES, RANGE_COUNT, RelativeChannel
 from .relative_impact import prepare
+from .relative_local import initial_grid
 from .relative_optimization import clip_gradients, make_optimizer, set_base_lr, step_and_measure
 
 LAYOUTS = ('q1', 'q2', 'q3', 'mixed')
@@ -45,6 +46,13 @@ def schedule(scenes, config, i, steps):
     scene = scenes[local % len(scenes)]
     key = LAYOUTS[(local//len(scenes)) % len(LAYOUTS)]
     return scene, key, visit(scene, phase, 50000+i, config)
+
+
+def grid_windows(scenes, config, steps, count):
+    for i in range(count):
+        scene, key, spec = schedule(scenes, config, i, steps)
+        part, q = sample(scene, spec, key)
+        yield part.grid, q
 
 
 def offset_loss(tree, span):
@@ -295,19 +303,26 @@ def experiment_plan(args, config, plan):
 def run(args):
     model, attr, records, config, _, metadata = prepare(args, SCENES)
     plan = experiment_plan(args, config, metadata)
+    scenes = list(sources(args.manifest, args.root, {n: records[n] for n in SCENES[:2]}))
+    if getattr(args, 'local_interpolation', False):
+        count = min(128, args.steps)
+        grid = initial_grid(list(model.net)[3:8], grid_windows(scenes, config, args.steps, count))
+        plan.update(local_grid=grid, initialization_windows=count, clipping='per_level_component',
+                    clip_norm=1., mapping='local_phase_v1')
+        print('local grid', grid, flush=True)
     start(args, plan)
     (args.out/'windows').mkdir(exist_ok=True)
     torch.manual_seed(config.seed)
-    tail = RelativeChannel().to(attr.attr_mean.device)
+    tail = RelativeChannel(plan.get('local_grid')).to(attr.attr_mean.device)
     if any(p.requires_grad for p in [*model.parameters(), *attr.parameters()]):
         raise ValueError('位移实验的底座必须冻结')
     model.relative_tail = tail
     opt = make_optimizer(tail, args.lr, args.frequency_lr_scale, args.grouped_frequency_limits)
     begin = restore(args.out, plan, tail, opt) if args.resume else 0
-    scenes = list(sources(args.manifest, args.root, {n: records[n] for n in SCENES[:2]}))
-    total = args.steps if args.stop_after_codec else args.steps+args.render_steps
+    pause = getattr(args, 'pause_at', None)
+    total = pause or (args.steps if args.stop_after_codec else args.steps+args.render_steps)
     if begin > total:
-        raise ValueError('存档已进入渲染阶段，无法退回预训练结束处')
+        raise ValueError('存档进度已超过指定停止位置')
     if begin == 0 and not (args.out/'render_check.json').exists():
         # 预先检查全场景反传与显存峰值，跳过参数更新。正式训练按固定种子重现。
         scene = scenes[0]
@@ -350,6 +365,9 @@ def run(args):
             report_window(args.out, model, attr, scenes, config, done)
         if done == args.steps:
             validate_render(args, model, attr, scenes, config, done, False)
+    if pause:
+        print('paused', total, args.out, flush=True)
+        return
     if args.stop_after_codec:
         validation = read(args.out/f'validation_{total:06d}'/'complete.json')
         write(args.out/'codec_complete.json', dict(step=total, validation=validation))
@@ -375,9 +393,17 @@ if __name__ == '__main__':
                         help='两个阶段中仅对 basis.weight 生效的学习率倍数')
     parser.add_argument('--grouped-frequency-limits', type=float, nargs=5,
                         help='按第 4～8 层分别给出频率裁剪上限。各层相位和校准网络分别按 1 裁剪')
+    parser.add_argument('--local-interpolation', action='store_true',
+                        help='用可学习的局部网格和多尺度特征生成第 4～8 层第三轮码字')
+    parser.add_argument('--pause-at', type=int,
+                        help='在预训练中途完成存档和窗口验证后暂停，去掉该选项并加 --resume 可继续')
     parser.add_argument('--stop-after-codec', action='store_true',
                         help='完成预训练和整场验证后暂停，去掉此选项并加 --resume 可继续渲染微调')
     parsed = parser.parse_args()
+    if parsed.pause_at is not None and not 0 < parsed.pause_at < parsed.steps:
+        parser.error('暂停步数必须在预训练开始和结束之间')
+    if parsed.local_interpolation and (parsed.frequency_lr_scale != 1. or parsed.grouped_frequency_limits):
+        parser.error('局部位移网格没有频率参数')
     if (not 1 <= parsed.steps <= 1000000 or not 1 <= parsed.render_steps <= 100000
             or not 0. < parsed.lr < 1. or not 0. < parsed.render_lr < 1.):
         parser.error('训练步数或学习率无效')

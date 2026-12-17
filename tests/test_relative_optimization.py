@@ -62,7 +62,8 @@ def test_live_step_and_resume(tmp_path, limits):
         experiment.restore(tmp_path, dict(plan, frequency_lr_scale=1.), net, restarted)
 
 
-def test_pause_after_validation_then_resume(monkeypatch, tmp_path):
+@pytest.mark.parametrize('early', [False, True])
+def test_pause_after_validation_then_resume(monkeypatch, tmp_path, early):
     m, attr, scene = setup()
     m.relative_tail = None
     args = SimpleNamespace(steps=2, render_steps=1, stop_after_codec=True, out=tmp_path,
@@ -93,6 +94,13 @@ def test_pause_after_validation_then_resume(monkeypatch, tmp_path):
     monkeypatch.setattr(experiment, 'train_step', simulate)
     monkeypatch.setattr(experiment, 'validate_render', validate)
     monkeypatch.setattr(experiment, 'test_locked', lambda *_: events.append(('test', 1)))
+    if early:
+        args.pause_at = 1
+        experiment.run(args)
+        assert events == [('update', .00005)] and (tmp_path/'step_000001.pt').is_file()
+        assert not (tmp_path/'codec_complete.json').exists()
+        args.pause_at, args.resume = None, True
+        m.relative_tail = None
     experiment.run(args)
     assert events == [('update', .00005)]*2+[('validation', 2)]
     assert (tmp_path/'codec_complete.json').is_file() and (tmp_path/'step_000002.pt').is_file()

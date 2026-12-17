@@ -1,4 +1,5 @@
 """验证量程后验、物理位移码字、联合接收和收发梯度。"""
+import pytest
 import torch
 
 from gaussian_jscc.geometry_reliability import range_moments
@@ -20,10 +21,11 @@ def test_quantile_means():
     assert (levels.diff(dim=1) >= -1.e-4).all()
 
 
-def test_symbol_and_noise_pairing(tree_case):
+@pytest.mark.parametrize('grid', [None, [dict(scale=100., intervals=2048, prefix_spacing=1.)]*5])
+def test_symbol_and_noise_pairing(tree_case, grid):
     model, a, _ = tree_case
     data = [torch.as_tensor(t, dtype=torch.float32) for t in analyze(a[0], a[1])[:8]]
-    transform = RelativeChannel()
+    transform = RelativeChannel(grid)
     widths = (1,)*8
 
     def send(db, adapter=None):
