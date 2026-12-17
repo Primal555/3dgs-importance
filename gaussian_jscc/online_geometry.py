@@ -204,7 +204,7 @@ class OnlineGeometry(nn.Module):
         gate = self.gate(split_features(x, c, proposal, support, scale))
         return c[:, 0], c[:, 0]+gate*(proposal-c[:, 0]), gate
 
-    def lower(self, wire, counts, extra, logs, power, span, support, *, bins=None):
+    def lower(self, wire, counts, extra, logs, power, span, support, *, bins=None, relative_probe=None):
         net, heads = self.net, self.heads
         if self.vector is not None:
             net = [*self.vector.features, *list(net)[3:]]
@@ -239,10 +239,15 @@ class OnlineGeometry(nn.Module):
                 u = units[i:i+n]
                 if self.relative_tail is not None and j >= 3:
                     # 高五层每 32 个节点共享量程。512 个节点的分片不会拆开共享组。
-                    candidates, probs = prefix_candidates(obs[sl], refs, values, prior, power,
-                                                          features[sl], self.local, self.tree)
-                    recovered = recompute(self.relative_tail.levels[j-3], tail[j-3][sl], candidates,
-                                          probs, bins[j][i//32:(i+n+31)//32], power)
+                    candidates, probs, *indices = prefix_candidates(
+                        obs[sl], refs, values, prior, power, features[sl], self.local, self.tree,
+                        return_indices=relative_probe is not None)
+                    ranges = bins[j][i//32:(i+n+31)//32]
+                    signal = tail[j-3][sl]
+                    recovered = recompute(self.relative_tail.levels[j-3], signal, candidates,
+                                          probs, ranges, power)
+                    if relative_probe is not None:
+                        relative_probe(j, obs[sl], signal, indices[0], probs, ranges, power)
                     local = ((probs.exp()*candidates).sum(1).view(n, 3))*u
                     result.append((local, recovered))
                     start += n
@@ -259,7 +264,9 @@ class OnlineGeometry(nn.Module):
         return local, restored, torch.cat(gates) if gates else restored.new_zeros(1)
 
     def forward(self, points, counts, geom, gains, db, seed, *, gain_counts=None, return_offsets=False,
-                return_tree=False):
+                return_tree=False, relative_probe=None):
+        if relative_probe is not None and (self.relative_tail is None or not return_tree or torch.is_grad_enabled()):
+            raise ValueError('位移接收对照仅用于冻结权重的坐标树评估')
         if return_tree and return_offsets:
             raise ValueError('请选择一种位移返回格式')
         frame, received, power, pilot_power, fields = self.common(geom, gains, db, seed,
@@ -296,7 +303,8 @@ class OnlineGeometry(nn.Module):
         rows, weights = leaf_paths(counts)
         rows, weights = rows.to(frame.device), weights.to(frame)
         support = footprint(rows, weights, sum(map(len, truth)))
-        local, screened, gate = self.lower(wire, counts, extra, logs, power, frame[3:], support, bins=bins)
+        local, screened, gate = self.lower(wire, counts, extra, logs, power, frame[3:], support,
+                                           bins=bins, relative_probe=relative_probe)
         groups, _ = tree_sizes(counts)
         owner = torch.as_tensor(np.repeat(np.arange(len(groups))//32, groups), device=frame.device)
         def offsets(parts):

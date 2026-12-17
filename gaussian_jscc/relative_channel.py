@@ -27,13 +27,14 @@ def range_centroids(obs, refs, grid, power, mu, std, count=RANGE_COUNT):
 
 
 @torch.no_grad()
-def prefix_candidates(obs, refs, values, prior, power, context, local, tree):
+def prefix_candidates(obs, refs, values, prior, power, context, local, tree, *, return_indices=False):
     """前两轮只支持归一化位移。第三轮的观测不能用旧的归一化码表解释。"""
     labels = offset_classes(values)
     bias = local(context[:, :31]) + tree(context)
     logits = (obs @ refs.T)*(2./power) + prior + bias[:, labels]
     top, ids = logits.topk(min(CANDIDATES, len(values)), dim=1)
-    return 2.*values[ids]-1., top.log_softmax(1)
+    result = 2.*values[ids]-1., top.log_softmax(1)
+    return (*result, ids) if return_indices else result
 
 
 class AbsoluteTail(nn.Module):
