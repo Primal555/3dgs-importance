@@ -92,7 +92,8 @@ def test_replay_distinguishes_conditional_pairs():
     q[0, 2] = 0
     y = torch.rand(2, len(PAIR), 3)
     diff = differences(PAIR, y, 10)
-    assert len(diff) == 6
+    # 固定邻居为 q1 时，两个方向各增加一次直接 q1 到 q3 的比较。
+    assert len(diff) == 8
     for origin, col, k, measured, _ in diff:
         alt = list(origin)
         alt[col] = k
@@ -127,7 +128,9 @@ def test_fixed_clean_branch_and_schedule():
         for phase in ('joint', 'context'):
             seq = [r for r in rows if r[:2] == (name, phase)]
             assert len(seq) == 10 and all(.5 <= r[2] <= 1.2 for r in seq)
-            assert Counter(s for r in seq for s in r[3]) == {'reopen': 6, 'pair': 4, 'error': 5, 'boundary': 5}
+            assert all(len(r[3]) == 4 for r in seq)
+            assert Counter(s for r in seq for s in r[3]) == {
+                'reopen': 10, 'pair': 4, 'error': 8, 'boundary': 8, 'support': 6, 'region': 4}
 
 
 def test_resume_at_validation_does_not_repeat_training(tmp_path, monkeypatch):

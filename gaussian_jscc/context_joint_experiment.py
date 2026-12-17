@@ -24,7 +24,7 @@ from .rendering import render
 
 
 @torch.no_grad()
-def deliver(model, attr, scene, layout, draw, batch, *, clean):
+def deliver(model, attr, scene, layout, draw, batch, *, clean, decode_batch=None):
     # 纯档的包内行序等于保留点的 Morton 顺序。混档只按原块切片，块内允许重排。
     q = original_order(scene, layout)
     p, direct = allocated_packet(scene, attr, q, 3, 10., draw, batch, clean=clean)
@@ -34,7 +34,7 @@ def deliver(model, attr, scene, layout, draw, batch, *, clean):
     rx = model(p.points, p.counts, scene.geom, p.gains, 10., draw, gain_counts=p.gain_counts())
     if real_cost(p, rx) != AllocationUses(scene, q, 3).fields:
         raise ValueError('实发复信道使用次数不匹配')
-    return decoded_scene(attr, p, rx, batch), direct
+    return decoded_scene(attr, p, rx, decode_batch or batch), direct
 
 
 def marginal_gain(raws, valid, cameras, reference, objective, rng):

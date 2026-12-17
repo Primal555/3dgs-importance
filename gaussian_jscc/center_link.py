@@ -1,5 +1,6 @@
 """Symbol-only experiment for levels 8–10 with known geometry section boundaries."""
 import math
+from contextvars import ContextVar
 
 import numpy as np
 import torch
@@ -70,9 +71,16 @@ def transmit(net, ranges, page, centers, tables, snr):
     return root, detail, r, extra
 
 
+# 只在换档比较的收发模拟中设置。普通训练和独立验证沿用原噪声序列。
+paired_slots = ContextVar('paired_slots', default=None)
+
+
 def noise(x, seed, snr):
     if snr is None:
         return torch.zeros_like(x)
+    align = paired_slots.get()
+    if align is not None:
+        return align(x, seed, snr)
     generator = torch.Generator(device=x.device).manual_seed(seed)
     return torch.randn(x.shape, generator=generator, device=x.device) * math.sqrt(.5 * 10**(-snr/10.))
 

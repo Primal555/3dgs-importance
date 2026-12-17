@@ -31,12 +31,21 @@ def subset(rx, ids):
 
 
 @torch.no_grad()
-def tables(fine):
+def tables(fine, frozen_tail=None):
     if fine.joint:
         raise ValueError('精修实验要求各轴等功率')
     table = fine.curve.dictionary()
     grid = torch.linspace(0., 1., RESOLUTION+1, device=table.device)
-    return table, fine.curve.encode(grid, table)
+    lookup = table, fine.curve.encode(grid, table)
+    if frozen_tail is None:
+        return lookup
+    if frozen_tail.training or any(p.requires_grad for p in frozen_tail.parameters()):
+        raise ValueError('仅在中心网络冻结后可以缓存候选波形')
+    # 频率很高。保持与接收端完全相同的矩阵形状，避免不同 GEMM 内核的相位误差。
+    size = 32*3*1025
+    padded = torch.nn.functional.pad(grid, (0, -len(grid) % size))
+    waves = [frozen_tail(x).reshape(-1, 6) for x in padded.view(-1, 32, 3, 1025)]
+    return (*lookup, torch.cat(waves)[:len(grid)])
 
 
 def transmit(fine, table, net, target, span, db, seed, k):
@@ -48,7 +57,7 @@ def transmit(fine, table, net, target, span, db, seed, k):
     return y+noise(z, seed+12, db)[..., :2*k]
 
 
-def receive(fine, dense, net, signal, rx):
+def receive(fine, dense, net, signal, rx, tail_grid=None):
     width = signal.shape[-1]
     if width not in (12, 18) or signal.shape[:2] != rx.coarse.shape or not rx.power > 0:
         raise ValueError('接收窗口、码字或估计功率无效')
@@ -60,7 +69,8 @@ def receive(fine, dense, net, signal, rx):
     cut = width if net is None else width-6
     score = (dense[:, :cut][safe]*signal[..., None, :cut]).sum(-1)
     if net is not None:
-        score = score+(net(grid)*signal[..., None, cut:]).sum(-1)
+        candidates = net(grid) if tail_grid is None or len(grid) != 32 else tail_grid[safe]
+        score = score+(candidates*signal[..., None, cut:]).sum(-1)
     features = torch.stack((torch.log1p(4096*(rx.direct-rx.tree).abs()),
                             torch.full_like(rx.coarse, rx.power), torch.full_like(rx.coarse, width/18)), -1)
     precision = fine.precision(features).squeeze(-1).clamp(-8., 8.).exp()
@@ -70,18 +80,19 @@ def receive(fine, dense, net, signal, rx):
     return rx.coarse+(mass*(grid-rx.coarse[..., None])).sum(-1)
 
 
-def receive_batched(fine, dense, net, signal, rx, batch=32):
+def receive_batched(fine, dense, net, signal, rx, batch=32, tail_grid=None):
     out = []
     for i in range(0, len(signal), batch):
         sl = slice(i, i+batch)
-        out.append(receive(fine, dense, net, signal[sl], subset(rx, sl)))
+        out.append(receive(fine, dense, net, signal[sl], subset(rx, sl), tail_grid))
     return torch.cat(out)
 
 
 def estimate(fine, lookup, net, target, span, rx, db, seed, k, batch=32):
-    table, dense = lookup
+    table, dense = lookup[:2]
+    tail_grid = lookup[2] if len(lookup) == 3 else None
     signal = transmit(fine, table, net, target, span, db, seed, k)
-    return receive_batched(fine, dense, net, signal, rx, batch), signal.numel()//2
+    return receive_batched(fine, dense, net, signal, rx, batch, tail_grid), signal.numel()//2
 
 
 def risk(estimate, truth):

@@ -19,9 +19,19 @@ args=(
   --gain-checkpoint "$store/context_gain_gpu2_20261215_Efvsmd/fit/selected.pt"
   --center-run "$store/context_center_tail_gpu2_20261216_Yhyseu/run"
   --seed 17291 --lr 0.00015 --views 32 --probe-views 8 --batch 20
+  --decode-batch "${VALUE_DECODE_BATCH:-96}"
   --memory-fraction "${MEMORY_FRACTION:-.55}" --resume
 )
 mkdir -p "$out"
+# 可选并行。主卡设置 VALUE_ASSIST=1 后启动，辅助卡使用同一个输出目录和第三个参数 assist。
+if [[ "${3:-}" == assist ]]; then
+  exec 9>"$out/assist.lock"
+  flock -n 9 || exit 1
+  exec "$py" -u -m gaussian_jscc.value_experiment "${args[@]}" --out "$out/fit" assist
+fi
+if [[ "${VALUE_ASSIST:-0}" == 1 ]]; then
+  args+=(--assist)
+fi
 exec 8>"$out/allocator.lock"
 flock -n 8 || exit 1
 echo "$$" > "$out/main.pid"

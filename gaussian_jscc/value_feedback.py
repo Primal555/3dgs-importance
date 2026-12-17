@@ -73,10 +73,11 @@ def dense_labels(scene, q, actual, uniform, cameras, ref, objective, rng, folds=
 
 class Predictions(list):
     """全保留时三次正档重建共享一个纯语义输出。"""
-    def __init__(self, model, attr, scene, valid, draw, batch):
+    def __init__(self, model, attr, scene, valid, draw, batch, decode_batch=None):
         super().__init__()
         for k in (1, 2, 3):
-            raw, direct = deliver(model, attr, scene, valid.long()*k, draw, batch, clean=k == 1)
+            raw, direct = deliver(model, attr, scene, valid.long()*k, draw, batch, clean=k == 1,
+                                  decode_batch=decode_batch)
             if k == 1:
                 self.clean = direct
             self.append(raw)
@@ -101,8 +102,13 @@ def choose_probe(data, q, values, labels, scene, price, family, rng, used):
     live = q.flatten() > 0
     if family == 'reopen' and (valid & ~live).any():
         valid &= ~live
-    if family == 'pair':
-        valid &= (data.valid.sum(1) >= 2).repeat_interleave(BLOCK)
+    if family in ('pair', 'support'):
+        valid &= (valid.view_as(q).sum(1) >= 2).repeat_interleave(BLOCK)
+    if family == 'region':
+        # 另留一个 q3，保证五点集中和均匀发送时块增益与属性用量均相同。
+        valid &= live
+        eligible = (valid.view_as(q).sum(1) >= 6) & (q == 3).any(1)
+        valid &= eligible.repeat_interleave(BLOCK)
     rows = torch.where(valid)[0]
     if not len(rows):
         raise ValueError('干预缺少有效候选')
@@ -116,10 +122,14 @@ def choose_probe(data, q, values, labels, scene, price, family, rng, used):
         rows = rows[err.topk(min(1024, len(rows))).indices]
     i = int(rows[torch.randint(len(rows), (1,), generator=rng)])
     ids = [i]
-    if family == 'pair':
+    if family in ('pair', 'support', 'region'):
         b, j = divmod(i, BLOCK)
         dist = (data.xyz[b]-data.xyz[b, j]).square().sum(1)
-        dist[~data.valid[b]] = torch.inf
+        dist[~valid.view_as(q)[b]] = torch.inf
+        if family == 'region':
+            anchor = (q[b] == 3).nonzero().flatten()
+            dist[anchor[dist[anchor].argmax()]] = torch.inf
+            return (b*BLOCK+dist.topk(5, largest=False).indices).tolist()
         dist[j] = torch.inf
         ids.append(b*BLOCK+int(dist.argmin()))
     return ids
@@ -127,69 +137,81 @@ def choose_probe(data, q, values, labels, scene, price, family, rng, used):
 
 SINGLE = ((0,), (1,), (2,), (3,))
 PAIR = ((0, 0), (1, 0), (0, 1), (1, 1), (1, 3), (3, 1))
+SUPPORT = tuple((a, b) for b in (1, 3) for a in (0, 1, 2))
+REGION = ((2, 2, 2, 2, 2), (3, 3, 1, 1, 1), (1, 1, 1, 3, 3))
 
 
 def differences(actions, losses, n):
-    """只标注另一个点状态一致的动作。共用同一 q0 参照计算各正档差值。"""
+    """先对每次噪声作差，再独立计算各换档方向的置信度。"""
     result = []
-    for row, origin in enumerate(actions):
-        for col, a in enumerate(origin):
-            if a:
-                continue
-            for k in (1, 2, 3):
-                target = list(origin)
-                target[col] = k
-                if tuple(target) not in actions:
+    for i, origin in enumerate(actions):
+        for j, target in enumerate(actions):
+            changed = [k for k, (x, y) in enumerate(zip(origin, target)) if x != y]
+            if len(changed) == 1:
+                col = changed[0]
+                tier = target[col]
+                if origin[col] >= tier:
                     continue
-                delta = (losses[:, row]-losses[:, actions.index(tuple(target))])*n
-                mean = delta.mean(0)
-                uncertainty = delta.std(0, unbiased=False)
-                confidence = (mean.abs()/(mean.abs()+uncertainty+1.e-9)).clamp_min(.05)
-                result.append((origin, col, k, mean.float(), confidence.float()))
+            elif len(origin) == 5 and i < j:
+                col, tier = None, target
+            else:
+                continue
+            delta = (losses[:, i]-losses[:, j])*n
+            mean = delta.mean(0)
+            uncertainty = delta.std(0, unbiased=False)
+            confidence = (mean.abs()/(mean.abs()+uncertainty+1.e-9)).clamp_min(.05)
+            result.append((origin, col, tier, mean.float(), confidence.float()))
     return result
 
 
+def actions_for(family):
+    return {'pair': PAIR, 'support': SUPPORT, 'region': REGION,
+            'boundary': SINGLE, 'error': SINGLE, 'reopen': SINGLE}[family]
+
+
 @torch.no_grad()
-def intervene(model, attr, scene, q, ids, draws, batch, cameras, ref, objective, base):
-    """每个变体重跑整包，包含坐标树、邻居、语义和块功率。噪声用原属性槽及对应坐标流槽配对。"""
-    actions = SINGLE if len(ids) == 1 else PAIR
+def intervene(engine, ids, family):
+    actions = actions_for(family)
     losses, costs = [], []
+    q, scene = engine.q, engine.scene
     current = tuple(q.flatten()[ids].tolist())
     for layout in actions:
         alt = q.clone()
         alt.view(-1)[ids] = torch.tensor(layout)
-        costs.append(sum(AllocationUses(scene, original_order(scene, alt), 3).fields.values()))
-        parts = []
-        for i, seed in enumerate(draws):
-            if layout == current and not i:
-                parts.append(base)
-            else:
-                received, direct = deliver(model, attr, scene, alt, seed, batch, clean=True)
-                parts.append(distortion(received, direct, cameras, ref, objective))
-                del received, direct
-        losses.append(torch.stack(parts))
+        parts, uses = engine.measure(alt)
+        losses.append(parts)
+        costs.append(uses)
+    if family == 'region' and len(set(costs)) != 1:
+        raise ValueError('区域对照必须具有相同的整包复信道使用次数')
     measurements = torch.stack(losses, 1)
     if not measurements.isfinite().all():
         raise FloatingPointError('真实换档渲染失真异常')
     table = differences(actions, measurements, len(scene.raw))
     row = dict(ids=ids, ply_rows=scene.order[ids].tolist(), current=current, actions=actions,
-               costs=costs, components=measurements.tolist(), draws=draws)
+               costs=costs, components=measurements.tolist(), draws=engine.draws, comparisons=len(table))
+    if family == 'support':
+        d = measurements @ measurements.new_tensor([1., 1/3, 1.])
+        # 正数表示 B 从 q1 升至 q3 后，A 的该次升级收益减小。
+        row['marginal_drop_by_draw'] = ((d[:, :2]-d[:, 1:3])-(d[:, 3:5]-d[:, 4:6])).tolist()
     return table, row
 
 
 def examples(data, q, budget, ids, table):
-    """保留一块局部输入及干预时的上下文，供跨场景短期回放。"""
+    """每条监督共用原布局上下文。区域比较只约束联合收益，不臆分单点标签。"""
     block = ids[0]//BLOCK
-    views = {}
-    examples = []
+    views, samples = {}, []
     for origin, col, tier, mean, confidence in table:
         if origin not in views:
             actual = q.clone()
             actual.view(-1)[ids] = torch.tensor(origin)
             layout = data.condition(actual, budget, 10.)
             views[origin] = tuple(x.clone() for x in data.batch(layout, slice(block, block+1), 'cpu'))
-        examples.append((views[origin], ids[col] % BLOCK, tier, mean, confidence))
-    return examples
+        if col is None:
+            moves = [(i % BLOCK, a, b) for i, a, b in zip(ids, origin, tier) if a != b]
+        else:
+            moves = [(ids[col] % BLOCK, origin[col], tier)]
+        samples.append((views[origin], moves, mean, confidence))
+    return samples
 
 
 def compare_loss(pred, target):
@@ -214,20 +236,23 @@ def dense_loss(encoded, target, valid):
 
 
 def replay_loss(net, samples, device):
-    features, ids, tiers, target, weights = zip(*samples)
+    features, changes, target, weights = zip(*samples)
     packed = [torch.cat(x, 0).to(device) for x in zip(*[f[:5] for f in features])]
-    # 不同场景和预算的全局条件分别进入共享网络。
     packed.extend(torch.stack(x).to(device) for x in zip(*[f[5:] for f in features]))
     z = net(*packed)
-    row = torch.arange(len(samples), device=device)
-    k = torch.tensor(tiers, device=device)-1
-    z = z[row, torch.tensor(ids, device=device)]
-    pred = torch.stack((z[row, k], z[row, k+3], z[:, 6]), 1)
+    rows = [(i, *move) for i, moves in enumerate(changes) for move in moves]
+    batch, ids, old, new = torch.tensor(rows, device=device).T
+    parts = components(z[batch, ids])
+    table = torch.stack((parts[:, :3], parts[:, 3:6], parts[:, 6:].expand(-1, 3)), -1)
+    table = F.pad(table, (0, 0, 1, 0))
+    ix = torch.arange(len(rows), device=device)
+    change = table[ix, new]-table[ix, old]
+    pred = z.new_zeros((len(samples), 3)).index_add_(0, batch, change)
     truth = torch.stack(target).to(device)
     w = torch.stack(weights).to(device)
     scale = pred.new_tensor([SCALES[0], SCALES[3], SCALES[-1]])
-    error = F.smooth_l1_loss(pred, torch.asinh(truth/scale), reduction='none')
-    value = (pred.clamp(-10, 10).sinh()*scale)@pred.new_tensor([1., 1/3, 1.])
+    error = F.smooth_l1_loss(torch.asinh(pred/scale), torch.asinh(truth/scale), reduction='none')
+    value = pred@pred.new_tensor([1., 1/3, 1.])
     actual = truth@truth.new_tensor([1., 1/3, 1.])
     # 大代价的方向错误额外受罚。多次噪声判断不一致时降低监督权重。
     decision = F.softplus(-actual.sign()*(value/.01).asinh())*(actual.abs()/.01).clamp_max(3)

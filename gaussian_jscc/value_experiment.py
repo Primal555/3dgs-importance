@@ -23,12 +23,18 @@ from .online_geometry_training import digest, load, read, write
 from .progressive_allocation_codec import allocation_endpoint, checked_tiers
 from .progressive_allocation_objective import CleanPhotoDistortion
 from .value_allocator import ValueAllocator, prepare_sender, allocate
+from .value_assist import assist, collect, publish
+from .value_execution import ProbeBatch
 from .value_feedback import (Predictions, choose_probe, dense_labels, dense_loss, distortion,
                              examples, intervene, replay_loss)
 
 
 TRAIN = SCENES[:2]
-VERSION = 'value256_v1'
+VERSION = 'value256_paired_v2'
+# 每个训练场景在每个阶段安排十轮，每轮两个基础查询和两个补充查询。
+EXTRA = ('support', 'support', 'support', 'support', 'support', 'support',
+         'region', 'region', 'region', 'region', 'boundary', 'error', 'boundary',
+         'reopen', 'reopen', 'error', 'boundary', 'reopen', 'error', 'reopen')
 PROBES = ('reopen', 'boundary', 'error', 'pair', 'reopen', 'boundary', 'error', 'reopen',
           'pair', 'boundary', 'error', 'reopen', 'pair', 'boundary', 'error', 'reopen',
           'boundary', 'error', 'pair', 'reopen')
@@ -71,9 +77,9 @@ def codec(args, names):
     tail = CenterTail()
     tail.load_state_dict(center['state'])
     model.center_tail = tail.to(device)
-    model.center_lookup = tables(model.fine)
     for module in (model, attr):
         module.eval().requires_grad_(False)
+    model.center_lookup = tables(model.fine, model.center_tail if args.phase in ('fit', 'check', 'assist') else None)
     identity.update(center_sha256=digest(args.center_run/'best.pt'), center_step=center['step'],
                     snapshot_step=step, cost=trained['cost'], reference=trained['reference'])
     return model, attr, records, config, objective, identity
@@ -125,20 +131,21 @@ def smoke(args, model, attr, records, config, objective, net):
     print('two passes', stats, 'hist', q.flatten().bincount(), flush=True)
     names, cameras, ref = training_views(scene, args.seed, 4)
     draw, rng = 1750000000, torch.Generator().manual_seed(args.seed)
-    received = deliver(model, attr, scene, q, draw, config.attribute_batch, clean=True)
-    if sum(AllocationUses(scene, original_order(scene, q), 3).fields.values()) != stats['uses']:
+    engine = ProbeBatch(model, attr, scene, q, [draw, draw+8192], config.attribute_batch,
+                        cameras, ref, decode_batch=args.decode_batch)
+    received = engine.measure(q, prime=True)
+    baseline = distortion(*received, cameras, ref, objective)
+    torch.testing.assert_close(baseline, engine.losses[()][0][0], atol=1.e-10, rtol=1.e-9)
+    if engine.losses[()][1] != stats['uses']:
         raise ValueError('实际收发成本与分配成本不一致')
     print('packet', len(received[0]), names, flush=True)
-    uniform = Predictions(model, attr, scene, data.valid, draw, config.attribute_batch)
+    uniform = Predictions(model, attr, scene, data.valid, draw, config.attribute_batch, args.decode_batch)
     labels = dense_labels(scene, q, received, uniform, cameras, ref, objective, rng)
     print('feedback', int(labels.any(2).sum()), 'q0', int((labels.any(2) & (q == 0)).sum()), flush=True)
-    baseline = distortion(*received, cameras, ref, objective)
     ids = choose_probe(data, q, values, labels, scene, stats['price'], 'reopen', rng, set())
-    table, row = intervene(model, attr, scene, q, ids, [draw], config.attribute_batch, cameras,
-                           ref, objective, baseline)
+    table, row = intervene(engine, ids, 'reopen')
     samples = examples(data, q, budget, ids, table)
-    print('q0 action', row['current'], row['costs'], flush=True)
-    opt = torch.optim.AdamW(net.parameters(), lr=args.lr)
+    print('q0 action', row['current'], row['costs'], engine.stats, flush=True)
     result = optimize(net, opt, data, data.condition(first, budget, 10.), labels, samples, args.batch, rng)
     print('checked', result, 'peak MiB', torch.cuda.max_memory_allocated()/2**20, flush=True)
 
@@ -154,7 +161,9 @@ def schedule(index, seed):
     rng.shuffle(quota)
     kinds = list(PROBES)
     random.Random(seed+stage*17+name).shuffle(kinds)
-    return TRAIN[name], ('joint', 'context')[stage], quota[i], kinds[2*i:2*i+2]
+    extra = list(EXTRA)
+    random.Random(seed+stage*17+name+71).shuffle(extra)
+    return TRAIN[name], ('joint', 'context')[stage], quota[i], kinds[2*i:2*i+2]+extra[2*i:2*i+2]
 
 
 def warm_layout(scene, valid, index, seed):
@@ -166,6 +175,7 @@ def warm_layout(scene, valid, index, seed):
 
 def fit_round(args, index, scene, data, model, attr, config, objective, net, opt, replay, updates):
     start_time = time.monotonic()
+    torch.cuda.reset_peak_memory_stats()
     _, phase, budget, kinds = schedule(index, args.seed)
     seed = args.seed+index*31
     rng = torch.Generator().manual_seed(seed)
@@ -191,8 +201,13 @@ def fit_round(args, index, scene, data, model, attr, config, objective, net, opt
     print('round', index+1, phase, scene.name, 'q0..3', row['tiers'], 'uses', sum(fields.values()),
           'probes', kinds, flush=True)
     np.save(folder/'tiers.npy', original.numpy().astype(np.uint8))
-    uniform = Predictions(model, attr, scene, data.valid, draws[0], batch)
-    if index < 6:
+    ticket = publish(folder, row, names[:args.probe_views]) if kinds and args.assist else None
+    uniform = Predictions(model, attr, scene, data.valid, draws[0], batch, args.decode_batch)
+    if kinds:
+        selected = cameras[:args.probe_views]
+        engine = ProbeBatch(model, attr, scene, q, draws, batch, selected, ref, decode_batch=args.decode_batch)
+        actual = engine.measure(q, prime=True)
+    elif index < 6:
         actual = (uniform[index//2], uniform.clean)
     else:
         actual = deliver(model, attr, scene, q, draws[0], batch, clean=True)
@@ -203,22 +218,33 @@ def fit_round(args, index, scene, data, model, attr, config, objective, net, opt
     print('survey', row['survey_nonzero'], 'q0 feedback', row['q0_feedback'],
           'seconds', round(time.monotonic()-start_time, 1), flush=True)
     if kinds:
-        selected = cameras[:args.probe_views]
-        baseline = distortion(*actual, selected, ref, objective)
-        used = set()
+        paired_at = time.monotonic()
+        used, queries = set(), []
         for family in kinds:
+            if family == 'region' and not ((q == 3).any(1) & ((q > 0).sum(1) >= 6+len(used))).any():
+                family = 'support'
             ids = choose_probe(data, q, values, y, scene, stats['price'], family, rng, used)
             used.update(ids)
-            table, report_row = intervene(model, attr, scene, q, ids, draws, batch, selected, ref,
-                                          objective, baseline)
-            report_row.update(family=family, views=names[:len(selected)],
+            queries.append((family, ids))
+        if ticket:
+            write(folder/'jobs.json', dict(ticket=ticket, queries=queries))
+        for i, (family, ids) in enumerate(queries):
+            result = collect(folder, ticket, i, family, ids, engine) if ticket else None
+            if ticket and result is None:
+                write(folder/f'local_{i}.json', dict(ticket=ticket))
+            table, report_row = result or intervene(engine, ids, family)
+            report_row['executor'] = 'assist' if result else 'local'
+            report_row.update(family=family, requested=kinds[i], views=names[:len(selected)],
                               predicted=values.view(-1, 3)[ids].tolist())
             row['probes'].append(report_row)
             replay.extend(examples(data, q, budget, ids, table))
             print('paired', family, ids, 'measurements', len(report_row['costs'])*len(draws),
                   'seconds', round(time.monotonic()-start_time, 1), flush=True)
+        row['execution'] = dict(engine.stats, probe_seconds=time.monotonic()-paired_at)
+        print('execution', row['execution'], flush=True)
+        del engine
     del actual, cameras, ref
-    del replay[:-160]
+    del replay[:-512]
     net.train()
     conditions = [None, q if first is None else first]
     if phase == 'context':
@@ -283,6 +309,9 @@ def train(args, model, attr, records, config, objective, net, identity):
     plan = dict(version=VERSION, identity=identity, phases={'survey': 8, 'joint': 20, 'context': 20},
                 scenes=list(TRAIN), heldout=SCENES[2], views=args.views, probe_views=args.probe_views,
                 seed=args.seed, batch=args.batch, lr=args.lr, snr_db=10., trials=3, width=256,
+                decode_batch=getattr(args, 'decode_batch', 96), coupling='morton_anchor_v2',
+                assist=getattr(args, 'assist', False),
+                probe_draws=2, replay_limit=512, replay_coefficient=.25,
                 selection='mean of validation B80 D / uniform q2 D across both scenes',
                 ply={s: r['ply_sha256'] for s, r in records.items()},
                 schedule=[list(schedule(i, args.seed)[:3])+[list(schedule(i, args.seed)[3])] for i in range(48)])
@@ -389,15 +418,17 @@ def main():
     p.add_argument('--batch', type=int, default=20)
     p.add_argument('--views', type=int, default=32)
     p.add_argument('--probe-views', type=int, default=8)
+    p.add_argument('--decode-batch', type=int, default=96)
+    p.add_argument('--assist', action='store_true', help='发布可由第二张卡并行处理的换档任务')
     p.add_argument('--reference', type=Path)
     p.add_argument('--policy', type=Path)
     p.add_argument('--memory-fraction', type=float, default=.55)
     p.add_argument('--lr', type=float, default=.00015)
     p.add_argument('--seed', type=int, default=17291)
     p.add_argument('--resume', action='store_true')
-    p.add_argument('phase', choices=('check', 'fit', 'test', 'transfer'))
+    p.add_argument('phase', choices=('check', 'fit', 'assist', 'test', 'transfer'))
     args = p.parse_args()
-    if not (args.views >= 4 and 0 < args.probe_views <= args.views and args.batch > 0):
+    if not (args.views >= 4 and 0 < args.probe_views <= args.views and args.batch > 0 and args.decode_batch > 0):
         p.error('视角或块批量无效')
     if args.phase in ('test', 'transfer') and (not args.policy or not args.reference):
         p.error('测试需要指定选中模型和基线布局')
@@ -413,6 +444,8 @@ def main():
         smoke(args, model, attr, records, config, objective, net)
     elif args.phase == 'fit':
         train(args, model, attr, records, config, objective, net, identity)
+    elif args.phase == 'assist':
+        assist(args, model, attr, records, config, identity, VERSION)
     else:
         report(args, model, attr, records, config, objective, net, identity)
 
