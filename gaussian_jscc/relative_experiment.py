@@ -19,6 +19,7 @@ from .online_geometry_training import append, backward_render, digest, load, rea
 from .progressive_allocation_codec import allocated_packet, checked_tiers
 from .relative_channel import CANDIDATES, RANGE_COUNT, RelativeChannel
 from .relative_impact import prepare
+from .relative_optimization import clip_gradients, make_optimizer, set_base_lr, step_and_measure
 
 LAYOUTS = ('q1', 'q2', 'q3', 'mixed')
 DB = (5., 7.25, 10., 15.)
@@ -90,13 +91,13 @@ def train_step(model, attr, config, scene, spec, key, opt, views=None):
     if not torch.isfinite(loss):
         raise FloatingPointError('位移目标非有限')
     net = model.relative_tail
-    norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=True)
+    norm = clip_gradients(net, opt, row)
     tx = torch.stack([level.phase[-1].weight.grad.norm() for level in net.levels])
     decoder = torch.stack([level.calibrate[-1].weight.grad.norm() for level in net.levels])
     if not (tx.sum() > 0 and decoder.sum() > 0):
         raise FloatingPointError('收发端没有收到位移梯度')
     if opt is not None:
-        opt.step()
+        step_and_measure(net, opt, tree, spec.snr, row)
     return dict(**asdict(spec), **row, kind=key, points=len(p.points), loss=loss.item(),
                 grad_norm=norm.item(), tx_grad=tx.tolist(), rx_grad=decoder.tolist(),
                 estimated_snr=-10*math.log10(rx.power))
@@ -284,6 +285,10 @@ def experiment_plan(args, config, plan):
                 estimate='shared range likelihood and normalized prefix candidates',
                 range_bins=RANGE_COUNT, candidates=CANDIDATES, validation_every=500,
                 selection='final fixed step, test after both phases')
+    if args.frequency_lr_scale != 1. or args.grouped_frequency_limits is not None:
+        plan.update(frequency_lr_scale=args.frequency_lr_scale,
+                    clipping='per_level_component' if args.grouped_frequency_limits else 'global',
+                    frequency_limits=args.grouped_frequency_limits, clip_norm=1.)
     return plan
 
 
@@ -297,10 +302,12 @@ def run(args):
     if any(p.requires_grad for p in [*model.parameters(), *attr.parameters()]):
         raise ValueError('位移实验的底座必须冻结')
     model.relative_tail = tail
-    opt = torch.optim.AdamW(tail.parameters(), lr=args.lr, weight_decay=0.)
+    opt = make_optimizer(tail, args.lr, args.frequency_lr_scale, args.grouped_frequency_limits)
     begin = restore(args.out, plan, tail, opt) if args.resume else 0
     scenes = list(sources(args.manifest, args.root, {n: records[n] for n in SCENES[:2]}))
-    total = args.steps+args.render_steps
+    total = args.steps if args.stop_after_codec else args.steps+args.render_steps
+    if begin > total:
+        raise ValueError('存档已进入渲染阶段，无法退回预训练结束处')
     if begin == 0 and not (args.out/'render_check.json').exists():
         # 预先检查全场景反传与显存峰值，跳过参数更新。正式训练按固定种子重现。
         scene = scenes[0]
@@ -323,8 +330,7 @@ def run(args):
         scene, key, spec = schedule(scenes, config, i, args.steps)
         rendering = i >= args.steps
         if rendering:
-            for group in opt.param_groups:
-                group['lr'] = args.render_lr
+            set_base_lr(opt, args.render_lr)
             if scene.name not in views:
                 views[scene.name] = scene.views()
         t0 = time.monotonic()
@@ -344,6 +350,11 @@ def run(args):
             report_window(args.out, model, attr, scenes, config, done)
         if done == args.steps:
             validate_render(args, model, attr, scenes, config, done, False)
+    if args.stop_after_codec:
+        validation = read(args.out/f'validation_{total:06d}'/'complete.json')
+        write(args.out/'codec_complete.json', dict(step=total, validation=validation))
+        print('codec complete', total, args.out, flush=True)
+        return
     views.clear()
     validate_render(args, model, attr, scenes, config, total, True)
     del scenes
@@ -360,8 +371,17 @@ if __name__ == '__main__':
     parser.add_argument('--render-steps', type=int, default=1000)
     parser.add_argument('--lr', type=float, default=.0005)
     parser.add_argument('--render-lr', type=float, default=.00005)
+    parser.add_argument('--frequency-lr-scale', type=float, default=1.,
+                        help='两个阶段中仅对 basis.weight 生效的学习率倍数')
+    parser.add_argument('--grouped-frequency-limits', type=float, nargs=5,
+                        help='按第 4～8 层分别给出频率裁剪上限。各层相位和校准网络分别按 1 裁剪')
+    parser.add_argument('--stop-after-codec', action='store_true',
+                        help='完成预训练和整场验证后暂停，去掉此选项并加 --resume 可继续渲染微调')
     parsed = parser.parse_args()
     if (not 1 <= parsed.steps <= 1000000 or not 1 <= parsed.render_steps <= 100000
             or not 0. < parsed.lr < 1. or not 0. < parsed.render_lr < 1.):
         parser.error('训练步数或学习率无效')
+    if (not math.isfinite(parsed.frequency_lr_scale) or parsed.frequency_lr_scale <= 0
+            or any(not math.isfinite(x) or x <= 0 for x in parsed.grouped_frequency_limits or [])):
+        parser.error('频率学习率倍数及梯度上限必须是有限正数')
     run(parsed)
