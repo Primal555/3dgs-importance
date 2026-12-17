@@ -48,6 +48,21 @@ class ReceptionResult:
         return self.frame[:3]+unit*self.frame[3:]
 
 
+@dataclass
+class OffsetTrace:
+    """仅在收包完成后供损失计算和离线分项替换使用。"""
+    origin: torch.Tensor
+    rows: torch.Tensor
+    weights: torch.Tensor
+    recovered: torch.Tensor
+    target: torch.Tensor
+    log_ratio: torch.Tensor
+    lengths: tuple
+
+    def project(self, values):
+        return (values[self.rows]*self.weights[:, :, None]).sum(1)
+
+
 def recompute(function, *args, **kwargs):
     # Only deterministic posterior calculations are replayed. Channel draws are outside.
     if torch.is_grad_enabled():
@@ -73,6 +88,7 @@ class OnlineGeometry(nn.Module):
         self.gate = SplitTrust()
         self.cooperation = None
         self.vector = None
+        self.center_tail = None
         # Independent installed models for scene bounds and block gains.
         self.frame_curve = IqCurve((3, 3, 3, 1, 1, 1), 1024)
         self.gain_curve = IqCurve((2,), 64)
@@ -148,6 +164,10 @@ class OnlineGeometry(nn.Module):
 
     def upper(self, points, counts, geom, frame, power, db, seed):
         x, span, rx, fields = self.coarse_centers(points, counts, geom, frame, power, db, seed)
+        if self.center_tail is not None:
+            from .context_center import estimate
+            centers, uses = estimate(self.fine, self.center_lookup, self.center_tail, x, span, rx, db, seed, 6)
+            return centers, dict(**fields, refinement=uses)
         table = self.fine.curve.dictionary()
         fine = channel(self.fine, x, span, db, seed, 6, table)
         centers = self.fine.decode(fine.reshape(-1, 3, 12), table, rx).center
@@ -210,7 +230,10 @@ class OnlineGeometry(nn.Module):
             raise ValueError('coordinate tree and received signal differ')
         return tuple(torch.cat(parts) for parts in zip(*result))
 
-    def forward(self, points, counts, geom, gains, db, seed, *, gain_counts=None, return_offsets=False):
+    def forward(self, points, counts, geom, gains, db, seed, *, gain_counts=None, return_offsets=False,
+                return_tree=False):
+        if return_tree and return_offsets:
+            raise ValueError('请选择一种位移返回格式')
         frame, received, power, pilot_power, fields = self.common(geom, gains, db, seed,
                                                                  gain_counts=gain_counts)
         centers, high = self.upper(points, counts, geom, frame, power, db, seed)
@@ -221,6 +244,8 @@ class OnlineGeometry(nn.Module):
             zero = centers.new_zeros(())
             result = ReceptionResult(centers, frame, received, power, pilot_power, fields,
                                      centers, zero, zero)
+            if return_tree:
+                raise ValueError('单点场景没有相对位移')
             return (result, torch.zeros_like(centers)) if return_offsets else result
         truth = [torch.as_tensor(t, device=frame.device, dtype=torch.float32)
                  for t in analyze(points, counts)[:8]]
@@ -251,4 +276,10 @@ class OnlineGeometry(nn.Module):
         relative = offsets(screened)
         result = ReceptionResult(centers[owner]+relative, frame, received, power, pilot_power, fields,
                                  centers[owner]+offsets(local), error, gate.mean())
+        if return_tree:
+            lengths = tuple(map(len, truth))
+            ratios = [torch.repeat_interleave(logs[j]-targets[j], s, dim=0, output_size=lengths[j])
+                      for j, s, _, _ in unpack_details(wire, counts)]
+            return result, OffsetTrace(centers[owner], rows, weights, screened, torch.cat(truth),
+                                       torch.cat(ratios), lengths)
         return (result, relative) if return_offsets else result
