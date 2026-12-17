@@ -64,7 +64,8 @@ class SegmentRepair(nn.Module):
         self.correction = nn.Parameter(torch.zeros(64, width)) if width else None
         self.context = WireAttention(prefix_width, segment_width, tier, correction_width=width)
 
-    def forward(self, received, available, scales, sigma, geometry, donor_mask, skip, mode, correction=None):
+    def forward(self, received, available, scales, sigma, geometry, donor_mask, skip, mode, correction=None,
+                *, return_parts=False):
         prefix = received[..., :self.end]
         side = scales[:, None].expand(-1, prefix.shape[1], -1)
         noise = prefix.new_full((*prefix.shape[:-1], 1), sigma)
@@ -74,10 +75,15 @@ class SegmentRepair(nn.Module):
         else:
             hidden = self.own[0](inputs) + F.linear(correction, self.correction)
             delta = self.own[2](self.own[1](hidden))
+        peer = None
         if mode == 'full':
-            delta = delta + self.context(prefix, available, scales, sigma, geometry,
-                                         donor_mask=donor_mask, skip_queries=skip, correction=correction)
-        return prefix[..., self.start:] + sigma*delta
+            peer = self.context(prefix, available, scales, sigma, geometry,
+                                donor_mask=donor_mask, skip_queries=skip, correction=correction)
+        restored = prefix[..., self.start:] + sigma*(delta if peer is None else delta+peer)
+        if return_parts:
+            # 与码字监督共用本次的邻域掩码。两路修正量仍在归一化后的 I/Q 空间中。
+            return restored, (sigma*delta, torch.zeros_like(delta) if peer is None else sigma*peer)
+        return restored
 
 
 class ProgressiveWireRepair(nn.Module):
@@ -89,7 +95,7 @@ class ProgressiveWireRepair(nn.Module):
         self.repaired_prefix = repaired_prefix
         self.disabled_tiers = ()
 
-    def forward(self, codec, received, scales, q, xyz, sigma, target, details):
+    def forward(self, codec, received, scales, q, xyz, sigma, target, details, *, increments=None):
         if self.training and self.disabled_tiers:
             raise ValueError('仅允许在评估时关闭指定段的码字修复')
         if not sigma or self.mode == 'raw':
@@ -103,8 +109,12 @@ class ProgressiveWireRepair(nn.Module):
         for tier, head in enumerate(self.layers[:scales.shape[1]], 1):
             available = codec.symbol_mask(q, head.end)
             active = q >= tier
+            split = increments is not None and tier > 1
             if tier in self.disabled_tiers:
                 segments.append(received[..., head.start:head.end].masked_fill(~active[..., None], 0.))
+                if split:
+                    zero = torch.zeros_like(segments[-1])
+                    increments.append((zero, zero))
                 continue
             donor_mask = skip = None
             selected = codec.active_stage
@@ -119,7 +129,11 @@ class ProgressiveWireRepair(nn.Module):
             if self.repaired_prefix and head.start:
                 correction = (torch.cat(segments, -1)-received[..., :head.start]).masked_fill(
                     ~available[..., :head.start], 0.)
-            output = head(received, available, log_scales, sigma, geometry, donor_mask, skip, self.mode, correction)
+            output = head(received, available, log_scales, sigma, geometry, donor_mask, skip, self.mode,
+                          correction, return_parts=split)
+            if split:
+                output, parts = output
+                increments.append(tuple(part.masked_fill(~active[..., None], 0.) for part in parts))
             segments.append(output.masked_fill(~active[..., None], 0))
             if training_head and target is not None:
                 # Reuse the same observation and donor masks. The auxiliary gradient ends at the receiver.

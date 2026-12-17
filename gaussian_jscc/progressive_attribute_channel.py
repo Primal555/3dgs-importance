@@ -48,6 +48,7 @@ class LayerConfig:
     q2_sender_final_tiers: bool = False
     cooperative_through: int = 0
     repaired_prefix: bool = False
+    separate_repairs: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
@@ -63,6 +64,9 @@ class LayerConfig:
                 (self.pair_mode != 'none' and self.rates != THREE_RATES) or
                 type(self.wire_repair) is not bool or
                 type(self.repaired_prefix) is not bool or (self.repaired_prefix and not self.wire_repair) or
+                type(self.separate_repairs) is not bool or
+                (self.separate_repairs and (not self.attribute_context or not self.wire_repair
+                 or self.repaired_prefix or self.q2_sender_final_tiers or self.cooperative_through)) or
                 type(self.attribute_context) is not bool or
                 type(self.q2_sender_final_tiers) is not bool or (self.q2_sender_final_tiers and not self.attribute_context) or
                 type(self.cooperative_through) is not int or self.cooperative_through not in (0, 2, 3) or
@@ -96,6 +100,8 @@ class LayerConfig:
             del config['wire_repair']
         if not self.repaired_prefix:
             del config['repaired_prefix']
+        if not self.separate_repairs:
+            del config['separate_repairs']
         if not self.attribute_context:
             del config['attribute_context']
         if not self.q2_sender_final_tiers:
@@ -180,6 +186,9 @@ class LayeredAttributeCodec(nn.Module):
             d, c.hidden, residual=j > 1,
             **({'extra_hidden': c.q3_decoder_extra_hidden} if j == 3 and c.q3_decoder_extra_hidden else {}))
             for j, rate in enumerate(c.rates[1:], 1))
+        if c.separate_repairs:
+            for layer, decoder in enumerate(self.decoders[1:], 2):
+                decoder.repair_projection = nn.Parameter(self.initial_repair_weights(layer, decoder.input.weight))
         spatial = SimpleNamespace(latent_dim=d, rates=c.rates, channel_denoiser_mode='spatial',
             channel_denoiser_neighbors=c.neighbors, channel_denoiser_hidden=c.neighbor_hidden)
         self.neighbor = ChannelSpatialDenoiser(spatial, c.layer_count)
@@ -241,7 +250,13 @@ class LayeredAttributeCodec(nn.Module):
         spec = dict(semantic=self.cfg.to_dict(), arm=self.semantic.arm, channel=self.layer_config.to_dict())
         return hashlib.sha256((json.dumps(spec, sort_keys=True)+state_digest(self.state_dict())).encode()).hexdigest()
 
-    def advance(self, layer, received, scales, previous, active, snr, *, pair=None, decoder=None):
+    def initial_repair_weights(self, layer, weight):
+        # 各自复制原增强段权重。初始时 Wz + Wδ自身 + Wδ邻域 等价于原解码器的输入投影。
+        suffix = weight.detach()[:, self.prefix_widths[1]:self.prefix_widths[layer]]
+        return suffix.repeat(1, 2)
+
+    def advance(self, layer, received, scales, previous, active, snr, *, pair=None, decoder=None,
+                increments=None):
         prefix = received[..., :self.prefix_widths[layer]]
         gains = torch.cat([scales[:, j:j+1].expand(-1, width)
                            for j, width in enumerate(self.segment_widths[:layer])], dim=1)
@@ -255,7 +270,14 @@ class LayeredAttributeCodec(nn.Module):
             inputs.append(previous if pair is None else pair.transform(previous))
         value = torch.cat(inputs, -1)
         decoder = self.decoders[layer-1] if decoder is None else decoder
-        if pair is None:
+        if increments and layer > 1:
+            # q2 只读自身增量，q3 可重新决定如何使用 q2 和 q3 的修正。两路均按原块尺度还原。
+            scale = gains[:, None, self.prefix_widths[1]:]
+            own, peer = zip(*increments[:layer-1])
+            parts = torch.cat((torch.cat(own, -1)*scale, torch.cat(peer, -1)*scale), -1)
+            hidden = torch.nn.functional.linear(parts, decoder.repair_projection)
+            delta = decoder(value, snr, input_delta=hidden)
+        elif pair is None:
             delta = decoder(value, snr)
         else:
             delta = pair.transform(decoder(value, snr, pair.high))
@@ -386,16 +408,24 @@ class LayeredAttributeCodec(nn.Module):
                 for i, (power, lo, hi) in enumerate(zip(
                     self.symbol_power[:highest], self.prefix_widths, self.prefix_widths[1:]))
             ], -1).masked_fill(~available, 0)
+        increments = [] if self.layer_config.separate_repairs else None
+        observed = signal
         if self.wire_repair is not None:
             variance = 10**(-snr/10)/2 if noise_variance is None else noise_variance
-            signal = self.wire_repair(self, signal, scales, q, xyz, math.sqrt(variance), wire_target, wire_details)
+            signal = self.wire_repair(self, observed, scales, q, xyz, math.sqrt(variance), wire_target,
+                                      wire_details, increments=increments)
             if wire_details is not None:
                 wire_details['restored'] = signal
+        decoder_input = signal
+        if increments:
+            # q1 仍按原路径修复。增强段的实际观测和两种修正分别进入信道解码器。
+            cut = self.prefix_widths[1]
+            decoder_input = torch.cat((signal[..., :cut], observed[..., cut:]), -1)
         previous = signal.new_zeros(*q.shape, self.cfg.latent_dim)
         states = []
         for j in range(1, highest+1):
             pair = self.matcher.layout(xyz, q) if j == 3 and self.matcher is not None else None
-            previous = self.advance(j, signal, scales, previous, q >= j, snr, pair=pair)
+            previous = self.advance(j, decoder_input, scales, previous, q >= j, snr, pair=pair, increments=increments)
             if self.attribute_context is not None:
                 states.append(previous)
         core = previous

@@ -85,12 +85,14 @@ class ChannelMapping(nn.Module):
             nn.init.zeros_(self.extra_block[-1].weight)
             nn.init.zeros_(self.extra_block[-1].bias)
 
-    def forward(self,value,snr):
+    def forward(self,value,snr,*,input_delta=None):
         if not math.isfinite(float(snr)):raise ValueError('finite SNR required')
         condition=self.snr(value.new_full((*value.shape[:-1],1),
             .5 if hasattr(self,'snr_adapter') else float(snr)/20))
         if hasattr(self,'snr_adapter'): condition=condition+self.snr_adapter(snr)
         hidden=self.input(value)+condition
+        if input_delta is not None:
+            hidden=hidden+input_delta
         for block in self.blocks:hidden=block(hidden,condition)
         if hasattr(self, 'extra_block'):
             hidden = hidden + self.extra_block(hidden)
