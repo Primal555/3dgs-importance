@@ -89,6 +89,7 @@ class OnlineGeometry(nn.Module):
         self.cooperation = None
         self.vector = None
         self.center_tail = None
+        self.relative_tail = None
         # Independent installed models for scene bounds and block gains.
         self.frame_curve = IqCurve((3, 3, 3, 1, 1, 1), 1024)
         self.gain_curve = IqCurve((2,), 64)
@@ -185,6 +186,13 @@ class OnlineGeometry(nn.Module):
         x, mu, std = preliminary(obs, refs, grid, power, levels, sizes, prior, moments=moments)
         shift, spread = self.scale_context(x)
         mean, sigma = mu+std*shift, std*spread
+        if self.relative_tail is not None:
+            from .relative_channel import range_centroids
+            result = [range_centroids(y, refs, grid, power, m, s)
+                      for y, m, s in zip(obs.split(384), mean.split(384), sigma.split(384))]
+            logs, bins = zip(*result)
+            return (torch.cat(logs).reshape(-1, 3).split(lengths),
+                    torch.cat(bins).reshape(-1, 3, bins[0].shape[-1]).split(lengths))
         parts = [moments(y, refs, grid, power, m, s, variance=False)
                  for y, m, s in zip(obs.split(384), mean.split(384), sigma.split(384))]
         return torch.cat(parts).reshape(-1, 3).split(lengths)
@@ -196,12 +204,20 @@ class OnlineGeometry(nn.Module):
         gate = self.gate(split_features(x, c, proposal, support, scale))
         return c[:, 0], c[:, 0]+gate*(proposal-c[:, 0]), gate
 
-    def lower(self, wire, counts, extra, logs, power, span, support):
+    def lower(self, wire, counts, extra, logs, power, span, support, *, bins=None):
         net, heads = self.net, self.heads
         if self.vector is not None:
             net = [*self.vector.features, *list(net)[3:]]
             heads = [*self.vector.embeddings, *list(heads)[3:]]
         fields = list(messages(net, heads, wire, counts, extra))
+        if self.relative_tail is not None:
+            from .relative_channel import prefix_candidates
+            if bins is None or self.cooperation is not None:
+                raise ValueError('第三轮位移缺少匹配的量程后验或使用了冲突的收发器')
+            # 从合并的三轮信号分出实际位移观测。前两轮与最细三层已冻结。
+            tail = [f[2][:, -2:] for f in fields[3:]]
+            fields = [(j, s, y.detach(), r, v, p) if j < 3 else
+                      (j, s, y[:, :-2].detach(), r[:, :-2], v, p) for j, s, y, r, v, p in fields]
         if self.vector is not None:
             fields[:3] = self.vector.receive(fields[:3], counts, logs[:3], power, span)
         if self.cooperation is not None:
@@ -212,7 +228,7 @@ class OnlineGeometry(nn.Module):
                                        for y in obs.split(2046)]))
             scales.append(torch.repeat_interleave(logs[j], sizes, dim=0, output_size=len(obs)//3))
         context = tree_features(previews, scales, counts)
-        result, start = [], 0
+        result, gates, start = [], [], 0
         for j, sizes, obs, refs, values, prior in fields:
             peer = peer_features(previews[j], sizes, logs[j], j, power)
             features = torch.cat((peer, context[j].reshape(-1, 36)), 1)
@@ -221,14 +237,26 @@ class OnlineGeometry(nn.Module):
                 n = min(512, len(units)-i)
                 sl = slice(3*i, 3*(i+n))
                 u = units[i:i+n]
+                if self.relative_tail is not None and j >= 3:
+                    # 高五层每 32 个节点共享量程。512 个节点的分片不会拆开共享组。
+                    candidates, probs = prefix_candidates(obs[sl], refs, values, prior, power,
+                                                          features[sl], self.local, self.tree)
+                    recovered = recompute(self.relative_tail.levels[j-3], tail[j-3][sl], candidates,
+                                          probs, bins[j][i//32:(i+n+31)//32], power)
+                    local = ((probs.exp()*candidates).sum(1).view(n, 3))*u
+                    result.append((local, recovered))
+                    start += n
+                    continue
                 base, restored, gate = recompute(
                     self.decide, obs[sl], refs, values, prior, power, features[sl],
                     scales[j][i:i+n].reshape(-1), j, support[start:start+n], 2*u*span)
-                result.append(((2*base.reshape(-1, 3)-1)*u, (2*restored.reshape(-1, 3)-1)*u, gate))
+                result.append(((2*base.reshape(-1, 3)-1)*u, (2*restored.reshape(-1, 3)-1)*u))
+                gates.append(gate)
                 start += n
         if start != len(support):
             raise ValueError('coordinate tree and received signal differ')
-        return tuple(torch.cat(parts) for parts in zip(*result))
+        local, restored = (torch.cat(parts) for parts in zip(*result))
+        return local, restored, torch.cat(gates) if gates else restored.new_zeros(1)
 
     def forward(self, points, counts, geom, gains, db, seed, *, gain_counts=None, return_offsets=False,
                 return_tree=False):
@@ -257,14 +285,18 @@ class OnlineGeometry(nn.Module):
         fine = supplement_wave(self.scale, truth, counts, 3, db, seed+40)
         msg = range_wave(self.third, truth, counts, db, seed+48)
         extra = detail_waves(self.net, self.heads, truth, counts, db, seed+100000000, (1,)*8,
-                             cooperation=self.cooperation, vector_extra=None if vector is None else vector[1:])
+                             cooperation=self.cooperation, vector_extra=None if vector is None else vector[1:],
+                             relative_tail=self.relative_tail)
         fields.update(**high, lower=len(wire), range_refinement=len(fine), range_third=len(msg),
                       detail_round_2=len(extra[0]), detail_round_3=len(extra[1]))
         logs = self.scales(wire, counts, fine, msg, power)
+        bins = None
+        if self.relative_tail is not None:
+            logs, bins = logs
         rows, weights = leaf_paths(counts)
         rows, weights = rows.to(frame.device), weights.to(frame)
         support = footprint(rows, weights, sum(map(len, truth)))
-        local, screened, gate = self.lower(wire, counts, extra, logs, power, frame[3:], support)
+        local, screened, gate = self.lower(wire, counts, extra, logs, power, frame[3:], support, bins=bins)
         groups, _ = tree_sizes(counts)
         owner = torch.as_tensor(np.repeat(np.arange(len(groups))//32, groups), device=frame.device)
         def offsets(parts):

@@ -166,13 +166,15 @@ def detail_rounds(net, heads, values, counts, db, seed, profile, *, rounds=2, re
 
 
 def detail_waves(net, heads, values, counts, db, seed, profile, *, rounds=2, repeat=False,
-                 cooperation=None, vector_extra=None):
+                 cooperation=None, vector_extra=None, relative_tail=None):
     """The profile is shared per level. No source-dependent indices or feedback are needed."""
     widths = detail_widths(heads, profile, repeat)
     if rounds not in (1, 2) or not any(widths):
         raise ValueError('empty or unsupported displacement messages')
     if vector_extra is not None and cooperation is not None:
         raise ValueError('两种位移编码不能叠加')
+    if relative_tail is not None and (repeat or rounds != 2 or widths != (1,)*8):
+        raise ValueError('实际位移编码要求每轴在第三轮发送一个复符号')
     if (cooperation is not None or vector_extra is not None) and (repeat or rounds != 2 or widths != (1,)*8):
         raise ValueError('grouped details require the three-round unit-width profile')
     parts = [[] for _ in range(rounds)]
@@ -209,6 +211,10 @@ def detail_waves(net, heads, values, counts, db, seed, profile, *, rounds=2, rep
             # Common noise per physical I/Q slot for the repeat and the neural control.
             eps = noise(z, seed+8*r+j, db)
             sent = third[j] if cooperation is not None and j < 3 and r == 1 else z[..., :2*k]
+            if relative_tail is not None and j >= 3 and r == 1:
+                sent = relative_tail.transmit(j, values[j])
+                if sent.shape != z[..., :2*k].shape:
+                    raise ValueError('第三轮实际位移改变了符号数')
             blocks.append((sent + eps[..., :2*k]).reshape(-1, 2))
         messages.append(torch.cat(blocks))
     return tuple(messages)
