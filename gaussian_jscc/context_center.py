@@ -70,14 +70,18 @@ def receive(fine, dense, net, signal, rx):
     return rx.coarse+(mass*(grid-rx.coarse[..., None])).sum(-1)
 
 
-def estimate(fine, lookup, net, target, span, rx, db, seed, k, batch=32):
-    table, dense = lookup
-    signal = transmit(fine, table, net, target, span, db, seed, k)
+def receive_batched(fine, dense, net, signal, rx, batch=32):
     out = []
     for i in range(0, len(signal), batch):
         sl = slice(i, i+batch)
         out.append(receive(fine, dense, net, signal[sl], subset(rx, sl)))
-    return torch.cat(out), signal.numel()//2
+    return torch.cat(out)
+
+
+def estimate(fine, lookup, net, target, span, rx, db, seed, k, batch=32):
+    table, dense = lookup
+    signal = transmit(fine, table, net, target, span, db, seed, k)
+    return receive_batched(fine, dense, net, signal, rx, batch), signal.numel()//2
 
 
 def risk(estimate, truth):

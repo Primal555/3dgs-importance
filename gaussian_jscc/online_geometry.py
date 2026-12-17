@@ -210,7 +210,7 @@ class OnlineGeometry(nn.Module):
             raise ValueError('coordinate tree and received signal differ')
         return tuple(torch.cat(parts) for parts in zip(*result))
 
-    def forward(self, points, counts, geom, gains, db, seed, *, gain_counts=None):
+    def forward(self, points, counts, geom, gains, db, seed, *, gain_counts=None, return_offsets=False):
         frame, received, power, pilot_power, fields = self.common(geom, gains, db, seed,
                                                                  gain_counts=gain_counts)
         centers, high = self.upper(points, counts, geom, frame, power, db, seed)
@@ -219,8 +219,9 @@ class OnlineGeometry(nn.Module):
             fields.update(**high, lower=0, range_refinement=0, range_third=0,
                           detail_round_2=0, detail_round_3=0)
             zero = centers.new_zeros(())
-            return ReceptionResult(centers, frame, received, power, pilot_power, fields,
-                                   centers, zero, zero)
+            result = ReceptionResult(centers, frame, received, power, pilot_power, fields,
+                                     centers, zero, zero)
+            return (result, torch.zeros_like(centers)) if return_offsets else result
         truth = [torch.as_tensor(t, device=frame.device, dtype=torch.float32)
                  for t in analyze(points, counts)[:8]]
         vector = None
@@ -241,10 +242,13 @@ class OnlineGeometry(nn.Module):
         local, screened, gate = self.lower(wire, counts, extra, logs, power, frame[3:], support)
         groups, _ = tree_sizes(counts)
         owner = torch.as_tensor(np.repeat(np.arange(len(groups))//32, groups), device=frame.device)
-        def recover(parts):
-            return centers[owner]+(parts[rows]*weights[:, :, None]).sum(1)
+        def offsets(parts):
+            return (parts[rows]*weights[:, :, None]).sum(1)
         # Only supervision uses the original log ranges.
         targets = [normalize(truth[j], s)[1] for j, s, _, _ in unpack_details(wire, counts)]
         error = (torch.cat(logs)-torch.cat(targets)).square().mean()
-        return ReceptionResult(recover(screened), frame, received, power, pilot_power, fields, recover(local),
-                               error, gate.mean())
+        # 配对评估复用加中心之前的位移，避免从已经舍入的坐标反推位移。
+        relative = offsets(screened)
+        result = ReceptionResult(centers[owner]+relative, frame, received, power, pilot_power, fields,
+                                 centers[owner]+offsets(local), error, gate.mean())
+        return (result, relative) if return_offsets else result
