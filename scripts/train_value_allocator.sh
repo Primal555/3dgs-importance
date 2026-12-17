@@ -19,7 +19,7 @@ args=(
   --gain-checkpoint "$store/context_gain_gpu2_20261215_Efvsmd/fit/selected.pt"
   --center-run "$store/context_center_tail_gpu2_20261216_Yhyseu/run"
   --seed 17291 --lr 0.00015 --views 32 --probe-views 8 --batch 20
-  --decode-batch "${VALUE_DECODE_BATCH:-96}"
+  --decode-batch "${VALUE_DECODE_BATCH:-192}"
   --memory-fraction "${MEMORY_FRACTION:-.55}" --resume
 )
 mkdir -p "$out"

@@ -24,10 +24,11 @@ from .rendering import render
 
 
 @torch.no_grad()
-def deliver(model, attr, scene, layout, draw, batch, *, clean, decode_batch=None):
+def deliver(model, attr, scene, layout, draw, batch, *, clean, decode_batch=None, encode_batch=None):
     # 纯档的包内行序等于保留点的 Morton 顺序。混档只按原块切片，块内允许重排。
     q = original_order(scene, layout)
-    p, direct = allocated_packet(scene, attr, q, 3, 10., draw, batch, clean=clean)
+    p, direct = allocated_packet(scene, attr, q, 3, 10., draw, batch, clean=clean,
+                                 encode_batch=encode_batch)
     expected = (layout > 0).sum(1).numpy()
     if not np.array_equal(p.counts, expected[expected > 0]):
         raise ValueError('发送与接收的原块保留数不匹配')

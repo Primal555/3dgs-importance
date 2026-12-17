@@ -77,7 +77,7 @@ class Predictions(list):
         super().__init__()
         for k in (1, 2, 3):
             raw, direct = deliver(model, attr, scene, valid.long()*k, draw, batch, clean=k == 1,
-                                  decode_batch=decode_batch)
+                                  decode_batch=decode_batch, encode_batch=decode_batch)
             if k == 1:
                 self.clean = direct
             self.append(raw)

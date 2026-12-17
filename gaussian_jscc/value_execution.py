@@ -1,5 +1,5 @@
 """冻结编解码器上的局部发送、整包坐标传输和按接收输入复用的真实换档。"""
-from collections import Counter
+from collections import Counter, OrderedDict
 from contextlib import nullcontext
 from dataclasses import dataclass
 import math
@@ -104,6 +104,9 @@ class ProbeBatch:
         self.views = Views(cameras, ref, device)
         self.stats = Counter()
         self.receivers, self.losses, self.clean = {}, {}, {}
+        # 重开同一批点后，q1/q2/q3 之间共享接收输入的块可直接复用。
+        self.variants = OrderedDict()
+        self.variant_block = None
         self.plan = q.to(device)
         attr.set_scene_geometry(scene.geom)
         f, _ = to_features(scene.raw.to(device), scene.geom, attr)
@@ -184,8 +187,22 @@ class ProbeBatch:
     def receive(self, p, rx, layout, draw, block, ids):
         cache = self.receivers.get(draw)
         dirty = np.ones(len(p.counts), bool)
+        variant_key = None
         if cache is not None and self.attr.symbol_power is None:
             dirty = changed_blocks(cache, rx, layout, block, self.device)
+            if block is not None:
+                if self.variant_block != block:
+                    self.variants.clear()
+                    self.variant_block = block
+                active_ids = layout.ids[(layout.ids//BLOCK) == block]
+                # 用原始行索引表示保留名单，包内按档位重排不会破坏命中。
+                variant_key = (draw, np.sort(active_ids).tobytes())
+                alternate = self.variants.get(variant_key)
+                if alternate is not None:
+                    other = changed_blocks(alternate, rx, layout, block, self.device)
+                    if other.sum() < dirty.sum():
+                        self.stats['extra_reused_blocks'] += int(dirty.sum()-other.sum())
+                        cache, dirty = alternate, other
         self.stats['blocks'] += len(dirty)
         self.stats['decoded'] += int(dirty.sum())
         if dirty.all():
@@ -197,15 +214,22 @@ class ProbeBatch:
                 part = SimpleNamespace(counts=p.counts[dirty], tiers=p.tiers[take], received=p.received[take])
                 sub = SimpleNamespace(frame=rx.frame, power=rx.power, unit=rx.unit[take], gains=rx.gains[dirty])
                 raw[take] = decoded_scene(self.attr, part, sub, self.decode_batch)
-        if block is None:
+        if block is None or variant_key is not None:
             def expand(x, size, where):
                 out = x.new_zeros(size, x.shape[1])
                 out[where] = x
                 return out
-            self.receivers[draw] = SimpleNamespace(
+            result = SimpleNamespace(
                 unit=expand(rx.unit, self.q.numel(), ids), frame=rx.frame,
                 gains=expand(rx.gains, len(self.q), layout.active), raw=expand(raw, self.q.numel(), ids),
                 sigma=np.float32(math.sqrt(rx.power*.5)))
+            if block is None:
+                self.receivers[draw] = result
+            else:
+                self.variants[variant_key] = result
+                self.variants.move_to_end(variant_key)
+                while len(self.variants) > 2*len(self.draws):
+                    self.variants.popitem(last=False)
         return raw
 
     @torch.no_grad()

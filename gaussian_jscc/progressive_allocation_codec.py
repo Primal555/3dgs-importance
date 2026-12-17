@@ -68,7 +68,8 @@ def checked_tiers(original_q, n, through):
 
 
 @torch.no_grad()
-def allocated_packet(scene, attr, original_q, through, db, draw, batch, *, clean=False):
+def allocated_packet(scene, attr, original_q, through, db, draw, batch, *, clean=False,
+                     encode_batch=None):
     """Keep original Morton blocks at the sender. Only retained rows reach the receiver."""
     from .online_geometry_scene import BLOCK, Packet, encode_block_batch
     from .pair_frame import source_order
@@ -86,14 +87,19 @@ def allocated_packet(scene, attr, original_q, through, db, draw, batch, *, clean
     generator = torch.Generator(device=device).manual_seed(draw+56)
     waves, scales, direct = [], [], []
     uses = 0
-    for start in range(0, len(q), batch):
-        end = start+batch
+    # 合并整批编码，按旧批次生成噪声，使每个高斯继续使用原始随机数槽。
+    encode_batch = max(1, (encode_batch or batch)//batch)*batch
+    for start in range(0, len(q), encode_batch):
+        end = start+encode_batch
         plan = q[start:end].to(device)
         raw = scene.raw[start*BLOCK:end*BLOCK]
         code, gain, y, exact = encode_block_batch(scene, attr, raw, plan, start)
         # Draw noise on fixed original slots before packing. A deletion cannot slide
         # all later attribute noise draws by 8, 24 or 48 complex symbols.
-        z = attr.transmit(code, db, generator=generator)
+        if encode_batch == batch:
+            z = attr.transmit(code, db, generator=generator)
+        else:
+            z = torch.cat([attr.transmit(part, db, generator=generator) for part in code.split(batch)])
         live = plan > 0
         z = z[live]
         used = attr.symbol_mask(plan[live], z.shape[-1])

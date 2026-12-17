@@ -128,9 +128,22 @@ def test_fixed_clean_branch_and_schedule():
         for phase in ('joint', 'context'):
             seq = [r for r in rows if r[:2] == (name, phase)]
             assert len(seq) == 10 and all(.5 <= r[2] <= 1.2 for r in seq)
-            assert all(len(r[3]) == 4 for r in seq)
-            assert Counter(s for r in seq for s in r[3]) == {
-                'reopen': 10, 'pair': 4, 'error': 8, 'boundary': 8, 'support': 6, 'region': 4}
+            for row in seq:
+                assert Counter(row[3]) == {
+                    'reopen': 2, 'pair': 1, 'error': 1, 'boundary': 1, 'support': 2, 'region': 1}
+
+
+def test_fresh_comparisons_are_replayed_even_with_full_history():
+    for size in (53, 512, 1024):
+        for steps in (28, 35):
+            rng = torch.Generator().manual_seed(910)
+            windows = experiment.replay_windows(size, 53, steps, rng)
+            assert len(windows) == steps
+            assert all(len(row) == len(set(row)) == 24 for row in windows)
+            seen = {k for row in windows for k in row}
+            assert set(range(size-53, size)) <= seen <= set(range(size))
+            assert len(seen) == min(size, steps*24)
+    assert experiment.replay_windows(0, 0, 30, rng) == []
 
 
 def test_resume_at_validation_does_not_repeat_training(tmp_path, monkeypatch):

@@ -194,7 +194,7 @@ def test_probe_against_full_real_packet(monkeypatch):
     q[2, :11] = 2
     engine = execution.ProbeBatch(model, attr, scene, q, [231], 2, None, None, decode_batch=2)
     engine.measure(q, prime=True)
-    for block, slot, tier in [(1, 17, 3), (2, 5, 0), (0, 3, 2), (1, 17, 1)]:
+    for block, slot, tier in [(1, 17, 3), (1, 17, 2), (1, 17, 1), (2, 5, 0), (0, 3, 2)]:
         alt = q.clone()
         alt[block, slot] = tier
         measured, uses = engine.measure(alt)
@@ -205,7 +205,26 @@ def test_probe_against_full_real_packet(monkeypatch):
         torch.testing.assert_close(engine.views.rx, rx, rtol=2.e-5, atol=1.e-5)
         torch.testing.assert_close(measured[0, 2], engine.views.direct(direct))
         assert uses == sum(AllocationUses(scene, original_order(scene, alt), 3).fields.values())
+        assert len(engine.variants) <= 2*len(engine.draws)
     assert engine.stats['clean_evaluations'] == 3
+
+
+@torch.no_grad()
+def test_wide_sender_preserves_attribute_draw_slots():
+    from test_cooperative_link import build
+    from gaussian_jscc.progressive_allocation_codec import allocated_packet
+    torch.set_num_threads(1)
+    scene, endpoints = build()
+    scene.order = np.random.default_rng(9).permutation(len(scene.raw))
+    attr = endpoints['native']
+    q = torch.full((len(scene.raw),), 3, dtype=torch.long)
+    for seed in (731, 955):
+        ref, clean = allocated_packet(scene, attr, q, 3, 10., seed, 1, clean=True)
+        large, direct = allocated_packet(scene, attr, q, 3, 10., seed, 1, clean=True, encode_batch=2)
+        torch.testing.assert_close(ref.received, large.received, rtol=2.e-5, atol=1.e-5)
+        torch.testing.assert_close(ref.gains, large.gains)
+        torch.testing.assert_close(clean, direct, rtol=2.e-5, atol=1.e-5)
+        assert ref.attribute_uses == large.attribute_uses
 
 
 @torch.no_grad()

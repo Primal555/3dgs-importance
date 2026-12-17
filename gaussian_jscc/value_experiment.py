@@ -30,14 +30,11 @@ from .value_feedback import (Predictions, choose_probe, dense_labels, dense_loss
 
 
 TRAIN = SCENES[:2]
-VERSION = 'value256_paired_v2'
-# 每个训练场景在每个阶段安排十轮，每轮两个基础查询和两个补充查询。
-EXTRA = ('support', 'support', 'support', 'support', 'support', 'support',
-         'region', 'region', 'region', 'region', 'boundary', 'error', 'boundary',
-         'reopen', 'reopen', 'error', 'boundary', 'reopen', 'error', 'reopen')
-PROBES = ('reopen', 'boundary', 'error', 'pair', 'reopen', 'boundary', 'error', 'reopen',
-          'pair', 'boundary', 'error', 'reopen', 'pair', 'boundary', 'error', 'reopen',
-          'boundary', 'error', 'pair', 'reopen')
+VERSION = 'value256_paired8_v3'
+# 每轮四组单点，三组相邻双点，一组整包等成本的五点布局。
+PROBES = ('reopen', 'reopen', 'boundary', 'error', 'pair', 'support', 'support', 'region')
+REPLAY_LIMIT = 1024
+REPLAY_BATCH = 24
 
 
 def save(path, payload):
@@ -98,9 +95,28 @@ def training_views(scene, seed, count):
     return chosen, [lookup[n] for n in chosen], ref
 
 
-def optimize(net, opt, data, layout, y, replay, batch, rng):
+def replay_windows(size, fresh, steps, rng):
+    """在回放窗口内均匀打散新旧记录。本轮新增的比较至少使用一次。"""
+    if not size:
+        return []
+    width = min(REPLAY_BATCH, size)
+    total = steps*width
+    if not 0 <= fresh <= min(size, total):
+        raise ValueError('回放步数不足以覆盖本轮实测比较')
+    if total < size:
+        older = torch.randperm(size-fresh, generator=rng)[:total-fresh]
+        pool = torch.cat((older, torch.arange(size-fresh, size)))
+        order = pool[torch.randperm(total, generator=rng)]
+    else:
+        order = torch.randperm(size, generator=rng).repeat((total+size-1)//size)[:total]
+    return order.view(steps, width).tolist()
+
+
+def optimize(net, opt, data, layout, y, replay, batch, rng, *, fresh=0):
     device = next(net.parameters()).device
     order = torch.randperm(len(data.valid), generator=rng)
+    stride = batch*4
+    windows = replay_windows(len(replay), fresh, (len(order)+stride-1)//stride, rng)
     totals = []
     for i in range(0, len(order), batch):
         rows = order[i:i+batch]
@@ -109,16 +125,17 @@ def optimize(net, opt, data, layout, y, replay, batch, rng):
         pred = net(*x)
         main = dense_loss(pred, y[rows].to(device), x[2])
         exact = main.new_zeros(())
-        if replay and i % (batch*4) == 0:
-            idx = torch.randperm(len(replay), generator=rng)[:min(12, batch)]
-            exact = replay_loss(net, [replay[j] for j in idx.tolist()], device)
+        if windows and i % stride == 0:
+            idx = windows[i//stride]
+            exact = replay_loss(net, [replay[j] for j in idx], device)
         loss = main+.25*exact
         loss.backward()
         norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 5., error_if_nonfinite=True)
         opt.step()
         totals.append(torch.stack((main.detach(), exact.detach(), norm)))
     samples = torch.stack(totals).cpu()
-    return dict(updates=len(totals), dense=float(samples[:, 0].mean()), exact=float(samples[::4, 1].mean()),
+    return dict(updates=len(totals), replay_samples=sum(map(len, windows)),
+                dense=float(samples[:, 0].mean()), exact=float(samples[::4, 1].mean()),
                 median_grad=float(samples[:, 2].median()), max_grad=float(samples[:, 2].max()),
                 clipped=int((samples[:, 2] > 5).sum()))
 
@@ -160,10 +177,8 @@ def schedule(index, seed):
     quota = [0.5+(.7/10)*(k+rng.random()) for k in range(10)]
     rng.shuffle(quota)
     kinds = list(PROBES)
-    random.Random(seed+stage*17+name).shuffle(kinds)
-    extra = list(EXTRA)
-    random.Random(seed+stage*17+name+71).shuffle(extra)
-    return TRAIN[name], ('joint', 'context')[stage], quota[i], kinds[2*i:2*i+2]+extra[2*i:2*i+2]
+    random.Random(seed+index*17).shuffle(kinds)
+    return TRAIN[name], ('joint', 'context')[stage], quota[i], kinds
 
 
 def warm_layout(scene, valid, index, seed):
@@ -244,7 +259,9 @@ def fit_round(args, index, scene, data, model, attr, config, objective, net, opt
         print('execution', row['execution'], flush=True)
         del engine
     del actual, cameras, ref
-    del replay[:-512]
+    fresh = sum(item['comparisons'] for item in row['probes'])
+    row.update(fresh_comparisons=fresh, probe_points=sum(len(item['ids']) for item in row['probes']))
+    del replay[:-REPLAY_LIMIT]
     net.train()
     conditions = [None, q if first is None else first]
     if phase == 'context':
@@ -254,11 +271,13 @@ def fit_round(args, index, scene, data, model, attr, config, objective, net, opt
         group['lr'] = lr
     row.update(lr=lr, passes=[])
     for context in conditions:
-        result = optimize(net, opt, data, data.condition(context, budget, 10.), y, replay, args.batch, rng)
+        result = optimize(net, opt, data, data.condition(context, budget, 10.), y, replay, args.batch, rng,
+                          fresh=fresh if not row['passes'] else 0)
         row['passes'].append(result)
         updates += result['updates']
         print('train', index+1, 'update', updates, result, flush=True)
     row.update(updates=updates, replay=len(replay), seconds=time.monotonic()-start_time,
+               reserved_mib=torch.cuda.max_memory_reserved()/2**20,
                peak_mib=torch.cuda.max_memory_allocated()/2**20)
     write(folder/'result.json', row)
     return updates
@@ -309,9 +328,10 @@ def train(args, model, attr, records, config, objective, net, identity):
     plan = dict(version=VERSION, identity=identity, phases={'survey': 8, 'joint': 20, 'context': 20},
                 scenes=list(TRAIN), heldout=SCENES[2], views=args.views, probe_views=args.probe_views,
                 seed=args.seed, batch=args.batch, lr=args.lr, snr_db=10., trials=3, width=256,
-                decode_batch=getattr(args, 'decode_batch', 96), coupling='morton_anchor_v2',
+                decode_batch=getattr(args, 'decode_batch', 192), coupling='morton_anchor_v2',
                 assist=getattr(args, 'assist', False),
-                probe_draws=2, replay_limit=512, replay_coefficient=.25,
+                probe_draws=2, groups_per_round=len(PROBES), replay_limit=REPLAY_LIMIT,
+                replay_batch=REPLAY_BATCH, replay_coefficient=.25,
                 selection='mean of validation B80 D / uniform q2 D across both scenes',
                 ply={s: r['ply_sha256'] for s, r in records.items()},
                 schedule=[list(schedule(i, args.seed)[:3])+[list(schedule(i, args.seed)[3])] for i in range(48)])
@@ -418,7 +438,8 @@ def main():
     p.add_argument('--batch', type=int, default=20)
     p.add_argument('--views', type=int, default=32)
     p.add_argument('--probe-views', type=int, default=8)
-    p.add_argument('--decode-batch', type=int, default=96)
+    p.add_argument('--decode-batch', type=int, default=192,
+                   help='接收端与全保留渲染估计的块批量，信道噪声维持原始分批')
     p.add_argument('--assist', action='store_true', help='发布可由第二张卡并行处理的换档任务')
     p.add_argument('--reference', type=Path)
     p.add_argument('--policy', type=Path)
