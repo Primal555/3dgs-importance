@@ -69,7 +69,7 @@ def checked_tiers(original_q, n, through):
 
 @torch.no_grad()
 def allocated_packet(scene, attr, original_q, through, db, draw, batch, *, clean=False,
-                     encode_batch=None):
+                     encode_batch=None, attribute_noiseless=False):
     """Keep original Morton blocks at the sender. Only retained rows reach the receiver."""
     from .online_geometry_scene import BLOCK, Packet, encode_block_batch
     from .pair_frame import source_order
@@ -96,7 +96,9 @@ def allocated_packet(scene, attr, original_q, through, db, draw, batch, *, clean
         code, gain, y, exact = encode_block_batch(scene, attr, raw, plan, start)
         # Draw noise on fixed original slots before packing. A deletion cannot slide
         # all later attribute noise draws by 8, 24 or 48 complex symbols.
-        if encode_batch == batch:
+        if attribute_noiseless:
+            z = code
+        elif encode_batch == batch:
             z = attr.transmit(code, db, generator=generator)
         else:
             z = torch.cat([attr.transmit(part, db, generator=generator) for part in code.split(batch)])

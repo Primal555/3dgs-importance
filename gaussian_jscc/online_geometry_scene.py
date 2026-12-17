@@ -153,11 +153,10 @@ def packet(scene, attr, start, blocks, layout_seed, db, draw, batch, *, attribut
     return Packet(scene.grid[sl][ids]/65535., counts, torch.cat(gains), tiers, received, uses)
 
 
-def _decode_batches(attr, packet, rx, batch, unit):
+def receiver_batches(packet, rx, batch, unit):
+    """按接收块恢复补齐后的符号、档位和坐标，保留实际收包行号。"""
     if packet.received is None:
         raise ValueError('attribute signal required for rendering')
-    geom = Geometry(rx.frame[:3], rx.frame[3:], 16)
-    attr.set_scene_geometry(geom)
     offsets = np.r_[0, packet.counts.cumsum()]
     slots = torch.arange(BLOCK, device=unit.device)
     for i in range(0, len(packet.counts), batch):
@@ -174,8 +173,14 @@ def _decode_batches(attr, packet, rx, batch, unit):
         xyz[live] = part
         highest = int(q.max())
         width = 2*THREE_RATES[highest]
-        y, _ = attr.receive(z[..., :width], rx.gains[i:i+n, :highest], q, xyz, 10.,
-                            noise_variance=rx.power*.5)
+        yield rows, part, live, z[..., :width], rx.gains[i:i+n, :highest], q, xyz
+
+
+def _decode_batches(attr, packet, rx, batch, unit):
+    geom = Geometry(rx.frame[:3], rx.frame[3:], 16)
+    attr.set_scene_geometry(geom)
+    for rows, part, live, z, scales, q, xyz in receiver_batches(packet, rx, batch, unit):
+        y, _ = attr.receive(z, scales, q, xyz, 10., noise_variance=rx.power*.5)
         f = attr.semantic.decode(y, live, xyz)
         yield rows, part, to_raw(f[live], geom, attr)
 
