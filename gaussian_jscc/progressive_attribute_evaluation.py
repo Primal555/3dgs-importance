@@ -47,6 +47,7 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
     model.eval(); model.set_scene_geometry(scene.geometry)
     rows, squared, count, energy, symbols = [], 0., 0, 0., 0
     wire_sse, wire_count = 0., 0
+    spatial_sse = None
     symbol_sum, symbol_products, symbol_points = 0., 0., 0
     rates = torch.as_tensor(model.layer_config.rates, device=device)
     for data, q, first_block, proxy in sender_batches(cached, layouts, q2_proxies):
@@ -61,6 +62,10 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
                                                   first_block=first_block, q2_proxy=proxy)
             n = int(rates[q].sum())
             energy += float(wire['transmitted_power'])*n; symbols += n
+            if model.layer_config.spatial_prefix and neighbor:
+                # 与 latent_mse 同一批点，同一收包。只去掉当前层的空间增量。
+                sse = (wire['core'][active]-y[active]).square().sum()
+                spatial_sse = sse if spatial_sse is None else spatial_sse + sse
             if 'restored' in wire:
                 tier = int(q.max())
                 lo, hi = model.prefix_widths[tier-1:tier+1] if tier else (0, 0)
@@ -78,6 +83,8 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
         squared += float((yh[active]-y[active]).square().sum()); count += int(active.sum())*y.shape[-1]
         rows.append(to_raw(pred[active], scene.geometry, model).cpu())
     diagnostics = dict(latent_mse=squared/max(1, count), transmitted_power=energy/max(1, symbols))
+    if spatial_sse is not None:
+        diagnostics['pre_spatial_latent_mse'] = float(spatial_sse)/max(1, count)
     if wire_count:
         diagnostics['increment_wire_mse'] = wire_sse/wire_count
     if record_symbols:

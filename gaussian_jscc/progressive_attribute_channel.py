@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
-from .attribute_neighborhood import AttributeContextLayer, neighborhood, received_context
+from .attribute_neighborhood import AttributeContextLayer, neighborhood, received_context, spatial_increment
 from .channel_spatial import ChannelSpatialDenoiser
 from .codec import channel
 from .matched_symbol_power import SymbolPower
@@ -49,9 +49,14 @@ class LayerConfig:
     cooperative_through: int = 0
     repaired_prefix: bool = False
     separate_repairs: bool = False
+    spatial_prefix: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
+        if type(self.spatial_prefix) is not bool or (self.spatial_prefix and (
+                not self.attribute_context or not self.wire_repair or self.repaired_prefix or
+                self.separate_repairs or self.q2_sender_final_tiers or self.cooperative_through)):
+            raise ValueError('空间前缀实验需要基线的逐段码字修复和分组属性邻域')
         if (self.rates not in (EIGHT_RATES, THREE_RATES, EXTENDED_RATES, SINGLE48_RATES) or
                 any(type(x) is not int or x < 1 for x in (self.hidden, self.neighbor_hidden, self.neighbors)) or
                 not math.isfinite(self.power_floor) or self.power_floor <= 0 or
@@ -102,6 +107,8 @@ class LayerConfig:
             del config['repaired_prefix']
         if not self.separate_repairs:
             del config['separate_repairs']
+        if not self.spatial_prefix:
+            del config['spatial_prefix']
         if not self.attribute_context:
             del config['attribute_context']
         if not self.q2_sender_final_tiers:
@@ -286,6 +293,16 @@ class LayeredAttributeCodec(nn.Module):
     def sender_advance(self, *args, **kwargs):
         return self.advance(*args, **kwargs)
 
+    def advance_spatial(self, signal, scales, completed, q, snr, graph, sigma, *,
+                        mode='full', focus=None, prefix_trace=None):
+        """两端共享逐层递推。发送端只用自己生成的无噪声前缀。"""
+        layer = len(completed) + 1
+        previous = completed[-1] if completed else signal.new_zeros(*q.shape, self.cfg.latent_dim)
+        core = self.advance(layer, signal, scales, previous, q >= layer, snr)
+        result = spatial_increment(self.attribute_context[layer-1], completed, core, q, graph, sigma,
+                                   mode=mode, focus=focus, prefix_trace=prefix_trace)
+        return result, core
+
     @torch.no_grad()
     def mean_q1_recovery(self, signal, scales, active, snr, first_block):
         """Integrate the frozen q1 decoder over local AWGN, independent of delivery RNG."""
@@ -371,6 +388,11 @@ class LayeredAttributeCodec(nn.Module):
                     if power is not None:
                         proxy_segments.append(power.recover(signal, gain, 0.))
                     prefix = proxy_segments if self.symbol_power is not None else segments
+                    if self.layer_config.spatial_prefix:
+                        proxy, _ = self.advance_spatial(torch.cat(prefix, -1), torch.stack(scales, 1),
+                                                        states, q.clamp_max(j), snr, graph, 0.)
+                        states.append(proxy)
+                        continue
                     previous = states[-1] if states else proxy
                     proxy = self.sender_advance(j, torch.cat(prefix, -1), torch.stack(scales, 1), previous, donors, snr)
                     if graph is not None:
@@ -416,6 +438,15 @@ class LayeredAttributeCodec(nn.Module):
                                       wire_details, increments=increments)
             if wire_details is not None:
                 wire_details['restored'] = signal
+        if self.layer_config.spatial_prefix and neighbor:
+            graph = neighborhood(self.neighbor, xyz, q > 0)
+            completed = []
+            for _ in range(highest):
+                result, core = self.advance_spatial(signal, scales, completed, q, snr, graph,
+                    math.sqrt(variance), mode=context_mode, focus=context_focus, prefix_trace=prefix_trace)
+                completed.append(result)
+            # core 已继承前面各层的完整恢复，仅缺当前层增量。
+            return result, core
         decoder_input = signal
         if increments:
             # q1 仍按原路径修复。增强段的实际观测和两种修正分别进入信道解码器。

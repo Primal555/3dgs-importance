@@ -107,18 +107,43 @@ def diagnostic_edge(q, ids, valid, focus, *, lower):
     return options & (options.long().cumsum(-1) == 1)
 
 
-def received_context(layers, states, q, graph, sigma, *, mode='full', focus=None, prefix_trace=None,
-                     observations=None):
-    """One synchronous read per arrival. Replace the old correction only where a prefix arrived."""
-    correction = torch.zeros_like(states[0])
-    result = states[0]
-    base_difference = None
+def _edges(q, graph, mode, focus):
     donor_q = gather(q, graph.ids)
     edge = None
     if mode != 'full':
         if focus not in (1, 2, 3) or mode not in ('low_off', 'low_base', 'high_base'):
             raise ValueError('invalid receiver context diagnostic')
         edge = diagnostic_edge(q, graph.ids, graph.valid, focus, lower=mode != 'high_base')
+    return donor_q, edge
+
+
+def spatial_increment(layer, completed, core, q, graph, sigma, *, mode='full', focus=None, prefix_trace=None):
+    """前缀按到达顺序推进一次。只有本点或可见邻居收到新段时才加本层增量。"""
+    level = len(completed) + 1
+    donor_q, edge = _edges(q, graph, mode, focus)
+    tiers, donors = q.clamp_max(level), donor_q.clamp_max(level)
+    valid = graph.valid
+    # low_base 在第 1 层保留该边，后续层直接继承这份状态，避免重复加回。
+    if mode == 'low_off' or (mode == 'low_base' and level > 1):
+        valid = valid & ~edge
+    elif mode == 'high_base':
+        donors = torch.where(edge, donors.clamp_max(focus), donors)
+    states = [*completed, core]
+    delta = layer.receiver(states, tiers, graph, sigma, valid=valid, donor_tiers=donors)
+    arrived = (tiers == level) | (valid & (donors == level)).any(-1)
+    result = torch.where(arrived[..., None], core + delta, core)
+    if prefix_trace is not None:
+        prefix_trace.append((result, tiers, donors, graph, sigma))
+    return result
+
+
+def received_context(layers, states, q, graph, sigma, *, mode='full', focus=None, prefix_trace=None,
+                     observations=None):
+    """One synchronous read per arrival. Replace the old correction only where a prefix arrived."""
+    correction = torch.zeros_like(states[0])
+    result = states[0]
+    base_difference = None
+    donor_q, edge = _edges(q, graph, mode, focus)
     for level, layer in enumerate(layers[:len(states)], 1):
         tiers = q.clamp_max(level)
         donors = donor_q.clamp_max(level)

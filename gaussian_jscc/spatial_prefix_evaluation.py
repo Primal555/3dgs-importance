@@ -1,0 +1,124 @@
+"""用相同的坐标 JSCC、布局和噪声，对照同阶段的两套三档属性收发器。"""
+import argparse
+from dataclasses import replace
+from pathlib import Path
+from statistics import mean
+
+import torch
+
+from .budgeted_allocation_evaluation import tier_hash
+from .context_allocation_cost import AllocationUses
+from .context_curve_experiment import SCENES, specs_for, start
+from .context_wire_calibration import Transmission
+from .context_wire_experiment import METRICS, receive, tiers
+from .displacement_evaluation import reference_views, restore_context
+from .displacement_experiment import base_args
+from .online_geometry_scene import decoded_scene, sources
+from .online_geometry_training import load, read, write
+from .progressive_attribute_channel import state_digest
+from .progressive_attribute_experiment import _same_q1_inputs
+from .value_experiment import codec
+
+
+def channel_pair(baseline, trial, records, device):
+    base, new = load(baseline), load(trial)
+    a, b = base['plan'], new['plan']
+    if (a['channel'].get('spatial_prefix') or b['channel'] != dict(a['channel'], spatial_prefix=True)
+            or not _same_q1_inputs(a, b) or a['settings']['snr'] != 10.
+            or any(a.get(k) != b.get(k) for k in ('schedule', 'wire_repair', 'attribute_context',
+                    'local_response', 'render_stability', 'objective', 'bootstrap_objective'))):
+        raise ValueError('对照需使用相同的信道训练计划和语义起点')
+    models = {key: restore_context(saved, records, device, through=3)
+              for key, saved in [('baseline', base), ('spatial', new)]}
+    # 对照沿用同一份语义、q1 和码字修复权重。坐标模型的历史绑定只用于加载坐标侧。
+    frozen = ('semantic.', 'encoders.0.', 'decoders.0.', 'attribute_context.0.', 'wire_repair.layers.0.')
+    if len({state_digest({k: v for k, v in s['state'].items() if k.startswith(frozen)})
+            for s in (base, new)}) != 1:
+        raise ValueError('对照的语义或 q1 权重发生漂移')
+    return models
+
+
+def summarize(rows):
+    result = {}
+    for arm in ('baseline', 'spatial'):
+        stats = {path: {k: mean(r[arm][path][k] for r in rows) for k in METRICS}
+                 for path in ('finite_attribute', 'awgn')}
+        stats['noise_mse'] = {k: stats['awgn'][k]-stats['finite_attribute'][k]
+                              for k in ('source_mse', 'photo_mse')}
+        result[arm] = stats
+    result['paired_change'] = {path: {k: v-result['baseline'][path][k] for k, v in scores.items()}
+                               for path, scores in result['spatial'].items()}
+    result.update(uses=rows[0]['uses'], fields=rows[0]['fields'], trials=len(rows))
+    return result
+
+
+@torch.no_grad()
+def run(args):
+    torch.set_num_threads(2)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    # 按原身份恢复量程、坐标和块增益，两个待比模型均重新编码各自的属性及增益。
+    args.phase = 'check'
+    model, _, records, config, objective, geometry = codec(args, SCENES)
+    models = channel_pair(args.baseline, args.trial, records, args.device)
+    plan = dict(version='spatial_prefix_paired_v1', geometry=geometry, batch=args.batch,
+                attributes={k: v.identity() for k, v in models.items()}, trials=3, snr_db=10.,
+                layouts=['q1', 'q2', 'q3', 'b80'], test_views={k: v['test_view_names'] for k, v in records.items()},
+                finite_attribute='clean attribute symbols with the same received JSCC coordinates and gains',
+                cost='actual complex channel uses in each transmission, public tier order and block lengths')
+    start(args, plan)
+    results = {}
+    for scene in sources(args.manifest, args.root, records, evaluation=True):
+        specs = specs_for(scene, 'test', config, plan['trials'])
+        measure = reference_views(scene, specs[0], args.device, objective=objective, only_spec=True)
+        results[scene.name] = {}
+        for layout in plan['layouts']:
+            q = tiers(scene, layout, args.reference)
+            fields = AllocationUses(scene, q, 3).fields
+            directory = args.out/scene.name/layout
+            directory.mkdir(parents=True, exist_ok=True)
+            rows = []
+            digest = tier_hash(q)
+            for index, spec in enumerate(specs):
+                path = directory/f'{index}.json'
+                meta = dict(scene=scene.name, layout=layout, tier_sha256=digest, draw=spec.draw,
+                            views=list(spec.views), fields=fields, uses=sum(fields.values()))
+                row = read(path) if path.exists() else dict(meta)
+                if any(row[k] != v for k, v in meta.items()):
+                    raise ValueError('续测时档位、计费、视角或噪声发生变化')
+                rows.append(row)
+            for key, attr in models.items():
+                if all(key in row for row in rows):
+                    continue
+                tx = Transmission(attr, scene, q, config.attribute_batch, args.batch)
+                for index, row in enumerate(rows):
+                    if key in row:
+                        continue
+                    packet, rx = receive(model, attr, scene, tx, row['draw'], fields)
+                    clean = decoded_scene(attr, tx.clean, replace(rx, power=0.), args.batch)
+                    row[key] = dict(finite_attribute=measure(clean))
+                    del clean
+                    row[key]['awgn'] = measure(decoded_scene(attr, packet, rx, args.batch))
+                    write(directory/f'{index}.json', row)
+                    del packet, rx
+                del tx
+            if layout == 'q1' and any(abs(r['baseline'][p][k]-r['spatial'][p][k]) > 1.e-5
+                                      for r in rows for p in ('awgn', 'finite_attribute') for k in METRICS):
+                raise RuntimeError('q1 同包检查未通过')
+            summary = summarize(rows)
+            results[scene.name][layout] = summary
+            print(scene.name, layout, summary['paired_change'], flush=True)
+            write(args.out/'progress.json', results)
+        del measure
+    if set(results) != set(SCENES):
+        raise ValueError('缺少联合链路测试场景')
+    write(args.out/'complete.json', results)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    base_args(parser)
+    for key in ('attribute', 'snapshot', 'gain-checkpoint', 'center-run', 'reference', 'baseline', 'trial'):
+        parser.add_argument('--'+key, type=Path, required=True)
+    parser.add_argument('--batch', type=int, default=192)
+    parser.add_argument('--resume', action='store_true')
+    run(parser.parse_args())

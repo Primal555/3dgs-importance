@@ -89,7 +89,11 @@ class BlockReplay:
     def advance(self, signal, prefix):
         previous = prefix[-1] if prefix else signal.new_zeros(*self.q.shape, self.attr.cfg.latent_dim)
         for tier in range(len(prefix)+1, self.last+1):
-            previous = self.attr.advance(tier, signal, self.scales, previous, self.q >= tier, 10.)
+            if self.attr.layer_config.spatial_prefix:
+                previous, _ = self.attr.advance_spatial(signal, self.scales, prefix, self.q, 10.,
+                                                        self.graph, self.sigma)
+            else:
+                previous = self.attr.advance(tier, signal, self.scales, previous, self.q >= tier, 10.)
             prefix.append(previous)
         return prefix
 
@@ -102,7 +106,9 @@ class BlockReplay:
             signal[..., lo:hi] += (factors[0]-1)*own + (factors[1]-1)*peer
             states = self.advance(signal, states[:tier-1])
         layers = self.attr.attribute_context
-        if self.last_covers_all:
+        if self.attr.layer_config.spatial_prefix:
+            y = states[-1]
+        elif self.last_covers_all:
             # 最后一段覆盖每个有效点时，先前各段的邻域修正都会被同步替换。
             delta = layers[self.last-1].receiver(states, self.q, self.graph, self.sigma,
                                                  donor_tiers=self.donors)
