@@ -139,6 +139,15 @@ def run(args):
                 archive_plan=digest(args.cross/'plan.json'), scenes=list(TRAIN), snr_db=10., fraction=.8,
                 seed=args.seed, epochs=20, supervision='paired block directional derivative, one swap per block',
                 draws=3, views=32, train_batch=args.train_batch, radius=radius, split='validation')
+    previous = args.replicated_from
+    if previous is not None:
+        from .priority_panels import PANELS, DRAWS, VIEWS
+        if read(previous/'plan.json') != plan or not (previous/'complete.json').is_file():
+            raise ValueError('首轮配对训练的版本、种子、链路或批量不匹配')
+        plan.update(version='priority_residual_panels_v2', views=PANELS*VIEWS,
+                    draws=PANELS*DRAWS, views_per_draw=VIEWS, panels=PANELS,
+                    prior_run=str(previous.resolve()), prior_model=digest(previous/'model.pt'),
+                    targets='agreement between independent balanced halves, fallback to frozen pair logits')
     start(args, plan)
     scenes, samples = {}, []
     for index, scene in enumerate(sources(args.manifest, args.root, records)):
@@ -158,8 +167,14 @@ def run(args):
         if tier_hash(original) != read(origin/'summary.json')['tier_sha256'] or sum(fields.values()) > cap:
             raise ValueError('基础排序未复现 A 组名单或超过预算')
         print(scene.name, 'baseline matched', sum(fields.values()), flush=True)
-        pair, gap, head, gain = collect(scene, model, attr, config, objective, base, score, fields,
-                                        folder, args.seed+index, args.train_batch, radius)
+        inputs = (scene, model, attr, config, objective, base, score, fields, folder,
+                  args.seed+index, args.train_batch, radius)
+        if previous is not None:
+            from .priority_cache import collect_panels
+            pair, gap, head, gain = collect_panels(*inputs, training_specs(scene, args.seed+index),
+                                                  previous, args.memory_fraction)
+        else:
+            pair, gap, head, gain = collect(*inputs)
         x = torch.cat([features(policy.data, base, score, slice(i, i+48))
                        for i in range(0, len(base), 48)])
         r, a, b, _ = pair.T
@@ -167,7 +182,8 @@ def run(args):
         scenes[scene.name] = scene, base, score, x, ref, fields
         del policy, ranking
     dataset = [torch.cat(items) for items in zip(*samples)]
-    net = fit(*dataset, radius, args.seed, args.device, epochs=plan['epochs'])
+    net = fit(*dataset, radius, args.seed, args.device, epochs=plan['epochs'],
+              replicated=previous is not None)
     save(args.out/'model.pt', dict(plan=plan, state=net.state_dict(), input_dim=dataset[0].size(-1)))
     results = {}
     for name, (scene, base, score, x, ref, fields) in scenes.items():
@@ -187,6 +203,14 @@ def run(args):
             point = assess(folder, model, attr, scene, adjusted, specs, config, objective, measure, ref*80//100, ref)
             results[name] = report(base, adjusted, prior, point, folder, origin)
             del measure
+        if previous is not None:
+            first = read(previous/'complete.json')['results'][name]
+            if first['baseline'] != prior:
+                raise ValueError('首轮和本轮验证对照不一致')
+            current = results[name]['corrected']
+            results[name]['minus_v1'] = {k: current[k]-first['corrected'][k] for k in
+                                         ('uses', 'source_psnr', 'photo_psnr', 'distortion')}
+            print(name, 'vs first residual', results[name]['minus_v1'], flush=True)
         print(name, results[name]['difference'], flush=True)
         write(args.out/'progress.json', results)
     write(args.out/'complete.json', dict(results=results))
@@ -201,5 +225,7 @@ if __name__ == '__main__':
     parser.add_argument('--memory-fraction', type=float, default=.5)
     parser.add_argument('--train-batch', type=int, default=192)
     parser.add_argument('--seed', type=int, default=19341)
+    parser.add_argument('--replicated-from', type=Path,
+                        help='第一版完整 run 目录。启用三组训练视角与每对十二次噪声的重复监督')
     parser.add_argument('--resume', action='store_true')
     run(parser.parse_args())

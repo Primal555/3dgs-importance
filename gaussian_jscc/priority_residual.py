@@ -111,10 +111,17 @@ def pair_logits(net, x, gap, head):
 
 
 @torch.enable_grad()
-def fit(x, gap, head, gain, radius, seed, device, epochs=20):
+def fit(x, gap, head, gain, radius, seed, device, epochs=20, *, replicated=False):
     if x.ndim != 3 or x.size(1) != 2 or not x.isfinite().all() or (gap > 0).any():
         raise ValueError('交换样本必须依次输入低档和高档点，并使用旧版降序排名')
-    target, w = targets(gain, head)
+    if replicated:
+        from .priority_panels import panel_targets
+        target, w = panel_targets(gap, head, gain, radius)
+        take = w > 0
+        x, gap, head, target, w = [z[take] for z in (x, gap, head, target, w)]
+        w = w/w.mean()
+    else:
+        target, w = targets(gain, head)
     torch.manual_seed(seed)
     net = PriorityResidual(x.size(-1), radius).to(device)
     opt = torch.optim.AdamW(net.parameters(), lr=.001)
