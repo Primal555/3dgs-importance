@@ -16,6 +16,14 @@ from gaussian_jscc.progressive_allocation_codec import allocated_packet
 from test_cooperative_link import build
 
 
+def test_scene_transition_recovers_allocator_reservations_within_process_cap(monkeypatch):
+    mib = 2**20
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda: (5000*mib, 24000*mib))
+    monkeypatch.setattr(torch.cuda, 'memory_reserved', lambda: 6000*mib)
+    assert cache.resident_limit(.34) == (8160-3300)*mib
+    assert cache.resident_limit(.5) == (11000-3300)*mib
+
+
 def test_coverage_keeps_first_four_and_deduplicates_sparse_blocks():
     s = torch.linspace(-1., 1., 256).expand(5, 256)
     base = torch.bucketize(s.contiguous(), torch.tensor([-.8, -.4, .4]))
@@ -94,6 +102,10 @@ def test_shared_noise_and_clean_packet_match_original_delivery():
             torch.testing.assert_close(actual.gains, original.gains)
             assert np.array_equal(actual.points, original.points)
             assert actual.attribute_uses == fields['attributes']
+        cache.check_packet(q, 0)
+        cache.check_packet(other, 1)
+        with pytest.raises(ValueError, match='缓存收包'):
+            cache.check_packet(q, 1)
     assert check_repeat(torch.ones(10), torch.ones(10)) == 0
     with pytest.raises(ValueError):
         check_repeat(torch.ones(10), torch.zeros(10))
@@ -112,7 +124,8 @@ def test_cached_ssim_matches_value_and_gradient():
     torch.testing.assert_close(torch.autograd.grad(a, x)[0], torch.autograd.grad(b, x)[0], atol=0., rtol=0.)
 
 
-def test_collect_panels_resumes_and_reuses_only_matching_first_draws(monkeypatch, tmp_path):
+@pytest.mark.parametrize('drift', [False, True])
+def test_collect_panels_resumes_and_reuses_only_matching_first_draws(monkeypatch, tmp_path, drift):
     score = torch.linspace(-1., 1., 256).expand(3, 256)
     base = torch.bucketize(score.contiguous(), torch.tensor([-.85, -.3, .4]))
     rec = dict(train_view_names=list(range(120)), validation_view_names=[122], test_view_names=[123])
@@ -123,6 +136,7 @@ def test_collect_panels_resumes_and_reuses_only_matching_first_draws(monkeypatch
     old.mkdir(parents=True)
     new.mkdir()
     calls = []
+    verified = []
 
     def direction(before, after, ids, n, *args, **kwargs):
         return -torch.bincount(ids[ids >= 0], minlength=n).double()
@@ -139,6 +153,10 @@ def test_collect_panels_resumes_and_reuses_only_matching_first_draws(monkeypatch
 
         def start_draw(self, draw):
             self.draw = draw
+
+        def check_packet(self, q, index):
+            assert torch.equal(q, self.packets[index])
+            verified.append(index)
 
         def receive(self, model, index):
             if index > 0:
@@ -157,16 +175,23 @@ def test_collect_panels_resumes_and_reuses_only_matching_first_draws(monkeypatch
     monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda: (8*2**30, 8*2**30))
     inputs = scene, None, None, config, None, base, score, {}
     pair0, _, _, gain0 = experiment.collect(*inputs, old, 17, 192, .15)
+    if drift:
+        path = old/'draw_0_option_0.pt'
+        row = cache.load(path)
+        row['gain'] *= 2
+        cache.save(path, row)
     initial = experiment.training_specs(scene, 17)
     args = *inputs, new, 17, 192, .15, initial, old.parent, .34
     with pytest.raises(RuntimeError, match='模拟采集中断'):
         cache.collect_panels(*args)
-    assert calls == [(initial[1][0], 1), (initial[1][0], 5)]
+    assert calls == [(initial[1][0], 1), (initial[1][0], 2 if drift else 5)]
+    assert verified == ([0, 1] if drift else [])
     pair, _, _, gain = cache.collect_panels(*args)
     assert gain.shape == (len(pair), 12) and torch.equal(pair[:len(pair0)], pair0)
     assert torch.equal(gain[:len(pair0), :3], gain0)
-    assert len(list(new.glob('panel_*.pt'))) == len(set(calls)) == 12*12-11
-    assert len(calls) == 12*12-11+1
+    expected = 12*12 if drift else 12*12-11
+    assert len(list(new.glob('panel_*.pt'))) == len(set(calls)) == expected
+    assert len(calls) == expected+1
     monkeypatch.setattr(cache, 'SenderCache', None)
     assert torch.equal(cache.collect_panels(*args)[-1], gain)
     with pytest.raises(ValueError, match='缓存'):

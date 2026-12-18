@@ -2,6 +2,7 @@
 from dataclasses import replace
 import time
 
+import numpy as np
 import torch
 
 from .allocation_distortion import _target_stats, ssim_map
@@ -68,6 +69,17 @@ class SenderCache:
             raise ValueError('实发开销与基础名单不符')
         return decoded_scene(self.attr, packet, rx, self.batch)
 
+    def check_packet(self, q, index):
+        """逐项核对当前噪声下原始编码与缓存重放的收包，隔离后续坐标解码的数值变化。"""
+        p, _ = allocated_packet(self.scene, self.attr, original_order(self.scene, q), 3, 10.,
+                                self.draw, self.chunk, encode_batch=self.batch)
+        tx, ids, _ = self.packets[index]
+        cached = add_noise(tx, ids, self.noise.flatten(0, 1), self.attr)
+        if (p.attribute_uses != cached.attribute_uses or not np.array_equal(p.points, cached.points)
+                or not np.array_equal(p.counts, cached.counts) or not torch.equal(p.tiers, cached.tiers)
+                or not torch.equal(p.gains, cached.gains) or not torch.equal(p.received, cached.received)):
+            raise ValueError('缓存收包与原编码的信号、行序或成本不一致')
+
 
 class RenderTargets:
     """同一组训练相机共用源图和双精度 SSIM 统计。超过显存预算的目标驻留主存。"""
@@ -109,12 +121,26 @@ def checked_record(path, meta, ix):
     return row['gain']
 
 
+TOLERANCE = .005
+
+
+def relative_error(new, old):
+    return float((new-old).norm()/old.norm().clamp_min(1.e-20))
+
+
 def check_repeat(new, old):
-    """同一布局与噪声对照旧实现。渲染梯度的并行累加允许微小浮点差。"""
-    relative = float((new-old).norm()/old.norm().clamp_min(1.e-20))
-    if not relative < .005:
+    """渲染梯度的并行累加允许微小浮点差。"""
+    relative = relative_error(new, old)
+    if not relative < TOLERANCE:
         raise ValueError(f'缓存与原训练的梯度差异过大 {relative}')
     return relative
+
+
+def resident_limit(fraction):
+    # 场景切换后，PyTorch 仍可能持有上一场景的空闲显存。这部分可用于当前缓存。
+    free, total = torch.cuda.mem_get_info()
+    reusable = torch.cuda.memory_reserved()
+    return min(int(total*fraction), free+reusable) - 3300*2**20
 
 
 @torch.no_grad()
@@ -130,14 +156,14 @@ def collect_panels(scene, model, attr, config, objective, base, score, fields, f
     hashes = [tier_hash(q) for q, _ in options]
     base_hash = tier_hash(base)
     groups = [group_ids(base, q) for q, _ in options]
-    free, total = torch.cuda.mem_get_info()
     # 保留收包、解码、掩码反传与栅格化工作区，布局超出常驻限额时复用锁页内存。
-    limit = min(int(total*fraction), free+torch.cuda.memory_allocated()) - 3300*2**20
+    limit = resident_limit(fraction)
     sender = None
     timing = dict(pairs=len(pair), layouts=len(options), unique_points=int(torch.unique(
         r[:, None]*base.size(1)+pair[:, 1:3]).numel()))
     print(scene.name, 'expanded', timing, 'cache limit MiB', limit//2**20, flush=True)
     gains = []
+    reuse = True
     for v, views in enumerate(panels):
         targets = None
         for rep in range(DRAWS):
@@ -150,7 +176,7 @@ def collect_panels(scene, model, attr, config, objective, base, score, fields, f
             for j, ((q, ix), ids) in enumerate(zip(options, groups)):
                 path = folder/f'panel_{v}_{rep}_{j:02d}.pt'
                 meta = dict(draw=draw, views=views, base=base_hash, candidate=hashes[j], fields=fields)
-                old = origin/f'draw_{step}_option_{j}.pt' if step < len(draws) and j < 4 else None
+                old = origin/f'draw_{step}_option_{j}.pt' if reuse and step < len(draws) and j < 4 else None
                 # 复算第一份作工程校验，其余完全相同的历史监督直接只读复用。
                 if old is not None and (step or j):
                     chunks.append(checked_record(old, meta, ix))
@@ -170,7 +196,7 @@ def collect_panels(scene, model, attr, config, objective, base, score, fields, f
                         targets = RenderTargets(cameras, ref, sender.device, objective, limit)
                         print(scene.name, 'panel', v+1, 'host targets', targets.host, 'resident MiB',
                               torch.cuda.memory_allocated()//2**20, flush=True)
-                        del lookup, ref
+                        del lookup
                     begin = time.monotonic()
                     if before is None:
                         sender.start_draw(draw)
@@ -178,19 +204,34 @@ def collect_panels(scene, model, attr, config, objective, base, score, fields, f
                     after = sender.receive(model, j+1)
                     delta = directional(before, after, ids, 2*len(base), cameras, targets, targets, clean=False)
                     gain = labels(delta[None])[0, :, 1]
-                    del after
                     if gain[~(base != q).any(1)].count_nonzero():
                         raise ValueError('未干预的块出现收益标签')
                     selected = gain[ix[:, 0]]
                     seconds = time.monotonic()-begin
-                    repeat = None
+                    repeat = paired = None
                     if old is not None:
-                        repeat = check_repeat(selected, checked_record(old, meta, ix))
+                        repeat = relative_error(selected, checked_record(old, meta, ix))
                         print(scene.name, 'repeat relative error', repeat, flush=True)
-                    save(path, dict(meta=meta, ix=ix, gain=selected, seconds=seconds, repeat=repeat))
+                        if not repeat < TOLERANCE:
+                            # 历史记录漂移时，逐项校验收包，再固定两份解码点云核对原渲染和缓存渲染。
+                            # 两项均通过才允许继续，本场景全部重新采集。
+                            sender.check_packet(base, 0)
+                            sender.check_packet(q, j+1)
+                            direct = directional(before, after, ids, 2*len(base), cameras, ref, objective,
+                                                 clean=False)
+                            paired = check_repeat(selected, labels(direct[None])[0, ix[:, 0], 1])
+                            print(scene.name, 'matched packets, paired relative error', paired,
+                                  'recollecting all draws', flush=True)
+                    del after
+                    save(path, dict(meta=meta, ix=ix, gain=selected, seconds=seconds, repeat=repeat, paired=paired))
                     print(scene.name, 'draw', step+1, 'option', j+1, 'seconds', round(seconds, 2),
                           'peak MiB', torch.cuda.max_memory_allocated()//2**20, flush=True)
                 chunks.append(checked_record(path, meta, ix))
+                if not step and not j:
+                    first = load(path)
+                    reuse = first['repeat'] < TOLERANCE
+                    if not reuse and not (first.get('paired') is not None and first['paired'] < TOLERANCE):
+                        raise ValueError('历史配对差异过大，缺少同次收包与渲染验证')
             del before
             gains.append(torch.cat(chunks))
         del targets
