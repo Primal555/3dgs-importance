@@ -17,6 +17,7 @@ from .position_delivery import delivered_positions
 from .progressive_pair_channel import BandMapping, PairMatcher
 from .progressive_wire_repair import ProgressiveWireRepair
 from .semantic_attribute_codec import SemanticAttributeCodec
+from .spatial_content import SpatialContentMapping
 from .successive_channel import ChannelMapping, normalize_segment
 
 
@@ -50,9 +51,15 @@ class LayerConfig:
     repaired_prefix: bool = False
     separate_repairs: bool = False
     spatial_prefix: bool = False
+    spatial_content: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
+        if type(self.spatial_content) is not bool or (self.spatial_content and (
+                not self.attribute_context or not self.wire_repair or self.repaired_prefix or
+                self.separate_repairs or self.q2_sender_final_tiers or self.cooperative_through or
+                self.spatial_prefix or self.q3_decoder_extra_hidden)):
+            raise ValueError('信道内部空间交互实验使用原版三档邻域模型和逐段码字修复')
         if type(self.spatial_prefix) is not bool or (self.spatial_prefix and (
                 not self.attribute_context or not self.wire_repair or self.repaired_prefix or
                 self.separate_repairs or self.q2_sender_final_tiers or self.cooperative_through)):
@@ -109,6 +116,8 @@ class LayerConfig:
             del config['separate_repairs']
         if not self.spatial_prefix:
             del config['spatial_prefix']
+        if not self.spatial_content:
+            del config['spatial_content']
         if not self.attribute_context:
             del config['attribute_context']
         if not self.q2_sender_final_tiers:
@@ -185,12 +194,15 @@ class LayeredAttributeCodec(nn.Module):
         if c.pair_mode != 'none' and (self.cfg.position_delivery != 'quantized' or self.cfg.position_bits != 16):
             raise ValueError('q3 pair topology requires shared XYZ16')
         self.matcher = PairMatcher(c.pair_mode) if c.pair_mode != 'none' else None
-        mappings = [BandMapping if self.matcher and j == 2 else ChannelMapping
-                    for j in range(len(self.segment_widths))]
-        self.encoders = nn.ModuleList(mappings[j](d if j == 0 else 2*d, width, c.hidden)
+        def mapping(j, inputs, outputs, **kwargs):
+            if c.spatial_content:
+                return SpatialContentMapping(inputs, outputs, c.hidden, previous_dim=d if j else 0, **kwargs)
+            cls = BandMapping if self.matcher and j == 2 else ChannelMapping
+            return cls(inputs, outputs, c.hidden, **kwargs)
+        self.encoders = nn.ModuleList(mapping(j, d if j == 0 else 2*d, width)
                                       for j, width in enumerate(self.segment_widths))
-        self.decoders = nn.ModuleList(mappings[j-1](2*rate+j+(d if j > 1 else 0),
-            d, c.hidden, residual=j > 1,
+        self.decoders = nn.ModuleList(mapping(j-1, 2*rate+j+(d if j > 1 else 0),
+            d, residual=j > 1,
             **({'extra_hidden': c.q3_decoder_extra_hidden} if j == 3 and c.q3_decoder_extra_hidden else {}))
             for j, rate in enumerate(c.rates[1:], 1))
         if c.separate_repairs:
@@ -263,7 +275,7 @@ class LayeredAttributeCodec(nn.Module):
         return suffix.repeat(1, 2)
 
     def advance(self, layer, received, scales, previous, active, snr, *, pair=None, decoder=None,
-                increments=None):
+                increments=None, graph=None):
         prefix = received[..., :self.prefix_widths[layer]]
         gains = torch.cat([scales[:, j:j+1].expand(-1, width)
                            for j, width in enumerate(self.segment_widths[:layer])], dim=1)
@@ -277,7 +289,9 @@ class LayeredAttributeCodec(nn.Module):
             inputs.append(previous if pair is None else pair.transform(previous))
         value = torch.cat(inputs, -1)
         decoder = self.decoders[layer-1] if decoder is None else decoder
-        if increments and layer > 1:
+        if self.layer_config.spatial_content:
+            delta = decoder(value, snr, graph=graph, active=active, previous=previous)
+        elif increments and layer > 1:
             # q2 只读自身增量，q3 可重新决定如何使用 q2 和 q3 的修正。两路均按原块尺度还原。
             scale = gains[:, None, self.prefix_widths[1]:]
             own, peer = zip(*increments[:layer-1])
@@ -364,6 +378,9 @@ class LayeredAttributeCodec(nn.Module):
             if j == 3 and self.matcher is not None:
                 pair = self.matcher.layout(xyz, q)
                 raw = self.encoders[j-1](pair.transform(inputs), snr, pair.high)
+            elif self.layer_config.spatial_content:
+                raw = self.encoders[j-1](inputs, snr, graph=graph, active=donors,
+                                         previous=states[-1] if states else None)
             else:
                 raw = self.encoders[j-1](inputs, snr)
             if j == 2 and q2_adjust is not None:
@@ -394,7 +411,8 @@ class LayeredAttributeCodec(nn.Module):
                         states.append(proxy)
                         continue
                     previous = states[-1] if states else proxy
-                    proxy = self.sender_advance(j, torch.cat(prefix, -1), torch.stack(scales, 1), previous, donors, snr)
+                    proxy = self.sender_advance(j, torch.cat(prefix, -1), torch.stack(scales, 1), previous, donors, snr,
+                                                graph=graph)
                     if graph is not None:
                         states.append(proxy)
                         observations = None
@@ -438,8 +456,9 @@ class LayeredAttributeCodec(nn.Module):
                                       wire_details, increments=increments)
             if wire_details is not None:
                 wire_details['restored'] = signal
+        graph = (neighborhood(self.neighbor, xyz, q > 0) if self.attribute_context is not None
+                 and (neighbor or self.layer_config.spatial_content) else None)
         if self.layer_config.spatial_prefix and neighbor:
-            graph = neighborhood(self.neighbor, xyz, q > 0)
             completed = []
             for _ in range(highest):
                 result, core = self.advance_spatial(signal, scales, completed, q, snr, graph,
@@ -456,12 +475,12 @@ class LayeredAttributeCodec(nn.Module):
         states = []
         for j in range(1, highest+1):
             pair = self.matcher.layout(xyz, q) if j == 3 and self.matcher is not None else None
-            previous = self.advance(j, decoder_input, scales, previous, q >= j, snr, pair=pair, increments=increments)
+            previous = self.advance(j, decoder_input, scales, previous, q >= j, snr, pair=pair,
+                                    increments=increments, graph=graph)
             if self.attribute_context is not None:
                 states.append(previous)
         core = previous
         if neighbor and self.attribute_context is not None:
-            graph = neighborhood(self.neighbor, xyz, q > 0)
             variance = 10**(-snr/10)/2 if noise_variance is None else noise_variance
             previous = received_context(self.attribute_context, states, q, graph, math.sqrt(variance),
                                         mode=context_mode, focus=context_focus, prefix_trace=prefix_trace,

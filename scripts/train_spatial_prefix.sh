@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 使用三场景基线的第一档末步。联合链路只比较同阶段的信道模型。
+# 两组独立对照共用三场景轮换和联合链路验证。
 set -euo pipefail
 umask 077
 root=$(realpath "${1:?需要项目数据根目录}")
@@ -12,10 +12,17 @@ export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NU
 base="$store/attribute_context_stable_gpu2_20261210_015850/checkpoints"
 sem="$store/semantic_private128_8train4heldout_gpu0_20261204_112030/split_g40_dc16_sh72_128/checkpoints/final.pt"
 manifest="${MANIFEST:-$root/configs/attribute_context_three_scenes.json}"
+case "${3:-prefix}" in
+    prefix) variant=(--spatial-prefix-from "$base/layer_01.pt")
+            title='从 q1 末步重训 q2、q3' ;;
+    content) variant=(--spatial-content --xyz-compression delta_zlib)
+             title='从 q1 重训各档信道收发器内部空间交互' ;;
+    *) echo "实验选项应为 prefix 或 content" >&2; exit 2 ;;
+esac
 channel=(
     --semantic-checkpoint "$sem" --out "$out/channel" --manifest "$manifest"
     --train-scenes truck playroom bonsai --three-tier-scratch
-    --attribute-context --stable-context-render --wire-repair --spatial-prefix-from "$base/layer_01.pt"
+    --attribute-context --stable-context-render --wire-repair "${variant[@]}"
     --bootstrap-steps 12000 --bootstrap-finite-steps 2400 --render-steps 750 --render-finite-steps 150
     --neighbor-steps 0 --latent-weight 1 --attribute-weight 0.02 --local-response-weight 0.1
     --views-per-step 32 --validate-every 250 --save-every 250 --snr 10 --seed 42 --trials 4
@@ -42,7 +49,7 @@ flock -n 8 || exit 1
 echo "$$" >"$out/main.pid"
 if [[ ! -f "$out/channel/complete.json" ]]; then
     if [[ -f "$out/channel/checkpoints/latest.pt" ]]; then channel+=(--resume); fi
-    echo "$(date -Is) 从 q1 末步重训 q2、q3"
+    echo "$(date -Is) $title"
     "$py" -u -m gaussian_jscc.progressive_attribute_experiment "${channel[@]}" >>"$out/channel.log" 2>&1
 fi
 test -s "$out/channel/complete.json"

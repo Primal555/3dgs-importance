@@ -93,7 +93,8 @@ class BlockReplay:
                 previous, _ = self.attr.advance_spatial(signal, self.scales, prefix, self.q, 10.,
                                                         self.graph, self.sigma)
             else:
-                previous = self.attr.advance(tier, signal, self.scales, previous, self.q >= tier, 10.)
+                previous = self.attr.advance(tier, signal, self.scales, previous, self.q >= tier, 10.,
+                                             graph=self.graph)
             prefix.append(previous)
         return prefix
 

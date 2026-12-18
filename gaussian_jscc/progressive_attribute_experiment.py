@@ -83,6 +83,8 @@ def parser():
                    help='继承 q1，增强层解码器分别投影带噪观测、逐点修正和邻域修正')
     p.add_argument('--spatial-prefix-from', metavar='Q1_CHECKPOINT',
                    help='继承基线 q1，收发两端逐层传递完成属性邻域恢复的状态')
+    p.add_argument('--spatial-content', action='store_true',
+                   help='从 q1 重训，在各段信道收发残差块内结合点特征、邻居与 SNR')
     p.add_argument('--through-tier', type=int, choices=(1, 2, 3),
                    help='train and test through this uniform tier in a three-tier scratch run')
     p.add_argument('--bootstrap-steps', type=int,
@@ -147,6 +149,10 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if args.spatial_content and (not args.attribute_context or not args.wire_repair
+            or args.spatial_prefix_from or args.repaired_prefix or args.repaired_prefix_from
+            or args.separate_repairs_from or args.q2_sender_layout_from or args.cooperative_from):
+        raise ValueError('信道内部空间交互从 q1 重训，使用原版档间传递、属性邻域和码字修复')
     if args.spatial_prefix_from and (not args.attribute_context or not args.wire_repair
             or args.repaired_prefix or args.repaired_prefix_from or args.separate_repairs_from
             or args.q2_sender_layout_from or args.cooperative_from or args.through_tier == 1):
@@ -221,7 +227,7 @@ def prepare(args):
     cfg = LayerConfig(rates=THREE_RATES if three else EIGHT_RATES, hidden=args.hidden,
                       symbol_power=args.symbol_power, wire_repair=args.wire_repair, attribute_context=args.attribute_context,
                       repaired_prefix=args.repaired_prefix, separate_repairs=bool(args.separate_repairs_from),
-                      spatial_prefix=bool(args.spatial_prefix_from),
+                      spatial_prefix=bool(args.spatial_prefix_from), spatial_content=args.spatial_content,
                       q2_sender_final_tiers=bool(args.q2_sender_layout_from),
                       cooperative_through=args.through_tier if args.cooperative_from else 0)
     last_tier = 1 if args.q1_content_gate or args.q1_shape_supervision else args.through_tier or cfg.layer_count
@@ -236,7 +242,7 @@ def prepare(args):
                                'local_response_weight', 'symbol_power', 'wire_repair', 'repaired_prefix', 'through_tier',
                                'bootstrap_finite_steps', 'render_finite_steps', 'attribute_context', 'train_scenes',
                                'stable_context_render', 'q2_sender_layout_from', 'cooperative_from', 'repaired_prefix_from',
-                               'separate_repairs_from', 'spatial_prefix_from')},
+                               'separate_repairs_from', 'spatial_prefix_from', 'spatial_content')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -246,6 +252,13 @@ def prepare(args):
         cache='frozen semantic latents in CPU RAM, rebuilt on resume; never cache noisy receiver outputs')
     if args.train_scenes:
         plan['settings']['train_scenes'] = args.train_scenes
+    if args.spatial_content:
+        from .spatial_content import MESSAGE_DIM
+        plan['spatial_content'] = dict(
+            before_residual_blocks=[2, 3], message_dim=MESSAGE_DIM, initial='zero residuals',
+            inputs='own hidden, neighboring content contrast and SNR at both ends',
+            active='same-segment hidden or earlier decoded prefix, excluding q0 and self',
+            state='original progressive recursion, outer attribute messages unchanged')
     if args.spatial_prefix_from:
         inherited = sum(p['steps'] for p in phases[:2])
         plan['initialization'] = dict(q1_checkpoint=str(Path(args.spatial_prefix_from).resolve()),
@@ -1021,6 +1034,11 @@ def run(args, max_updates, semantic, source, plan):
                      if args.stable_context_render and phase['phase'] == 'render' else float('inf'))
             norm = torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad],
                                                  limit, error_if_nonfinite=True)
+            if args.spatial_content and (step == 1 or step % 250 == 0):
+                for side, mappings in [('tx', model.encoders), ('rx', model.decoders)]:
+                    modules = mappings[phase['stage']-1].exchange
+                    grads = [p.grad.detach().square().sum() for p in modules.parameters() if p.grad is not None]
+                    metrics['spatial_content_'+side+'_grad_norm'] = float(torch.stack(grads).sum().sqrt()) if grads else 0.
             if args.cooperative_from and mixed:
                 share = model.attribute_context[phase['stage']-1].cooperation
                 for part, module in [('tx', share.tx), ('rx', share.rx)]:

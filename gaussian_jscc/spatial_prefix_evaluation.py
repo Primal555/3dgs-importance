@@ -23,15 +23,20 @@ from .value_experiment import codec
 def channel_pair(baseline, trial, records, device):
     base, new = load(baseline), load(trial)
     a, b = base['plan'], new['plan']
-    if (a['channel'].get('spatial_prefix') or b['channel'] != dict(a['channel'], spatial_prefix=True)
+    content = b['channel'].get('spatial_content', False)
+    option = 'spatial_content' if content else 'spatial_prefix'
+    if (a['channel'].get('spatial_prefix') or a['channel'].get('spatial_content')
+            or b['channel'] != {**a['channel'], option: True}
             or not _same_q1_inputs(a, b) or a['settings']['snr'] != 10.
             or any(a.get(k) != b.get(k) for k in ('schedule', 'wire_repair', 'attribute_context',
                     'local_response', 'render_stability', 'objective', 'bootstrap_objective'))):
         raise ValueError('对照需使用相同的信道训练计划和语义起点')
     models = {key: restore_context(saved, records, device, through=3)
               for key, saved in [('baseline', base), ('spatial', new)]}
-    # 对照沿用同一份语义、q1 和码字修复权重。坐标模型的历史绑定只用于加载坐标侧。
-    frozen = ('semantic.', 'encoders.0.', 'decoders.0.', 'attribute_context.0.', 'wire_repair.layers.0.')
+    # 内部交互从 q1 开始训练，只有前缀递推实验继承基线 q1。
+    frozen = ('semantic.',)
+    if not content:
+        frozen += ('encoders.0.', 'decoders.0.', 'attribute_context.0.', 'wire_repair.layers.0.')
     if len({state_digest({k: v for k, v in s['state'].items() if k.startswith(frozen)})
             for s in (base, new)}) != 1:
         raise ValueError('对照的语义或 q1 权重发生漂移')
@@ -60,7 +65,9 @@ def run(args):
     args.phase = 'check'
     model, _, records, config, objective, geometry = codec(args, SCENES)
     models = channel_pair(args.baseline, args.trial, records, args.device)
-    plan = dict(version='spatial_prefix_paired_v1', geometry=geometry, batch=args.batch,
+    content = models['spatial'].layer_config.spatial_content
+    plan = dict(version='spatial_content_paired_v1' if content else 'spatial_prefix_paired_v1',
+                geometry=geometry, batch=args.batch,
                 attributes={k: v.identity() for k, v in models.items()}, trials=3, snr_db=10.,
                 layouts=['q1', 'q2', 'q3', 'b80'], test_views={k: v['test_view_names'] for k, v in records.items()},
                 finite_attribute='clean attribute symbols with the same received JSCC coordinates and gains',
@@ -101,7 +108,7 @@ def run(args):
                     write(directory/f'{index}.json', row)
                     del packet, rx
                 del tx
-            if layout == 'q1' and any(abs(r['baseline'][p][k]-r['spatial'][p][k]) > 1.e-5
+            if not content and layout == 'q1' and any(abs(r['baseline'][p][k]-r['spatial'][p][k]) > 1.e-5
                                       for r in rows for p in ('awgn', 'finite_attribute') for k in METRICS):
                 raise RuntimeError('q1 同包检查未通过')
             summary = summarize(rows)
