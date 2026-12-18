@@ -79,8 +79,13 @@ def test_soft_targets_only_change_prior_when_both_halves_agree():
     assert torch.isfinite(net(torch.randn(5, 4))).all()
 
 
+@pytest.mark.parametrize('offload', [False, True])
 @torch.no_grad()
-def test_shared_noise_and_clean_packet_match_original_delivery():
+def test_shared_noise_and_clean_packet_match_original_delivery(monkeypatch, offload):
+    # 强制走主存缓存，跨越多段和不完整的最后一段。
+    monkeypatch.setattr(cache, 'REPLAY_CHUNK_BYTES', 17*96*4)
+    monkeypatch.setattr(torch.cuda, 'memory_allocated', lambda: 1)
+    monkeypatch.setattr(torch.Tensor, 'pin_memory', lambda *_: pytest.fail('整份布局不能长期锁页'))
     scene, endpoints = build()
     attr = endpoints['native']
     scene.order = np.random.default_rng(11).permutation(len(scene.raw))
@@ -90,33 +95,39 @@ def test_shared_noise_and_clean_packet_match_original_delivery():
     other = q.clone()
     other[0, :3] = torch.tensor([3, 2, 1])
     fields = AllocationUses(scene, original_order(scene, q), 3).fields
-    cache = SenderCache(scene, attr, 2, SimpleNamespace(attribute_batch=1), fields, q, 2**30)
+    sender = SenderCache(scene, attr, 2, SimpleNamespace(attribute_batch=1), fields, q, 0 if offload else 2**30)
     for plan in (q, other):
-        cache.append(plan)
+        sender.append(plan)
+    assert sender.host == (2 if offload else 0)
     for draw in (17, 29):
-        cache.start_draw(draw)
-        for (tx, ids, _), plan in zip(cache.packets, (q, other)):
-            actual = add_noise(tx, ids, cache.noise.flatten(0, 1), attr)
+        sender.start_draw(draw)
+        for (tx, ids, _), plan in zip(sender.packets, (q, other)):
+            actual = add_noise(tx, ids, sender.noise.flatten(0, 1), attr)
+            assert actual.received.data_ptr() != tx.received.data_ptr()
             original, _ = allocated_packet(scene, attr, original_order(scene, plan), 3, 10., draw, 1, encode_batch=2)
             torch.testing.assert_close(actual.received, original.received, atol=0., rtol=0.)
             torch.testing.assert_close(actual.gains, original.gains)
             assert np.array_equal(actual.points, original.points)
             assert actual.attribute_uses == fields['attributes']
-        cache.check_packet(q, 0)
-        cache.check_packet(other, 1)
+        sender.check_packet(q, 0)
+        sender.check_packet(other, 1)
         with pytest.raises(ValueError, match='缓存收包'):
-            cache.check_packet(q, 1)
+            sender.check_packet(q, 1)
     assert check_repeat(torch.ones(10), torch.ones(10)) == 0
     with pytest.raises(ValueError):
         check_repeat(torch.ones(10), torch.zeros(10))
 
 
-def test_cached_ssim_matches_value_and_gradient():
+@pytest.mark.parametrize('host', [False, True])
+def test_cached_ssim_matches_value_and_gradient(monkeypatch, host):
+    monkeypatch.setattr(torch.cuda, 'memory_allocated', lambda: 1)
+    monkeypatch.setattr(torch.Tensor, 'pin_memory', lambda *_: pytest.fail('相机缓存不能长期锁页'))
     cam = object()
     target = torch.rand(3, 32, 32)
     ref = SimpleNamespace(degree=3, white_background=False, get=lambda *_: target)
     obj = ImageDistortion('mse_ssim', 1/3)
-    cached = RenderTargets([cam], ref, 'cpu', obj, 2**30)
+    cached = RenderTargets([cam], ref, 'cpu', obj, 0 if host else 2**30)
+    assert cached.host == int(host)
     x = torch.rand_like(target, requires_grad=True)
     a = obj.combine(obj.components(x, target))
     b = cached.combine(cached.components(x, cached.get(cam, 'cpu')))

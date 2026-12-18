@@ -147,7 +147,7 @@ def collect(scene, attr, model, config, objective, base, valid, bids, fields, fo
             if not o.pairs[0, 2]:
                 clean[j] = replay.append(o.layout, clean=True)
                 if torch.cuda.memory_allocated() > limit:
-                    clean[j] = clean[j].cpu().pin_memory()
+                    clean[j] = clean[j].cpu()
             else:
                 replay.append(o.layout)
         print(scene.name, 'encoded', len(replay.packets), 'host', replay.host, 'sec',

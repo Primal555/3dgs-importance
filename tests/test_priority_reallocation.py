@@ -179,7 +179,10 @@ def test_real_supervision_combines_both_branches_and_learns_three_actions():
         supervision(base, valid, bids, feedback, .18)
 
 
-def test_complete_collection_branches_and_resume(tmp_path, monkeypatch):
+@pytest.mark.parametrize('offload', [False, True])
+def test_complete_collection_branches_and_resume(tmp_path, monkeypatch, offload):
+    monkeypatch.setattr(torch.cuda, 'memory_allocated', lambda: 1)
+    monkeypatch.setattr(torch.Tensor, 'pin_memory', lambda *_: pytest.fail('直解点云不能长期锁页'))
     scene, valid, base, bids = fixture()
     scene.name = 'truck'
     scene.record = dict(train_view_names=list(range(128)), validation_view_names=[130], test_view_names=[135])
@@ -225,7 +228,7 @@ def test_complete_collection_branches_and_resume(tmp_path, monkeypatch):
     monkeypatch.setattr(sampling, 'dense_labels', lambda *a: torch.ones(*base.shape, 7))
     args = (scene, None, None, SimpleNamespace(attribute_batch=16), None, base, valid, bids,
             {}, tmp_path, 2, 192, .5)
-    result = sampling.collect(*args)
+    result = sampling.collect(*args, offload=offload)
     k = result['pairs'][:, 2]
     assert len(seen) == 12*13+3 and len(direct_calls) == 3*4
     assert (result['direct'][k == 0] == 2).all() and not result['direct'][k > 0].any()

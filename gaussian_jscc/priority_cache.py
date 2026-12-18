@@ -20,12 +20,29 @@ from .progressive_allocation_codec import allocated_packet
 from .value_experiment import save
 
 
+# 限制主存回放时单次拷贝和噪声索引的大小。布局本身长期存放在普通主存。
+REPLAY_CHUNK_BYTES = 32 * 2**20
+
+
 def add_noise(packet, ids, noise, attr):
     """完整信道噪声先按原块行生成，再取本次传输的前缀。空尾部始终为零。"""
-    width = packet.received.shape[-1]
-    mask = attr.symbol_mask(packet.tiers, width)
-    values = packet.received.to(noise.device, non_blocking=True)+noise[ids, :width]
-    return replace(packet, received=values.masked_fill_(~mask, 0.))
+    signal = packet.received
+    width = signal.shape[-1]
+    if signal.is_cuda:
+        mask = attr.symbol_mask(packet.tiers, width)
+        values = signal + noise[ids, :width]
+        return replace(packet, received=values.masked_fill_(~mask, 0.))
+
+    # 直接写入收包缓冲区。切片只影响复制和索引，噪声仍由 start_draw 按原行号生成。
+    values = torch.empty_like(signal, device=noise.device)
+    rows = max(1, REPLAY_CHUNK_BYTES // (width * signal.element_size()))
+    for start in range(0, len(signal), rows):
+        part = slice(start, start + rows)
+        dst = values[part]
+        dst.copy_(signal[part], non_blocking=True)
+        dst.add_(noise[ids[part], :width])
+        dst.masked_fill_(~attr.symbol_mask(packet.tiers[part], width), 0.)
+    return replace(packet, received=values)
 
 
 class SenderCache:
@@ -50,7 +67,8 @@ class SenderCache:
         if not torch.equal(q.flatten()[ids.cpu()].to(self.device), packet.tiers):
             raise ValueError('配对噪声的原始行与收包行不一致')
         if torch.cuda.memory_allocated() > self.limit:
-            packet = replace(packet, received=packet.received.cpu().pin_memory())
+            # 一个场景同时保留 13 份布局，逐份锁页会让锁页申请随场景和布局数增长。
+            packet = replace(packet, received=packet.received.cpu())
             self.host += 1
         self.packets.append((packet, ids, packet.gain_counts()))
         return direct
@@ -94,8 +112,8 @@ class RenderTargets:
             target = ref.get(cam, device)
             stats = _target_stats(target)
             if torch.cuda.memory_allocated() > limit:
-                target = target.cpu().pin_memory()
-                stats = tuple(z.cpu().pin_memory() for z in stats)
+                target = target.cpu()
+                stats = tuple(z.cpu() for z in stats)
                 self.host += 1
             self.rows[id(cam)] = target
             self.by_target[id(target)] = stats
@@ -157,7 +175,7 @@ def collect_panels(scene, model, attr, config, objective, base, score, fields, f
     hashes = [tier_hash(q) for q, _ in options]
     base_hash = tier_hash(base)
     groups = [group_ids(base, q) for q, _ in options]
-    # 保留收包、解码、掩码反传与栅格化工作区，布局超出常驻限额时复用锁页内存。
+    # 保留收包、解码、掩码反传与栅格化工作区，超出常驻限额的布局转存到主存。
     limit = resident_limit(fraction)
     sender = None
     timing = dict(pairs=len(pair), layouts=len(options), unique_points=int(torch.unique(
