@@ -8,6 +8,9 @@ from .pointnet_context import gather, metric_coordinates
 from .semantic_attribute_codec import PRIVATE_ONLY, SPLIT128_LAYOUTS
 
 
+MESSAGE_WIDTHS = {'scalar12': 12, 'scalar32': 32, 'vector12': 12}
+
+
 @dataclass
 class Neighborhood:
     ids: torch.Tensor
@@ -32,7 +35,7 @@ def neighborhood(search, xyz, active):
 class AttributeMessages(nn.Module):
     """Match at the common prefix, read delivered values, gate the entire residual."""
 
-    def __init__(self, width, hidden, planned_layout=False):
+    def __init__(self, width, hidden, planned_layout=False, *, vector=False):
         super().__init__()
         self.query = nn.Linear(width, hidden, bias=False)
         self.key = nn.Linear(width, hidden, bias=False)
@@ -43,15 +46,27 @@ class AttributeMessages(nn.Module):
         self.output = nn.Linear(hidden, width, bias=False)
         self.tier_embedding = nn.Parameter(torch.zeros(4, hidden)) if planned_layout else None
         nn.init.zeros_(self.output.weight)
+        self.channel_score = None
+        if vector:
+            # Keep the initial scalar scores and the RNG stream for every other group.
+            with torch.random.fork_rng(devices=[]):
+                self.channel_score = nn.Linear(2*hidden + 2, hidden, bias=False)
+                nn.init.zeros_(self.channel_score.weight)
 
     def forward(self, states, tiers, donor_tiers, graph, valid, noise_std, layout=None):
         common = tiers[..., None].minimum(donor_tiers)
         agreement = torch.zeros_like(common, dtype=states[0].dtype)
+        affinity = None
         for level, state in enumerate(states, 1):
             query = self.query(state)[:, :, None]
             key = gather(self.key(state), graph.ids)
-            match = (query * key).sum(-1) / (key.shape[-1]**.5)
+            product = query * key
+            match = product.sum(-1) / (key.shape[-1]**.5)
             agreement = torch.where(common == level, match, agreement)
+            if self.channel_score is not None:
+                if affinity is None:
+                    affinity = torch.zeros_like(product)
+                affinity = torch.where((common == level)[..., None], product, affinity)
         # Diagnostic caps apply on individual edges; the donor's own decode stays intact.
         values = None
         for level, state in enumerate(states, 1):
@@ -66,8 +81,16 @@ class AttributeMessages(nn.Module):
             relative = relative + (self.tier_embedding[donor_plan] - self.tier_embedding[own_plan][:, :, None])
         edge = torch.cat((relative, common[..., None] / 3., donor_tiers[..., None] / 3.), -1)
         logits = agreement + self.score(edge).squeeze(-1)
-        weights = logits.masked_fill(~valid, torch.finfo(logits.dtype).min).softmax(-1) * valid
-        context = (weights[..., None] * (values + relative)).sum(2)
+        if self.channel_score is None:
+            weights = logits.masked_fill(~valid, torch.finfo(logits.dtype).min).softmax(-1) * valid
+            weights = weights[..., None]
+        else:
+            # Each channel redistributes the shared score across the same available neighbors.
+            delta = self.channel_score(torch.cat((affinity, edge), -1))
+            scores = logits[..., None] + (delta - delta.mean(-1, keepdim=True))
+            mask = valid[..., None]
+            weights = scores.masked_fill(~mask, torch.finfo(scores.dtype).min).softmax(-2) * mask
+        context = (weights * (values + relative)).sum(2)
         own = self.query(states[-1])
         gate = self.gate(torch.cat((own, context, tiers[..., None] / 3.,
                                    context.new_full((*tiers.shape, 1), noise_std)), -1)).sigmoid()
@@ -75,10 +98,11 @@ class AttributeMessages(nn.Module):
 
 
 class GroupedContext(nn.Module):
-    def __init__(self, hidden, planned_layout=False):
+    def __init__(self, hidden, planned_layout=False, *, vector=False):
         super().__init__()
         self.slices = tuple(SPLIT128_LAYOUTS[PRIVATE_ONLY].values())
-        self.groups = nn.ModuleList(AttributeMessages(end-start, hidden, planned_layout) for start, end in self.slices)
+        self.groups = nn.ModuleList(AttributeMessages(end-start, hidden, planned_layout, vector=vector)
+                                    for start, end in self.slices)
 
     def forward(self, states, tiers, graph, noise_std, *, valid=None, donor_tiers=None, planned_tiers=None):
         if donor_tiers is None:
@@ -90,10 +114,10 @@ class GroupedContext(nn.Module):
 
 
 class AttributeContextLayer(nn.Module):
-    def __init__(self, hidden=12, planned_sender=False):
+    def __init__(self, hidden=12, planned_sender=False, *, vector=False):
         super().__init__()
-        self.sender = GroupedContext(hidden, planned_sender)
-        self.receiver = GroupedContext(hidden)
+        self.sender = GroupedContext(hidden, planned_sender, vector=vector)
+        self.receiver = GroupedContext(hidden, vector=vector)
 
 
 def diagnostic_edge(q, ids, valid, focus, *, lower):

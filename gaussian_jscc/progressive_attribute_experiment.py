@@ -12,6 +12,7 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 from .attribute_context_layout import context_visits, masked_batch, sample_layout, scene_layout
+from .attribute_neighborhood import MESSAGE_WIDTHS
 from .channel_supervision_controls import color_directions
 from .cli import device_for, seed_all
 from .data import read_ply, to_raw
@@ -85,6 +86,8 @@ def parser():
                    help='继承基线 q1，收发两端逐层传递完成属性邻域恢复的状态')
     p.add_argument('--spatial-content', action='store_true',
                    help='从 q1 重训，在各段信道收发残差块内结合点特征、邻居与 SNR')
+    p.add_argument('--message-mode', choices=tuple(MESSAGE_WIDTHS), default='scalar12',
+                   help='分组属性邻域对照，分别改变消息宽度或邻居注意力')
     p.add_argument('--through-tier', type=int, choices=(1, 2, 3),
                    help='train and test through this uniform tier in a three-tier scratch run')
     p.add_argument('--bootstrap-steps', type=int,
@@ -115,6 +118,7 @@ def parser():
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--cpu-threads', type=int, default=4)
     p.add_argument('--device', default='cuda')
+    p.add_argument('--memory-fraction', type=float, help='共享显卡时限制本进程的 PyTorch 显存分配比例')
     p.add_argument('--digital-python', default=str(Path.home()/'miniforge3/envs/gs_digital/bin/python'))
     p.add_argument('--digital-device', default='cuda')
     p.add_argument('--lpips', action=argparse.BooleanOptionalAction, default=True)
@@ -149,6 +153,8 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if args.memory_fraction is not None and not 0 < args.memory_fraction <= 1:
+        raise ValueError('显存分配比例应位于 (0, 1]')
     if args.spatial_content and (not args.attribute_context or not args.wire_repair
             or args.spatial_prefix_from or args.repaired_prefix or args.repaired_prefix_from
             or args.separate_repairs_from or args.q2_sender_layout_from or args.cooperative_from):
@@ -228,6 +234,7 @@ def prepare(args):
                       symbol_power=args.symbol_power, wire_repair=args.wire_repair, attribute_context=args.attribute_context,
                       repaired_prefix=args.repaired_prefix, separate_repairs=bool(args.separate_repairs_from),
                       spatial_prefix=bool(args.spatial_prefix_from), spatial_content=args.spatial_content,
+                      message_mode=args.message_mode,
                       q2_sender_final_tiers=bool(args.q2_sender_layout_from),
                       cooperative_through=args.through_tier if args.cooperative_from else 0)
     last_tier = 1 if args.q1_content_gate or args.q1_shape_supervision else args.through_tier or cfg.layer_count
@@ -242,7 +249,8 @@ def prepare(args):
                                'local_response_weight', 'symbol_power', 'wire_repair', 'repaired_prefix', 'through_tier',
                                'bootstrap_finite_steps', 'render_finite_steps', 'attribute_context', 'train_scenes',
                                'stable_context_render', 'q2_sender_layout_from', 'cooperative_from', 'repaired_prefix_from',
-                               'separate_repairs_from', 'spatial_prefix_from', 'spatial_content')},
+                               'separate_repairs_from', 'spatial_prefix_from', 'spatial_content',
+                               'message_mode', 'memory_fraction')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -252,6 +260,11 @@ def prepare(args):
         cache='frozen semantic latents in CPU RAM, rebuilt on resume; never cache noisy receiver outputs')
     if args.train_scenes:
         plan['settings']['train_scenes'] = args.train_scenes
+    if args.message_mode != 'scalar12':
+        plan['attribute_messages'] = dict(
+            width=MESSAGE_WIDTHS[args.message_mode], attention='channel' if args.message_mode == 'vector12' else 'scalar',
+            sides=['sender', 'receiver'], gate='one per group', affinity='common prefix',
+            initial='zero message output, zero channel score offsets')
     if args.spatial_content:
         from .spatial_content import MESSAGE_DIM
         plan['spatial_content'] = dict(
@@ -829,6 +842,9 @@ def run(args, max_updates, semantic, source, plan):
     if not Path(args.digital_python).is_file():
         raise FileNotFoundError('actual final side delivery requires --digital-python: '+args.digital_python)
     device = device_for(args.device)
+    if device.type == 'cuda' and args.memory_fraction is not None:
+        torch.cuda.set_per_process_memory_fraction(args.memory_fraction, device)
+        print(f'PyTorch CUDA memory fraction: {args.memory_fraction}', flush=True)
     torch.set_num_threads(args.cpu_threads); seed_all(args.seed)
     model = LayeredAttributeCodec(semantic, LayerConfig(**plan['channel']))
     if model.symbol_power is not None:
@@ -1039,6 +1055,15 @@ def run(args, max_updates, semantic, source, plan):
                     modules = mappings[phase['stage']-1].exchange
                     grads = [p.grad.detach().square().sum() for p in modules.parameters() if p.grad is not None]
                     metrics['spatial_content_'+side+'_grad_norm'] = float(torch.stack(grads).sum().sqrt()) if grads else 0.
+            if args.message_mode != 'scalar12' and (step in (1, 2) or step % 250 == 0):
+                layer = model.attribute_context[phase['stage']-1]
+                for side, module in [('tx', layer.sender), ('rx', layer.receiver)]:
+                    grads = [p.grad.detach().square().sum() for p in module.parameters() if p.grad is not None]
+                    metrics['message_'+side+'_grad_norm'] = float(torch.stack(grads).sum().sqrt()) if grads else 0.
+                    if args.message_mode == 'vector12':
+                        gradients = [m.channel_score.weight.grad for m in module.groups]
+                        metrics['channel_score_'+side+'_grad_norm'] = [
+                            float(g.norm()) if g is not None else 0. for g in gradients]
             if args.cooperative_from and mixed:
                 share = model.attribute_context[phase['stage']-1].cooperation
                 for part, module in [('tx', share.tx), ('rx', share.rx)]:

@@ -6,6 +6,7 @@ from statistics import mean
 
 import torch
 
+from .attribute_neighborhood import MESSAGE_WIDTHS
 from .budgeted_allocation_evaluation import tier_hash
 from .context_allocation_cost import AllocationUses
 from .context_curve_experiment import SCENES, specs_for, start
@@ -23,19 +24,19 @@ from .value_experiment import codec
 def channel_pair(baseline, trial, records, device):
     base, new = load(baseline), load(trial)
     a, b = base['plan'], new['plan']
-    content = b['channel'].get('spatial_content', False)
-    option = 'spatial_content' if content else 'spatial_prefix'
-    if (a['channel'].get('spatial_prefix') or a['channel'].get('spatial_content')
-            or b['channel'] != {**a['channel'], option: True}
+    options = [dict(spatial_prefix=True), dict(spatial_content=True)]
+    options.extend(dict(message_mode=m) for m in MESSAGE_WIDTHS if m != 'scalar12')
+    if (any(k in a['channel'] for k in ('spatial_prefix', 'spatial_content', 'message_mode'))
+            or not any(b['channel'] == {**a['channel'], **option} for option in options)
             or not _same_q1_inputs(a, b) or a['settings']['snr'] != 10.
             or any(a.get(k) != b.get(k) for k in ('schedule', 'wire_repair', 'attribute_context',
                     'local_response', 'render_stability', 'objective', 'bootstrap_objective'))):
         raise ValueError('对照需使用相同的信道训练计划和语义起点')
     models = {key: restore_context(saved, records, device, through=3)
               for key, saved in [('baseline', base), ('spatial', new)]}
-    # 内部交互从 q1 开始训练，只有前缀递推实验继承基线 q1。
+    # 只有前缀递推实验继承基线 q1。
     frozen = ('semantic.',)
-    if not content:
+    if b['channel'].get('spatial_prefix'):
         frozen += ('encoders.0.', 'decoders.0.', 'attribute_context.0.', 'wire_repair.layers.0.')
     if len({state_digest({k: v for k, v in s['state'].items() if k.startswith(frozen)})
             for s in (base, new)}) != 1:
@@ -60,13 +61,18 @@ def summarize(rows):
 @torch.no_grad()
 def run(args):
     torch.set_num_threads(2)
+    if args.device == 'cuda' and args.memory_fraction is not None:
+        torch.cuda.set_per_process_memory_fraction(args.memory_fraction)
     torch.backends.cuda.matmul.allow_tf32 = False
     # 按原身份恢复量程、坐标和块增益，两个待比模型均重新编码各自的属性及增益。
     args.phase = 'check'
     model, _, records, config, objective, geometry = codec(args, SCENES)
     models = channel_pair(args.baseline, args.trial, records, args.device)
-    content = models['spatial'].layer_config.spatial_content
-    plan = dict(version='spatial_content_paired_v1' if content else 'spatial_prefix_paired_v1',
+    cfg = models['spatial'].layer_config
+    variant = 'spatial_prefix' if cfg.spatial_prefix else 'spatial_content'
+    if cfg.message_mode != 'scalar12':
+        variant = 'attribute_messages_' + cfg.message_mode
+    plan = dict(version=variant+'_paired_v1',
                 geometry=geometry, batch=args.batch,
                 attributes={k: v.identity() for k, v in models.items()}, trials=3, snr_db=10.,
                 layouts=['q1', 'q2', 'q3', 'b80'], test_views={k: v['test_view_names'] for k, v in records.items()},
@@ -108,7 +114,7 @@ def run(args):
                     write(directory/f'{index}.json', row)
                     del packet, rx
                 del tx
-            if not content and layout == 'q1' and any(abs(r['baseline'][p][k]-r['spatial'][p][k]) > 1.e-5
+            if cfg.spatial_prefix and layout == 'q1' and any(abs(r['baseline'][p][k]-r['spatial'][p][k]) > 1.e-5
                                       for r in rows for p in ('awgn', 'finite_attribute') for k in METRICS):
                 raise RuntimeError('q1 同包检查未通过')
             summary = summarize(rows)
@@ -127,5 +133,6 @@ if __name__ == '__main__':
     for key in ('attribute', 'snapshot', 'gain-checkpoint', 'center-run', 'reference', 'baseline', 'trial'):
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--batch', type=int, default=192)
+    parser.add_argument('--memory-fraction', type=float)
     parser.add_argument('--resume', action='store_true')
     run(parser.parse_args())

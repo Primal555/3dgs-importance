@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 两组独立对照共用三场景轮换和联合链路验证。
+# 各组独立对照共用三场景轮换和联合链路验证。
 set -euo pipefail
 umask 077
 root=$(realpath "${1:?需要项目数据根目录}")
@@ -17,7 +17,11 @@ case "${3:-prefix}" in
             title='从 q1 末步重训 q2、q3' ;;
     content) variant=(--spatial-content --xyz-compression delta_zlib)
              title='从 q1 重训各档信道收发器内部空间交互' ;;
-    *) echo "实验选项应为 prefix 或 content" >&2; exit 2 ;;
+    wide) variant=(--message-mode scalar32 --xyz-compression delta_zlib)
+          title='从 q1 重训各档 32 维邻域消息，保留组内共享的邻居权重' ;;
+    vector) variant=(--message-mode vector12 --xyz-compression delta_zlib)
+            title='从 q1 重训各档 12 维邻域消息，逐维学习邻居权重' ;;
+    *) echo "实验选项应为 prefix、content、wide 或 vector" >&2; exit 2 ;;
 esac
 channel=(
     --semantic-checkpoint "$sem" --out "$out/channel" --manifest "$manifest"
@@ -40,6 +44,10 @@ paired=(
     --reference "$store/context_threshold_gpu2_20261215_VY0Aof"
     --baseline "$base/final.pt" --trial "$out/channel/checkpoints/final.pt"
 )
+if [[ -n ${SPATIAL_MEMORY_FRACTION:-} ]]; then
+    channel+=(--memory-fraction "$SPATIAL_MEMORY_FRACTION")
+    paired+=(--memory-fraction "$SPATIAL_MEMORY_FRACTION")
+fi
 if [[ ${DRY_RUN:-0} == 1 ]]; then
     exec "$py" -m gaussian_jscc.progressive_attribute_experiment "${channel[@]}" --dry-run
 fi

@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
-from .attribute_neighborhood import AttributeContextLayer, neighborhood, received_context, spatial_increment
+from .attribute_neighborhood import (MESSAGE_WIDTHS, AttributeContextLayer, neighborhood, received_context,
+                                     spatial_increment)
 from .channel_spatial import ChannelSpatialDenoiser
 from .codec import channel
 from .matched_symbol_power import SymbolPower
@@ -52,9 +53,15 @@ class LayerConfig:
     separate_repairs: bool = False
     spatial_prefix: bool = False
     spatial_content: bool = False
+    message_mode: str = 'scalar12'
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
+        if self.message_mode not in MESSAGE_WIDTHS or (self.message_mode != 'scalar12' and (
+                not self.attribute_context or not self.wire_repair or self.repaired_prefix or
+                self.separate_repairs or self.q2_sender_final_tiers or self.cooperative_through or
+                self.spatial_prefix or self.spatial_content or self.q3_decoder_extra_hidden)):
+            raise ValueError('属性消息对照使用基线的三档邻域、逐段码字修复和档间传递')
         if type(self.spatial_content) is not bool or (self.spatial_content and (
                 not self.attribute_context or not self.wire_repair or self.repaired_prefix or
                 self.separate_repairs or self.q2_sender_final_tiers or self.cooperative_through or
@@ -118,6 +125,8 @@ class LayerConfig:
             del config['spatial_prefix']
         if not self.spatial_content:
             del config['spatial_content']
+        if self.message_mode == 'scalar12':
+            del config['message_mode']
         if not self.attribute_context:
             del config['attribute_context']
         if not self.q2_sender_final_tiers:
@@ -229,8 +238,10 @@ class LayeredAttributeCodec(nn.Module):
             if semantic.arm != PRIVATE_ONLY or self.cfg.position_bits != 16 or self.cfg.position_delivery != 'quantized':
                 raise ValueError('attribute context requires the private 40/16/72 semantic model and XYZ16')
             with torch.random.fork_rng(devices=[]):
-                self.attribute_context = nn.ModuleList(AttributeContextLayer(planned_sender=c.q2_sender_final_tiers and j == 2)
-                                                       for j, _ in enumerate(self.segment_widths, 1))
+                self.attribute_context = nn.ModuleList(
+                    AttributeContextLayer(hidden=MESSAGE_WIDTHS[c.message_mode], vector=c.message_mode == 'vector12',
+                                          planned_sender=c.q2_sender_final_tiers and j == 2)
+                    for j in range(1, c.layer_count+1))
                 if c.cooperative_through:
                     from .attribute_sharing_refinement import CooperativeIncrement
                     for j in range(2, c.cooperative_through+1):
