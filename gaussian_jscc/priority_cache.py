@@ -39,12 +39,12 @@ class SenderCache:
         self.packets = []
         self.host = 0
 
-    def append(self, q):
+    def append(self, q, *, clean=False):
         original = original_order(self.scene, q)
         if AllocationUses(self.scene, original, 3).fields != self.fields:
             raise ValueError('采集候选的成本不匹配')
-        packet, _ = allocated_packet(self.scene, self.attr, original, 3, 10., 0, self.chunk,
-                                     encode_batch=self.batch, attribute_noiseless=True)
+        packet, direct = allocated_packet(self.scene, self.attr, original, 3, 10., 0, self.chunk,
+                                          encode_batch=self.batch, attribute_noiseless=True, clean=clean)
         ids = source_order(q.flatten().numpy())[0]
         ids = torch.as_tensor(ids, device=self.device)
         if not torch.equal(q.flatten()[ids.cpu()].to(self.device), packet.tiers):
@@ -53,6 +53,7 @@ class SenderCache:
             packet = replace(packet, received=packet.received.cpu().pin_memory())
             self.host += 1
         self.packets.append((packet, ids, packet.gain_counts()))
+        return direct
 
     def start_draw(self, draw):
         self.draw = draw
