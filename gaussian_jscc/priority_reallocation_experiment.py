@@ -18,9 +18,9 @@ from .value_experiment import TRAIN, codec, save
 
 
 @torch.no_grad()
-def anchor(policy, old, ref, residual, device):
+def anchor(policy, old, ref, residual, device, *, percent=80):
     """全场首选与上下文修正沿用原始排序。v2 输出给每个点的两次升档分别加分。"""
-    cap = ref*80//100
+    cap = ref*percent//100
     first = policy.own.project(old['gaps'], cap)
     ranking = policy.contextual(first[0])
     score = priority_map(ranking)

@@ -21,7 +21,8 @@ def test_second_pass_uses_hard_first_and_immutable_anchor(monkeypatch):
     def inputs(data, context, device):
         seen.append(context)
         return context.float()
-    def solve(net, features, scores, valid, context, cap, gaps):
+    def solve(net, features, scores, valid, context, cap, gaps, *, joint_only):
+        assert joint_only
         assert scores is bids and valid is v and cap == 50000 and torch.equal(context.float(), features)
         return {'joint': (first if len(seen) == 1 else final, cap)}
     monkeypatch.setattr(second, 'sender_inputs', inputs)

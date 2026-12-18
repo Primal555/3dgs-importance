@@ -95,15 +95,19 @@ def start(args, plan):
         write(path, plan)
 
 
-def specs_for(scene, split, config, trials):
+def specs_for(scene, split, config, trials, *, scenes=SCENES):
     names = tuple(scene.record[split+'_view_names'])
     if split not in ('validation', 'test') or not names or len(set(names)) != len(names):
         raise ValueError('需要完整且互不重复的评估视角')
     for other in ('train', 'validation', 'test'):
         if other != split and set(names).intersection(scene.record[other+'_view_names']):
             raise ValueError('相机分组重叠')
-    index = SCENES.index(scene.name)
+    index = scenes.index(scene.name)
     if split == 'validation':
+        # 原场景相隔 1024，试次相隔 8192。第九个场景会和首场景的第二次重叠。
+        # 保留前三个场景的历史种子，为新增场景各预留 32 次试验。
+        if index >= len(SCENES):
+            index = (index-len(SCENES)+1)*256
         return [replace(presentation(scene, index, config, i, 10.), views=names) for i in range(trials)]
     # 独立测试使用独立的噪声种子段，每个档位方案按相同试次配对。
     return [Visit(scene.name, 0, scene.blocks, 0, 1200000000+index*1000000+8192*i, 10., names)

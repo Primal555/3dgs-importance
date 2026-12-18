@@ -189,6 +189,16 @@ def fit(data, radius, seed, device, epochs):
     net.center.copy_(x[valid].mean(0))
     net.scale.copy_(x[valid].std(0).clamp_min(.001))
     opt = torch.optim.AdamW(net.parameters(), lr=.001)
+    train_pairs(net, opt, x, pairs, gap, y, w, epochs)
+    return net.eval()
+
+
+@torch.enable_grad()
+def train_pairs(net, opt, x, pairs, gap, y, w, epochs):
+    """每轮可更新监督，网络和优化器沿用上一轮的状态。"""
+    net.train()
+    device = x.device
+    history = []
     for epoch in range(epochs):
         losses = []
         for idx in torch.randperm(len(pairs), device=device).split(2048):
@@ -203,13 +213,15 @@ def fit(data, radius, seed, device, epochs):
             torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=True)
             opt.step()
             losses.append(loss.detach())
+        history.append(float(torch.stack(losses).mean()))
         if (epoch+1) % 5 == 0:
-            print('epoch', epoch+1, 'loss', float(torch.stack(losses).mean()), flush=True)
-    return net.eval()
+            print('epoch', epoch+1, 'loss', history[-1], flush=True)
+    net.eval()
+    return history
 
 
 @torch.no_grad()
-def allocate(net, x, bids, valid, base, cap, gaps):
+def allocate(net, x, bids, valid, base, cap, gaps, *, joint_only=False):
     device = net.radius.device
     delta = torch.cat([net(batch.to(device)).cpu() for batch in x.split(64)])
     # 两代网络均只学习了同一增量内的分差。把每个增量无监督的整体偏移消掉，
@@ -220,6 +232,8 @@ def allocate(net, x, bids, valid, base, cap, gaps):
     shared = bids[..., :1]-bids.new_tensor([0., a, a+b])
     correction = bids-shared+delta
     adjusted = shared+correction-correction[valid].double().mean(0)
-    across = project(adjusted, valid, cap, keep=base > 0)
     joint = project(adjusted, valid, cap)
+    if joint_only:
+        return dict(joint=joint, adjusted=adjusted)
+    across = project(adjusted, valid, cap, keep=base > 0)
     return dict(across=across, joint=joint)

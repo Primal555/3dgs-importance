@@ -20,16 +20,20 @@ from .value_experiment import TRAIN, assess, codec
 
 
 @torch.no_grad()
-def two_passes(net, data, base, bids, cap, gaps, device):
+def two_passes(net, data, base, bids, cap, gaps, device, *, training=False):
     """两次都相对同一套分数重新报价，第一遍只提供布局，不累加上一遍的修正。"""
     context = base
     outputs = {}
     for key in ('first', 'second'):
         t = time.monotonic()
         x = sender_inputs(data, context, device)
-        q, uses = allocate(net, x, bids, data.valid, context, cap, gaps)['joint']
+        result = allocate(net, x, bids, data.valid, context, cap, gaps, joint_only=True)
+        q, uses = result['joint']
         outputs[key] = q, uses, time.monotonic()-t
         context = q
+    # 渲染最终名单，监督作出该决策时看到的特征。再次提取会引入第三遍上下文。
+    if training:
+        return outputs, x, result['adjusted']
     return outputs
 
 

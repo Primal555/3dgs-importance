@@ -1,4 +1,4 @@
-"""冻结 v2 布局，采集跨块升档与 q0 重开监督。预算保持仅用于训练探针。"""
+"""固定本次发送布局，采集跨块升档与 q0 重开监督。预算保持仅用于训练探针。"""
 from dataclasses import dataclass
 import time
 
@@ -8,7 +8,7 @@ from .budgeted_allocation_evaluation import tier_hash
 from .context_search_experiment import directional
 from .online_geometry_training import load
 from .priority_cache import SenderCache, RenderTargets, resident_limit
-from .priority_panels import DRAWS, camera_panels
+from .priority_panels import DRAWS, PANELS, camera_panels
 from .priority_residual_experiment import training_specs
 from .sibling_geometry import BLOCK
 from .value_experiment import save
@@ -109,22 +109,32 @@ def record(path, meta, shape, compute):
 
 
 @torch.no_grad()
-def collect(scene, attr, model, config, objective, base, valid, bids, fields, folder, seed, batch, fraction):
+def collect(scene, attr, model, config, objective, base, valid, bids, fields, folder, seed, batch, fraction,
+            *, schedule=None, offload=False):
     options = list(explore(base, valid, bids, seed+509))
     if {int(o.pairs[0, 2]) for o in options} != {0, 1, 2}:
         raise ValueError('训练集必须覆盖重开与两种跨块升档')
     pairs = torch.cat([o.pairs for o in options])
     hashes = [tier_hash(o.layout) for o in options]
     basic = dict(base=tier_hash(base), fields=fields)
-    names, draws = training_specs(scene, seed)
-    panels = camera_panels(scene, seed, names)
-    first_draw = draws[0]+10_000_000
+    if schedule is None:
+        names, draws = training_specs(scene, seed)
+        panels = camera_panels(scene, seed, names)
+        first_draw = draws[0]+10_000_000
+    else:
+        panels, first_draw = schedule
+        views = [name for panel in panels for name in panel]
+        if (len(panels) != PANELS or min(map(len, panels)) < 4 or len(views) != len(set(views))
+                or not set(views).issubset(scene.record['train_view_names'])):
+            raise ValueError('每轮需要三组互不重叠的训练相机')
     groups = [o.membership(base) for o in options]
     replay = None
     clean = {}
     entries = torch.bincount(pairs[:, 2]).tolist()
     print(scene.name, 'pairs keep/12/23', entries, 'training layouts', len(options), flush=True)
-    limit = resident_limit(fraction)
+    # 大场景需要同时保留多份整场预测和渲染反传工作区。只转移可重用的缓存。
+    reserve = max(0, len(scene.raw)-700_000)*4608
+    limit = 0 if offload else max(0, resident_limit(fraction)-reserve)
     start = time.monotonic()
 
     def prepare():
@@ -136,6 +146,8 @@ def collect(scene, attr, model, config, objective, base, valid, bids, fields, fo
         for j, o in enumerate(options):
             if not o.pairs[0, 2]:
                 clean[j] = replay.append(o.layout, clean=True)
+                if torch.cuda.memory_allocated() > limit:
+                    clean[j] = clean[j].cpu().pin_memory()
             else:
                 replay.append(o.layout)
         print(scene.name, 'encoded', len(replay.packets), 'host', replay.host, 'sec',
@@ -183,7 +195,8 @@ def collect(scene, attr, model, config, objective, base, valid, bids, fields, fo
 
             def photo_delta():
                 ready()
-                return -directional(clean[-1], clean[j], groups[j], len(option.pairs), cams, ref,
+                other = clean[j].to(replay.device, non_blocking=True)
+                return -directional(clean[-1], other, groups[j], len(option.pairs), cams, ref,
                                     objective, clean=True)
             meta = dict(**basic, views=names, proposal=hashes[j])
             clean_parts.append(record(folder/f'clean_{v}_{j}.pt', meta, (len(option.pairs),), photo_delta))
