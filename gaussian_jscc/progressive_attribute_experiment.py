@@ -843,7 +843,7 @@ def run(args, max_updates, semantic, source, plan):
         raise FileNotFoundError('actual final side delivery requires --digital-python: '+args.digital_python)
     device = device_for(args.device)
     if device.type == 'cuda' and args.memory_fraction is not None:
-        torch.cuda.set_per_process_memory_fraction(args.memory_fraction, device)
+        torch.cuda.set_per_process_memory_fraction(args.memory_fraction, device.index)
         print(f'PyTorch CUDA memory fraction: {args.memory_fraction}', flush=True)
     torch.set_num_threads(args.cpu_threads); seed_all(args.seed)
     model = LayeredAttributeCodec(semantic, LayerConfig(**plan['channel']))
