@@ -21,7 +21,8 @@ from .perceptual_metrics import LPIPSEvaluator, image_metric_protocol
 from .perceptual_objective import PerceptualImageObjective, PerceptualMultiViewRenderTask
 from .refinement_views import RefinementViewCycle, refinement_split, make_refinement_scene
 from .render_validation import append_json
-from .semantic_attribute_codec import ARMS, TRAINABLE_ARMS, SemanticAttributeCodec, make_config, fit_loss_scales, attribute_objective
+from .semantic_attribute_codec import (ARMS, PRIVATE_ONLY, TRAINABLE_ARMS, SemanticAttributeCodec, make_config,
+                                       fit_loss_scales, attribute_objective)
 from .semantic_attribute_codec import render_geometry_batches
 from .semantic_attribute_metrics import evaluate, latent_diagnostics, directions_for, write_plots, diagnostic_plots
 from .successive_multiscene_inputs import make_scene
@@ -37,6 +38,8 @@ def parser():
     p.add_argument('--manifest', help='explicit replacement scene paths, preserving source identity')
     p.add_argument('--scene-manifests', nargs='+',
                    help='train from scratch on all train roles and test all heldout roles in these manifests')
+    p.add_argument('--attention-reference', help='对照原始纯语义实验，从头训练分层注意力聚合与插值')
+    p.add_argument('--memory-fraction', type=float, help='本进程可使用的 PyTorch CUDA 显存比例')
     p.add_argument('--heldout-manifest')
     p.add_argument('--scenes', nargs='+')
     p.add_argument('--heldout-scene')
@@ -70,7 +73,23 @@ def read(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
 
 
+def check_attention_plan(reference, plan):
+    def inputs(p):
+        settings = {k: v for k, v in p['settings'].items()
+                    if k not in ('run', 'manifest', 'scene_manifests', 'heldout_manifest')}
+        scenes = p['selected_scenes'] + p.get('heldout_scenes', [p['heldout_scene']])
+        return (settings, [(s['name'], s['role']) for s in scenes],
+                *(p.get(k) for k in ('version', 'source_metadata_sha256', 'camera_splits', 'budgets',
+                                     'fresh_camera_partitions', 'objective', 'selection')))
+    base = reference['config_template']
+    if (base.get('context_attention') or plan['config_template'] != dict(base, context_attention=True)
+            or inputs(reference) != inputs(plan)):
+        raise ValueError('分层注意力对照需要相同的语义配置、数据划分和训练计划')
+
+
 def prepare(args):
+    if args.memory_fraction is not None and not 0 < args.memory_fraction <= 1:
+        raise ValueError('显存分配比例应位于 (0, 1]')
     source_path = Path(args.run).resolve()/'training.json'
     source = read(source_path)
     if Path(args.out).resolve().is_relative_to(Path(args.run).resolve()):
@@ -146,6 +165,13 @@ def prepare(args):
            len(records[name]['test_view_names']) > args.test_views for name in inherit):
         raise ValueError('--test-views must cover all recorded source test cameras')
     cfg = make_config(128, args.hidden, cfg_source.get('block_size', 256))
+    if args.attention_reference:
+        if args.arms != [PRIVATE_ONLY]:
+            raise ValueError('分层注意力实验使用 40/16/72 的 128 维属性接口')
+        reference = read(Path(args.attention_reference)/'plan.json')
+        cfg.context_attention = True
+        cfg.position_compression = reference['config_template']['position_compression']
+        cfg.position_compression_level = reference['config_template']['position_compression_level']
     existing = Path(args.out)/'plan.json'
     if args.resume and existing.is_file():
         archived = read(existing)['config_template']
@@ -156,7 +182,8 @@ def prepare(args):
             setattr(cfg, key, cfg_source[key])
     cfg.__post_init__()
     options = {k: v for k, v in vars(args).items()
-               if k not in ('resume', 'dry_run', 'out', 'device', 'net_bits_per_use')
+               if k not in ('resume', 'dry_run', 'out', 'device', 'net_bits_per_use',
+                            'attention_reference', 'memory_fraction')
                and (k != 'scene_manifests' or args.scene_manifests)}
     plan = dict(version=FAMILY, settings=options, selected_scenes=specs, heldout_scene=heldouts[0],
         source_metadata_sha256=hashlib.sha256(source_path.read_bytes()).hexdigest(),
@@ -179,7 +206,17 @@ def prepare(args):
     if args.scene_manifests:
         plan['heldout_scenes'] = heldouts
         plan['fresh_camera_partitions'] = [s['name'] for s in specs if s['name'] not in splits]
-    return cfg, specs, heldouts, records, json.loads(json.dumps(plan))
+    plan = json.loads(json.dumps(plan))
+    if args.attention_reference:
+        from .pointnet_context import NeighborhoodAttention
+        check_attention_plan(reference, plan)
+        plan['context_attention'] = dict(
+            reference=str(Path(args.attention_reference).resolve()), heads=cfg.attention_heads,
+            key_dim=NeighborhoodAttention.key_dim, sampling='unchanged FPS and two radius groups',
+            pooling='center and neighbor similarity plus relative position and distance',
+            propagation='three nearest centers with learned logit offsets to inverse distance',
+            cache='geometry only, recompute weights in every branch and replay')
+    return cfg, specs, heldouts, records, plan
 
 
 def save_checkpoint(path, model, optimizer, progress, records, plan):
@@ -260,6 +297,9 @@ def main(args, max_updates=None):
         raise ValueError('resume requires identical experiment settings')
     out.mkdir(parents=True, exist_ok=True); json_write(out/'plan.json', plan)
     device = device_for(args.device)
+    if args.memory_fraction is not None and device.type == 'cuda':
+        torch.cuda.set_per_process_memory_fraction(args.memory_fraction, device.index)
+        print(f'PyTorch CUDA memory fraction: {args.memory_fraction}', flush=True)
     torch.set_num_threads(args.cpu_threads); seed_all(args.seed)
     raws = [read_ply(s['ply']) for s in specs]
     if any(degree != 3 for _, degree in raws):
@@ -296,6 +336,9 @@ def main(args, max_updates=None):
         (scenes if training else held_scenes).append(scene)
     del template, raws
     records = {s.name: s.record for s in scenes+held_scenes}
+    if args.attention_reference:
+        validate_scene(read(Path(args.attention_reference)/'scene_records.json'), records)
+        print(f'Validated reference point clouds and camera splits for {len(records)} scenes', flush=True)
     if len({s.fingerprint for s in scenes+held_scenes}) != len(scenes)+len(held_scenes):
         raise ValueError('scene PLY content aliases')
     json_write(out/'scene_records.json', records)
@@ -401,6 +444,14 @@ def main(args, max_updates=None):
             else:
                 loss, stats = render_update(model, scene, cameras, scales, args)
             norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float('inf'), error_if_nonfinite=True)
+            if cfg.context_attention and (phase_step in (1, 2) or step % args.save_every == 0):
+                for name, context in model.named_modules():
+                    if name.endswith('spatial_context'):
+                        for part in ('sa1', 'sa2', 'fp1', 'fp0'):
+                            attention = getattr(context, part).attention
+                            grads = [p.grad.detach().square().sum() for p in attention.parameters() if p.grad is not None]
+                            stats.setdefault('attention_grad_norm', {})[name+'.'+part] = (
+                                float(torch.stack(grads).sum().sqrt()) if grads else 0.)
             if not torch.isfinite(loss):
                 raise RuntimeError('nonfinite semantic loss')
             optimizer.step()

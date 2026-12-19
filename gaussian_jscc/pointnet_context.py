@@ -67,12 +67,48 @@ def mlp(in_dim, hidden, out_dim=None):
     return nn.Sequential(nn.Linear(in_dim, hidden), nn.GELU(), nn.Linear(hidden, out_dim or hidden))
 
 
+class NeighborhoodAttention(nn.Module):
+    """Group value channels and normalize scores over valid neighbors of each query."""
+
+    key_dim = 8
+
+    def __init__(self, hidden, heads, *, propagation=False):
+        super().__init__()
+        self.heads = heads
+        self.norm = nn.LayerNorm(hidden, elementwise_affine=False)
+        self.query = nn.Linear(hidden, heads*self.key_dim, bias=False)
+        self.key = nn.Linear(hidden, heads*self.key_dim, bias=False)
+        self.position = None if propagation else nn.Linear(4, heads, bias=False)
+        if propagation:
+            # Start at the original three-neighbor inverse-distance interpolation.
+            nn.init.zeros_(self.query.weight)
+
+    def project(self, target, source):
+        shape = (self.heads, self.key_dim)
+        q = self.query(self.norm(target)).unflatten(-1, shape)
+        k = self.key(self.norm(source)).unflatten(-1, shape)
+        return q, k
+
+    def forward(self, projections, ids, valid, values, *, offsets=None, prior=None):
+        q, k = projections
+        logits = (q[:, :, None] * gather(k, ids)).sum(-1) / self.key_dim**.5
+        if self.position is not None:
+            logits = logits + self.position(offsets)
+        else:
+            logits = logits + prior.clamp_min(torch.finfo(prior.dtype).tiny).log()[..., None]
+        mask = valid[..., None]
+        weights = logits.masked_fill(~mask, torch.finfo(logits.dtype).min).softmax(2) * mask
+        grouped = values.unflatten(-1, (self.heads, -1))
+        return (grouped * weights[..., None]).sum(2).flatten(-2)
+
+
 class SetAbstraction(nn.Module):
     def __init__(self, hidden, centers, neighbors, radii):
         super().__init__()
         self.centers, self.neighbors, self.radii = centers, neighbors, radii
         self.branches = nn.ModuleList(mlp(hidden+4, hidden) for _ in radii)
         self.merge = mlp(len(radii)*hidden, hidden)
+        self.attention = None
 
     def geometry(self, xyz, active):
         ids, valid_centers = farthest_points(xyz, active, self.centers)
@@ -80,15 +116,24 @@ class SetAbstraction(nn.Module):
         base_radius = spacing(xyz, active)[:, None].expand_as(valid_centers)
         neighbors = [radius_neighbors(xyz, centers, active, valid_centers, base_radius*m, k)
                      for m, k in zip(self.radii, self.neighbors)]
+        if self.attention is not None:
+            # The true FPS row is unambiguous even at coincident positions.
+            return centers, valid_centers, neighbors, ids
         return centers, valid_centers, neighbors
 
     def forward(self, h, xyz, active, geometry=None):
-        centers, valid_centers, neighbors = self.geometry(xyz, active) if geometry is None else geometry
+        plan = self.geometry(xyz, active) if geometry is None else geometry
+        centers, valid_centers, neighbors = plan[:3]
+        if self.attention is not None:
+            projections = self.attention.project(gather(h, plan[3]), h)
         scales = []
         for branch, (idx, valid, relative) in zip(self.branches, neighbors):
             features = torch.cat((gather(h, idx), relative, relative.norm(dim=-1, keepdim=True)), -1)
-            values = branch(features).masked_fill(~valid[..., None], -torch.finfo(h.dtype).max)
-            pooled = values.amax(2).masked_fill(~valid.any(-1)[..., None], 0)
+            if self.attention is None:
+                values = branch(features).masked_fill(~valid[..., None], -torch.finfo(h.dtype).max)
+                pooled = values.amax(2).masked_fill(~valid.any(-1)[..., None], 0)
+            else:
+                pooled = self.attention(projections, idx, valid, branch(features), offsets=features[..., -4:])
             scales.append(pooled)
         return self.merge(torch.cat(scales, -1))*valid_centers[..., None], centers, valid_centers
 
@@ -97,6 +142,7 @@ class FeaturePropagation(nn.Module):
     def __init__(self, hidden):
         super().__init__()
         self.fuse = mlp(2*hidden, hidden)
+        self.attention = None
 
     def geometry(self, xyz, active, centers, center_active):
         with torch.no_grad():
@@ -109,7 +155,12 @@ class FeaturePropagation(nn.Module):
 
     def forward(self, fine, xyz, active, coarse, centers, center_active, geometry=None):
         ids, weights = self.geometry(xyz, active, centers, center_active) if geometry is None else geometry
-        interpolated = (gather(coarse, ids)*weights[..., None]).sum(2)
+        values = gather(coarse, ids)
+        if self.attention is None:
+            interpolated = (values*weights[..., None]).sum(2)
+        else:
+            projections = self.attention.project(fine, coarse)
+            interpolated = self.attention(projections, ids, weights > 0, values, prior=weights)
         return self.fuse(torch.cat((fine, interpolated), -1))*active[..., None]
 
 
@@ -119,6 +170,13 @@ class SpatialPointContext(nn.Module):
         self.sa1 = SetAbstraction(cfg.hidden, cfg.context_centers[0], cfg.context_neighbors, cfg.context_radii)
         self.sa2 = SetAbstraction(cfg.hidden, cfg.context_centers[1], cfg.context_neighbors, cfg.context_radii)
         self.fp1, self.fp0 = FeaturePropagation(cfg.hidden), FeaturePropagation(cfg.hidden)
+        if cfg.context_attention:
+            # Initialize only the new scores, preserving the RNG stream for the shared layers.
+            with torch.random.fork_rng(devices=[]):
+                for layer in (self.sa1, self.sa2):
+                    layer.attention = NeighborhoodAttention(cfg.hidden, cfg.attention_heads)
+                for layer in (self.fp1, self.fp0):
+                    layer.attention = NeighborhoodAttention(cfg.hidden, cfg.attention_heads, propagation=True)
         self.gate = nn.Parameter(torch.full((cfg.hidden,), .1))
         self.register_buffer('scene_span', torch.ones(3), persistent=False)
         self.geometry_ready = False

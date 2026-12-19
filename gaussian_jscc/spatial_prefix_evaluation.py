@@ -21,19 +21,42 @@ from .progressive_attribute_experiment import _same_q1_inputs
 from .value_experiment import codec
 
 
+def matched_semantic_backbones(base, new):
+    """Only the semantic aggregation and the two independently trained weights may differ."""
+    a, b = base['plan'], new['plan']
+    left, right = a['semantic_slot'], b['semantic_slot']
+    if (a['channel'] != b['channel'] or left['config'].get('context_attention')
+            or right['config'] != dict(left['config'], context_attention=True)):
+        return False
+    for saved, slot in ((base, left), (new, right)):
+        actual = {k.removeprefix('semantic.'): v for k, v in saved['state'].items() if k.startswith('semantic.')}
+        if not actual or state_digest(actual) != slot['state_sha256']:
+            raise ValueError('信道训练结束时的语义参数与对应起点不一致')
+    # Keep the usual checks for scene fingerprints, camera splits, schedule and seeds.
+    comparable = dict(right, **{k: left[k] for k in ('config', 'sha256', 'state_sha256')})
+    return _same_q1_inputs(a, dict(b, semantic_slot=comparable))
+
+
 def channel_pair(baseline, trial, records, device):
     base, new = load(baseline), load(trial)
     a, b = base['plan'], new['plan']
     options = [dict(spatial_prefix=True), dict(spatial_content=True)]
     options.extend(dict(message_mode=m) for m in MESSAGE_WIDTHS if m != 'scalar12')
+    attention = b['semantic_slot'].get('config', {}).get('context_attention', False)
+    if attention:
+        matched = matched_semantic_backbones(base, new)
+    else:
+        matched = (any(b['channel'] == {**a['channel'], **option} for option in options)
+                   and _same_q1_inputs(a, b))
     if (any(k in a['channel'] for k in ('spatial_prefix', 'spatial_content', 'message_mode'))
-            or not any(b['channel'] == {**a['channel'], **option} for option in options)
-            or not _same_q1_inputs(a, b) or a['settings']['snr'] != 10.
+            or not matched or a['settings']['snr'] != 10.
             or any(a.get(k) != b.get(k) for k in ('schedule', 'wire_repair', 'attribute_context',
                     'local_response', 'render_stability', 'objective', 'bootstrap_objective'))):
-        raise ValueError('对照需使用相同的信道训练计划和语义起点')
+        raise ValueError('对照需匹配训练计划、语义配置和指定的单项结构变化')
     models = {key: restore_context(saved, records, device, through=3)
               for key, saved in [('baseline', base), ('spatial', new)]}
+    if attention:
+        return models
     # 只有前缀递推实验继承基线 q1。
     frozen = ('semantic.',)
     if b['channel'].get('spatial_prefix'):
@@ -72,6 +95,8 @@ def run(args):
     variant = 'spatial_prefix' if cfg.spatial_prefix else 'spatial_content'
     if cfg.message_mode != 'scalar12':
         variant = 'attribute_messages_' + cfg.message_mode
+    if models['spatial'].cfg.context_attention:
+        variant = 'semantic_context_attention'
     plan = dict(version=variant+'_paired_v1',
                 geometry=geometry, batch=args.batch,
                 attributes={k: v.identity() for k, v in models.items()}, trials=3, snr_db=10.,

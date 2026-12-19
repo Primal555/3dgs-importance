@@ -10,8 +10,11 @@ py=${PYTHON_BIN:-python}
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-1}
 export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
 base="$store/attribute_context_stable_gpu2_20261210_015850/checkpoints"
-sem="$store/semantic_private128_8train4heldout_gpu0_20261204_112030/split_g40_dc16_sh72_128/checkpoints/final.pt"
+reference="$store/semantic_private128_8train4heldout_gpu0_20261204_112030"
+arm=split_g40_dc16_sh72_128
+sem="$reference/$arm/checkpoints/final.pt"
 manifest="${MANIFEST:-$root/configs/attribute_context_three_scenes.json}"
+semantic=()
 case "${3:-prefix}" in
     prefix) variant=(--spatial-prefix-from "$base/layer_01.pt")
             title='从 q1 末步重训 q2、q3' ;;
@@ -21,7 +24,44 @@ case "${3:-prefix}" in
           title='从 q1 重训各档 32 维邻域消息，保留组内共享的邻居权重' ;;
     vector) variant=(--message-mode vector12 --xyz-compression delta_zlib)
             title='从 q1 重训各档 12 维邻域消息，逐维学习邻居权重' ;;
-    *) echo "实验选项应为 prefix、content、wide 或 vector" >&2; exit 2 ;;
+    semantic)
+        # Preserve the archived scene order when the dataset is installed outside the code tree.
+        if [[ -z ${MANIFEST:-} ]]; then
+            manifest="$out/semantic_scenes.json"
+            "$py" - "$root" "$reference" "$manifest" <<'PY'
+import json
+import sys
+from pathlib import Path
+root, reference, path = map(Path, sys.argv[1:])
+source = json.loads((reference/'plan.json').read_text())
+specs = {}
+for config in ('attribute_context_three_scenes', 'mipnerf360_pruned_codec'):
+    for s in json.loads(Path(f'configs/{config}.json').read_text())['scenes']:
+        if specs.setdefault(s['name'], s) != s:
+            raise ValueError(s['name'])
+scenes = [specs[s['name']] for s in source['selected_scenes'] + source['heldout_scenes']]
+data = dict(root=str(root), scenes=scenes)
+path.parent.mkdir(parents=True, exist_ok=True)
+if path.exists():
+    if json.loads(path.read_text()) != data:
+        raise ValueError('已有场景清单与本次实验不匹配')
+else:
+    path.write_text(json.dumps(data, indent=2))
+PY
+        fi
+        semantic=(
+            --run "$store/successive_mip360_gpu1_20261023_142948/training"
+            --attention-reference "$reference" --out "$out/semantic" --arms "$arm"
+            --scene-manifests "$manifest" --bootstrap-steps 20000 --render-steps 4000
+            --bootstrap-lr 1e-4 --render-lr 1e-5 --attribute-weight 0.01
+            --views-per-step 32 --blocks-per-batch 16 --validation-views 32 --test-views 32
+            --validate-every 1000 --save-every 100 --seed 42 --cpu-threads 4
+        )
+        sem="$out/semantic/$arm/checkpoints/final.pt"
+        variant=(--xyz-compression delta_zlib)
+        title='冻结新语义主干，从 q1 重训基线三档信道'
+        ;;
+    *) echo "实验选项应为 prefix、content、wide、vector 或 semantic" >&2; exit 2 ;;
 esac
 channel=(
     --semantic-checkpoint "$sem" --out "$out/channel" --manifest "$manifest"
@@ -45,16 +85,26 @@ paired=(
     --baseline "$base/final.pt" --trial "$out/channel/checkpoints/final.pt"
 )
 if [[ -n ${SPATIAL_MEMORY_FRACTION:-} ]]; then
+    if (( ${#semantic[@]} )); then semantic+=(--memory-fraction "$SPATIAL_MEMORY_FRACTION"); fi
     channel+=(--memory-fraction "$SPATIAL_MEMORY_FRACTION")
     paired+=(--memory-fraction "$SPATIAL_MEMORY_FRACTION")
 fi
 if [[ ${DRY_RUN:-0} == 1 ]]; then
+    if (( ${#semantic[@]} )) && [[ ! -f "$sem" ]]; then
+        exec "$py" -m gaussian_jscc.semantic_attribute_experiment "${semantic[@]}" --dry-run
+    fi
     exec "$py" -m gaussian_jscc.progressive_attribute_experiment "${channel[@]}" --dry-run
 fi
 mkdir -p "$out"
 exec 8>"$out/run.lock"
 flock -n 8 || exit 1
 echo "$$" >"$out/main.pid"
+if (( ${#semantic[@]} )) && [[ ! -f "$out/semantic/complete.json" ]]; then
+    if [[ -f "$out/semantic/plan.json" ]]; then semantic+=(--resume); fi
+    echo "$(date -Is) 在八个场景上训练分层注意力语义编解码器"
+    "$py" -u -m gaussian_jscc.semantic_attribute_experiment "${semantic[@]}" >>"$out/semantic.log" 2>&1
+fi
+test -s "$sem"
 if [[ ! -f "$out/channel/complete.json" ]]; then
     if [[ -f "$out/channel/checkpoints/latest.pt" ]]; then channel+=(--resume); fi
     echo "$(date -Is) $title"

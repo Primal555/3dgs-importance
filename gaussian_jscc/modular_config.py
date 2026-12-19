@@ -58,6 +58,7 @@ class ModularCodecConfig:
     channel_neighbor_neighbors: int = 16
     experimental_multirate: bool = False
     channel_snr_adapter_hidden: int = 0
+    context_attention: bool = False
 
     def __post_init__(self):
         if self.architecture != 'modular_jscc_v1':
@@ -81,6 +82,9 @@ class ModularCodecConfig:
         values.pop('latent_dim')
         values.pop('experimental_multirate')
         values.pop('channel_snr_adapter_hidden')
+        values.pop('context_attention')
+        if type(self.context_attention) is not bool or (self.context_attention and self.context_variant != 'both'):
+            raise ValueError('双向分层注意力需要编码端和解码端同时使用空间上下文')
         if (type(self.channel_snr_adapter_hidden) is not int or self.channel_snr_adapter_hidden < 0 or
                 (self.channel_snr_adapter_hidden and self.channel_variant != 'successive')):
             raise ValueError('SNR adapters require successive channels and a nonnegative integer width')
@@ -148,6 +152,7 @@ class ModularCodecConfig:
         if self.channel_power_momentum == .01: values.pop('channel_power_momentum')
         if not self.experimental_multirate: values.pop('experimental_multirate')
         if not self.channel_snr_adapter_hidden: values.pop('channel_snr_adapter_hidden')
+        if not self.context_attention: values.pop('context_attention')
         # Baseline checkpoints/packet identities keep their historical syntax.
         if self.context_variant == 'baseline':
             for key in ('context_variant','context_centers','context_neighbors','context_radii'):
