@@ -98,6 +98,8 @@ def run(args):
     entry = next(s for s in read(args.manifest)['scenes'] if s['name'] == name)
     records[name] = dict(saved['plan']['scene_records'][name], ply_sha256=digest(args.root/entry['ply']))
     attr = restore_attribute_state(saved, records, args.device)
+    # 坐标模型的归档只含 PLY 的文件摘要，点云指纹由属性训练归档提供。
+    fingerprints = {k: saved['plan']['scene_records'][k]['fingerprint'] for k in records}
     del saved
     plan = dict(version='spatial_cross_v1', stage=info, sha256=digest(args.checkpoint),
                 codec=attr.identity(), geometry=geometry, trials=4, batch=args.batch, snr_db=10.,
@@ -110,7 +112,7 @@ def run(args):
     print(info, flush=True)
     results = {}
     for scene in sources(args.manifest, args.root, records):
-        if scene_fingerprint(scene.raw[np.argsort(scene.order)]) != scene.record['fingerprint']:
+        if scene_fingerprint(scene.raw[np.argsort(scene.order)]) != fingerprints[scene.name]:
             raise ValueError('场景点云与检查点不匹配')
         q = torch.full((len(scene.raw),), info['tier'], dtype=torch.long)
         specs = specs_for(scene, 'validation', config, plan['trials'], scenes=(*SCENES, name))
