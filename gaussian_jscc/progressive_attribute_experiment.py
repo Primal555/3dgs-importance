@@ -87,6 +87,8 @@ def parser():
                    help='继承基线 q1，收发两端逐层传递完成属性邻域恢复的状态')
     p.add_argument('--spatial-content', action='store_true',
                    help='从 q1 重训，在各段信道收发残差块内结合点特征、邻居与 SNR')
+    p.add_argument('--noise-render-feedback', action='store_true',
+                   help='内部空间交互组在抽取的 AWGN 渲染步骤根据局部新增失真调整 RGB 权重')
     p.add_argument('--message-mode', choices=tuple(MESSAGE_WIDTHS), default='scalar12',
                    help='分组属性邻域。tier_heads32 与 --spatial-content 同用，分段聚合四头消息')
     p.add_argument('--through-tier', type=int, choices=(1, 2, 3),
@@ -154,6 +156,9 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if args.noise_render_feedback and (not args.spatial_content or args.message_mode != 'scalar12'
+                                       or not args.stable_context_render or not args.render_finite_steps):
+        raise ValueError('噪声反馈使用内部空间交互、原版属性消息、稳定渲染和有限符号轮换')
     if args.memory_fraction is not None and not 0 < args.memory_fraction <= 1:
         raise ValueError('显存分配比例应位于 (0, 1]')
     if args.spatial_content and (not args.attribute_context or not args.wire_repair
@@ -251,7 +256,7 @@ def prepare(args):
                                'bootstrap_finite_steps', 'render_finite_steps', 'attribute_context', 'train_scenes',
                                'stable_context_render', 'q2_sender_layout_from', 'cooperative_from', 'repaired_prefix_from',
                                'separate_repairs_from', 'spatial_prefix_from', 'spatial_content',
-                               'message_mode', 'memory_fraction')},
+                               'message_mode', 'memory_fraction', 'noise_render_feedback')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -284,6 +289,11 @@ def prepare(args):
             state=('original progressive recursion, separate outer base and enhancement messages'
                    if args.message_mode == tier_messages.MODE else
                    'original progressive recursion, outer attribute messages unchanged'))
+    if args.noise_render_feedback:
+        from .noise_render_feedback import protocol
+        count = len(args.train_scenes)
+        visits = context_visits(args.render_steps//count, args.render_finite_steps//count)
+        plan['noise_render_feedback'] = protocol(visits, count)
     if args.spatial_prefix_from:
         inherited = sum(p['steps'] for p in phases[:2])
         plan['initialization'] = dict(q1_checkpoint=str(Path(args.spatial_prefix_from).resolve()),
@@ -575,7 +585,9 @@ def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tie
 
 
 def train_update(model, scene, cache, phase, visit, cameras, scales, args, index, *, global_step=None,
-                 shape_weight=None, noiseless=False, mixed=False):
+                 shape_weight=None, noiseless=False, mixed=False, feedback=False):
+    if feedback and (noiseless or phase['phase'] != 'render' or not args.noise_render_feedback):
+        raise ValueError('局部噪声反馈只能用于指定的带噪渲染更新')
     device = next(model.parameters()).device
     model.train(); model.set_scene_geometry(scene.geometry)
     layer = phase['stage']
@@ -621,15 +633,31 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
     task = PerceptualMultiViewRenderTask(cameras, scene.reference, scene.degree, scene.white_background, objective)
     if shape_weight is not None:
         task = ShapeRenderTask(task, cache['shape_teacher'], shape_weight)
-    def forward(data, q):
-        return batch_objective(model, scene, data, q, cameras, scales, args, **options)
+    contexts = None
+    if feedback:
+        from .noise_render_feedback import NoiseRenderTask, paired_batch
+        task = NoiseRenderTask(task)
+        contexts = range(len(batches))
+
+        def forward(data, q, batch):
+            def objective_for(observation):
+                return batch_objective(model, scene, data, q, cameras, scales, args,
+                                       reconstruction=observation, **options)
+            seed = 2**31 + args.seed + global_step*1000003 + batch
+            return paired_batch(model, data, q, scene, args.snr, seed, objective_for, task.finite_rows)
+    else:
+        def forward(data, q):
+            return batch_objective(model, scene, data, q, cameras, scales, args, **options)
     # Auxiliary already contains its explicit latent/attribute weights.
     if getattr(args, 'stable_context_render', False):
         from .stable_raster import window_splits
         start_splits = window_splits.get()
     loss, metrics = full_scene_step(model, list(zip(batches, layouts)), scene.geometry, args.snr,
         'none' if noiseless else 'awgn', task, attr_weight=1., mode='replay', profile=True,
-        **render_geometry_batches(model.semantic, scene, forward))
+        **render_geometry_batches(model.semantic, scene, forward, contexts))
+    if feedback:
+        metrics.pop('scene_gradient_norms', None)  # 双场景拼接后不适用单场景的列切分。
+        metrics['noise_render_feedback'] = task.metrics
     if getattr(args, 'stable_context_render', False):
         metrics['raster_window_splits'] = window_splits.get() - start_splits
     if shape_weight is not None:
@@ -1010,6 +1038,10 @@ def run(args, max_updates, semantic, source, plan):
         clean_steps = phase.get('finite_noiseless_steps', 0)
         visits = (context_visits(phase['uniform_awgn_steps']//len(train_scenes),
                                  phase['uniform_finite_steps']//len(train_scenes)) if args.attribute_context else None)
+        feedback_visits = set()
+        if args.noise_render_feedback and phase['phase'] == 'render':
+            from .noise_render_feedback import selected_visits
+            feedback_visits = selected_visits(visits)
         if saved and saved['optimizer'] is not None and pi == progress['phase_index']:
             optimizer.load_state_dict(saved['optimizer'])
         saved = None
@@ -1057,7 +1089,7 @@ def run(args, max_updates, semantic, source, plan):
                 cameras = [scene.cameras[i] for i in cycle.next(args.views_per_step)]
                 loss, metrics = train_update(model, scene, caches[scene.name], task, visit, cameras, scales,
                                              args, index, global_step=progress['step']+1, shape_weight=shape_weight,
-                                             noiseless=noiseless, mixed=mixed)
+                                             noiseless=noiseless, mixed=mixed, feedback=visit in feedback_visits)
                 if not torch.isfinite(loss):
                     raise RuntimeError(f'nonfinite training loss at layer {tier}')
                 results[tier] = dict(loss=float(loss), views=[str(c.image_name) for c in cameras],
@@ -1147,6 +1179,8 @@ def run(args, max_updates, semantic, source, plan):
             if phase['phase'] == 'bootstrap' and (step in plan.get('bootstrap_validation_steps', ()) or
                     (args.attribute_context and step == phase['steps'])):
                 label = 'joint' if joint else f'layer_{phase["stage"]:02d}'
+                if args.noise_render_feedback and step == phase['steps']:
+                    checkpoint(label+'_bootstrap')
                 early_layout = (args.q2_sender_layout_from or args.cooperative_from) and step == min(plan['bootstrap_validation_steps'])
                 check_mixed = args.attribute_context and (step == phase['steps'] or early_layout)
                 validation(f'{label}_bootstrap_{step:05d}', list(results)+(['mixed'] if check_mixed else []),

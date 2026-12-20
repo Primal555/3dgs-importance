@@ -46,7 +46,11 @@ def channel_pair(baseline, trial, records, device):
     grouped = b['channel'].get('message_mode') == TIER_HEADS
     changed = ('spatial_prefix', 'spatial_content', 'message_mode')
     attention = b['semantic_slot'].get('config', {}).get('context_attention', False)
-    if grouped:
+    if 'noise_render_feedback' in b:
+        changed = ('spatial_prefix', 'message_mode')
+        matched = (not attention and not grouped and b['channel'] == dict(a['channel'], spatial_content=True)
+                   and _same_q1_inputs(a, b))
+    elif grouped:
         # 可直接与内部交互组配对，或使用两台服务器共同的原版参照。
         changed = ('spatial_prefix', 'message_mode')
         matched = (not attention and b['channel'] == dict(a['channel'], spatial_content=True,
@@ -57,7 +61,7 @@ def channel_pair(baseline, trial, records, device):
     else:
         matched = (any(b['channel'] == {**a['channel'], **option} for option in options)
                    and _same_q1_inputs(a, b))
-    if (any(k in a['channel'] for k in changed)
+    if ('noise_render_feedback' in a or any(k in a['channel'] for k in changed)
             or not matched or a['settings']['snr'] != 10.
             or any(a.get(k) != b.get(k) for k in ('schedule', 'wire_repair', 'attribute_context',
                     'local_response', 'render_stability', 'objective', 'bootstrap_objective'))):
@@ -106,13 +110,19 @@ def run(args):
         variant = 'attribute_messages_' + cfg.message_mode
     if models['spatial'].cfg.context_attention:
         variant = 'semantic_context_attention'
+    feedback = load(args.trial)['plan'].get('noise_render_feedback') if variant == 'spatial_content' else None
+    if feedback:
+        variant = 'noise_render_feedback'
     plan = dict(version=variant+'_paired_v1',
                 geometry=geometry, batch=args.batch,
                 attributes={k: v.identity() for k, v in models.items()}, trials=3, snr_db=10.,
                 layouts=['q1', 'q2', 'q3', 'b80'], test_views={k: v['test_view_names'] for k, v in records.items()},
                 finite_attribute='clean attribute symbols with the same received JSCC coordinates and gains',
                 cost='actual complex channel uses in each transmission, public tier order and block lengths')
-    if cfg.message_mode == TIER_HEADS:
+    if feedback:
+        plan.update(noise_render_feedback=feedback,
+                    same_spatial_architecture=models['baseline'].layer_config.spatial_content)
+    if cfg.message_mode == TIER_HEADS or feedback:
         plan['baseline_channel'] = models['baseline'].layer_config.to_dict()
     start(args, plan)
     results = {}
