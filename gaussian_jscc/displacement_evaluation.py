@@ -44,6 +44,13 @@ def restore_context(state, records, device, *, through):
     if (through not in (1, 2, 3) or state['family'] != p['version'] or not ready or
             not channel.attribute_context or not channel.wire_repair or channel.rates != THREE_RATES):
         raise ValueError(f'需要完成 q{through} 渲染并启用码字和属性邻域恢复的检查点')
+    return restore_attribute_state(state, records, device)
+
+
+def restore_attribute_state(state, records, device):
+    """调用者先核对阶段，再按相同的场景记录和结构恢复权重。"""
+    p = state['plan']
+    channel = LayerConfig(**p['channel'])
     for name, reference in records.items():
         scene = p['scene_records'][name]
         for key, value in reference.items():
