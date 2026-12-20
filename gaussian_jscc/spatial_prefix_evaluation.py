@@ -44,9 +44,15 @@ def channel_pair(baseline, trial, records, device):
     options = [dict(spatial_prefix=True), dict(spatial_content=True)]
     options.extend(dict(message_mode=m) for m in MESSAGE_WIDTHS if m not in ('scalar12', TIER_HEADS))
     grouped = b['channel'].get('message_mode') == TIER_HEADS
-    changed = ('spatial_prefix', 'spatial_content', 'message_mode')
+    changed = ('spatial_prefix', 'spatial_content', 'message_mode', 'spatial_variant')
     attention = b['semantic_slot'].get('config', {}).get('context_attention', False)
-    if 'wire_recalibration' in b:
+    variant = b['channel'].get('spatial_variant')
+    if variant in ('noise', 'split'):
+        changed = ('spatial_prefix', 'message_mode', 'spatial_variant')
+        matched = (not attention and 'noise_render_feedback' not in b and 'wire_recalibration' not in b
+                   and b['channel'] == dict(a['channel'], spatial_content=True, spatial_variant=variant)
+                   and _same_q1_inputs(a, b))
+    elif 'wire_recalibration' in b:
         changed = ('spatial_prefix', 'message_mode')
         matched = (b['channel'].get('spatial_content') and a['channel'] == b['channel']
                    and a.get('spatial_content') == b.get('spatial_content')
@@ -114,6 +120,8 @@ def run(args):
     models = channel_pair(args.baseline, args.trial, records, args.device)
     cfg = models['spatial'].layer_config
     variant = 'spatial_prefix' if cfg.spatial_prefix else 'spatial_content'
+    if cfg.spatial_variant != 'base':
+        variant = 'spatial_' + cfg.spatial_variant
     if cfg.message_mode != 'scalar12':
         variant = 'attribute_messages_' + cfg.message_mode
     if models['spatial'].cfg.context_attention:
@@ -136,7 +144,7 @@ def run(args):
                     same_spatial_architecture=models['baseline'].layer_config.spatial_content)
     if recalibration:
         plan['wire_recalibration'] = recalibration
-    if cfg.message_mode == TIER_HEADS or feedback or recalibration:
+    if cfg.spatial_variant != 'base' or cfg.message_mode == TIER_HEADS or feedback or recalibration:
         plan['baseline_channel'] = models['baseline'].layer_config.to_dict()
     start(args, plan)
     results = {}

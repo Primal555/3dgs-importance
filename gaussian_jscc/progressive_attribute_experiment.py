@@ -87,6 +87,8 @@ def parser():
                    help='继承基线 q1，收发两端逐层传递完成属性邻域恢复的状态')
     p.add_argument('--spatial-content', action='store_true',
                    help='在各段信道收发残差块内结合点特征、邻居与 SNR')
+    p.add_argument('--spatial-variant', choices=('base', 'noise', 'split'), default='base',
+                   help='noise 向接收端显式提供属性噪声估计，split 在收发两端区分自身与邻居贡献')
     p.add_argument('--wire-recalibrate-from', metavar='Q1_CHECKPOINT',
                    help='继承内部空间交互组 q1，q2、q3 分别在首次预训练验证步重新校准一次码字监督')
     p.add_argument('--noise-render-feedback', action='store_true',
@@ -158,6 +160,9 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if args.spatial_variant != 'base' and (not args.spatial_content or args.message_mode != 'scalar12'
+            or args.noise_render_feedback or args.wire_recalibrate_from):
+        raise ValueError('内部交互变体独立从 q1 训练，使用原版空间交互组的属性消息和监督')
     if args.wire_recalibrate_from and (not args.spatial_content or args.message_mode != 'scalar12'
             or args.noise_render_feedback or not args.stable_context_render or args.through_tier == 1
             or args.bootstrap_steps <= 500):
@@ -246,7 +251,7 @@ def prepare(args):
                       symbol_power=args.symbol_power, wire_repair=args.wire_repair, attribute_context=args.attribute_context,
                       repaired_prefix=args.repaired_prefix, separate_repairs=bool(args.separate_repairs_from),
                       spatial_prefix=bool(args.spatial_prefix_from), spatial_content=args.spatial_content,
-                      message_mode=args.message_mode,
+                      message_mode=args.message_mode, spatial_variant=args.spatial_variant,
                       q2_sender_final_tiers=bool(args.q2_sender_layout_from),
                       cooperative_through=args.through_tier if args.cooperative_from else 0)
     last_tier = 1 if args.q1_content_gate or args.q1_shape_supervision else args.through_tier or cfg.layer_count
@@ -262,7 +267,8 @@ def prepare(args):
                                'bootstrap_finite_steps', 'render_finite_steps', 'attribute_context', 'train_scenes',
                                'stable_context_render', 'q2_sender_layout_from', 'cooperative_from', 'repaired_prefix_from',
                                'separate_repairs_from', 'spatial_prefix_from', 'spatial_content',
-                               'message_mode', 'memory_fraction', 'noise_render_feedback', 'wire_recalibrate_from')},
+                               'message_mode', 'spatial_variant', 'memory_fraction', 'noise_render_feedback',
+                               'wire_recalibrate_from')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -295,6 +301,12 @@ def prepare(args):
             state=('original progressive recursion, separate outer base and enhancement messages'
                    if args.message_mode == tier_messages.MODE else
                    'original progressive recursion, outer attribute messages unchanged'))
+        if args.spatial_variant == 'noise':
+            plan['spatial_content']['receiver_noise'] = (
+                'per-real sigma and log1p(sigma * received prefix scales), zero on clean and sender proxy')
+        if args.spatial_variant == 'split':
+            plan['spatial_content']['fusion'] = (
+                'own and neighbor contrast branches at both ends, isolated active points retain own branch')
     if args.noise_render_feedback:
         from .noise_render_feedback import protocol
         count = len(args.train_scenes)
@@ -1189,11 +1201,20 @@ def run(args, max_updates, semantic, source, plan):
                      if args.stable_context_render and phase['phase'] == 'render' else float('inf'))
             norm = torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad],
                                                  limit, error_if_nonfinite=True)
-            if args.spatial_content and (step == 1 or step % 250 == 0):
+            if args.spatial_content and (step == 1 or step % 250 == 0 or (
+                    args.spatial_variant != 'base' and step == 2)):
                 for side, mappings in [('tx', model.encoders), ('rx', model.decoders)]:
                     modules = mappings[phase['stage']-1].exchange
                     grads = [p.grad.detach().square().sum() for p in modules.parameters() if p.grad is not None]
                     metrics['spatial_content_'+side+'_grad_norm'] = float(torch.stack(grads).sum().sqrt()) if grads else 0.
+                    if args.spatial_variant == 'noise' and side == 'rx':
+                        grads = [m.noise.weight.grad for m in modules if m.noise.weight.grad is not None]
+                        metrics['spatial_noise_rx_grad_norm'] = float(torch.stack(grads).norm()) if grads else 0.
+                    if args.spatial_variant == 'split':
+                        grads = [m.fuse[-1].weight.grad for m in modules if m.fuse[-1].weight.grad is not None]
+                        if grads:
+                            for name, g in zip(('own', 'peer'), torch.stack(grads).chunk(2, -1)):
+                                metrics[f'spatial_{side}_{name}_readout_grad_norm'] = float(g.norm())
             if args.message_mode != 'scalar12' and (step in (1, 2) or step % 250 == 0):
                 layer = model.attribute_context[phase['stage']-1]
                 for side, module in [('tx', layer.sender), ('rx', layer.receiver)]:

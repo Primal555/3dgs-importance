@@ -94,7 +94,7 @@ class BlockReplay:
                                                         self.graph, self.sigma)
             else:
                 previous = self.attr.advance(tier, signal, self.scales, previous, self.q >= tier, 10.,
-                                             graph=self.graph)
+                                             graph=self.graph, noise_std=self.sigma)
             prefix.append(previous)
         return prefix
 

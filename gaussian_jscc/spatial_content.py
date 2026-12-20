@@ -11,10 +11,27 @@ from .successive_channel import ChannelMapping
 MESSAGE_DIM = 32
 
 
+class SplitInputs(nn.Module):
+    """输出前半来自自身，后半只保留邻居相对自身带来的变化。"""
+
+    def __init__(self, d):
+        super().__init__()
+        self.local = nn.Linear(2*d, 2*d)
+        self.peer = nn.Linear(d, d, bias=False)
+
+    def forward(self, joint):
+        own, difference, condition = joint.chunk(3, -1)
+        self_term, offset = self.local(torch.cat((own, condition), -1)).chunk(2, -1)
+        # 同一次激活计算参照值和变化值，避免不同张量布局导致零差值出现舍入残差。
+        values = torch.cat((self_term, offset, offset + self.peer(difference)), -1)
+        local, reference, changed = nn.functional.gelu(values).chunk(3, -1)
+        return torch.cat((local, changed - reference), -1)
+
+
 class SpatialCondition(nn.Module):
     """本段的收发点读同段隐特征，低档邻居只提供已到达的前缀。"""
 
-    def __init__(self, hidden, previous_dim):
+    def __init__(self, hidden, previous_dim, *, split=False, noise_dim=0):
         super().__init__()
         d = MESSAGE_DIM
         self.local = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, d))
@@ -26,10 +43,19 @@ class SpatialCondition(nn.Module):
         self.geometry = nn.Sequential(nn.Linear(5, 16), nn.GELU(), nn.Linear(16, 1, bias=False))
         self.snr = nn.Linear(hidden, d)
         self.fuse = nn.Sequential(nn.Linear(3*d, 2*d), nn.GELU(), nn.Linear(2*d, 2*hidden, bias=False))
+        self.split = split
+        self.noise = None
+        # 保留两个位置原有的初始化顺序。无噪声时新增投影严格为零。
+        with torch.random.fork_rng(devices=[]):
+            if split:
+                self.fuse = nn.Sequential(SplitInputs(d), self.fuse[-1])
+            if noise_dim:
+                self.noise = nn.Linear(noise_dim, d, bias=False)
+                nn.init.zeros_(self.noise.weight)
         # 使首步与逐点映射完全一致，之后由相同训练目标学习特征增量和调制增量。
         nn.init.zeros_(self.fuse[-1].weight)
 
-    def forward(self, hidden, condition, graph, active, previous):
+    def forward(self, hidden, condition, graph, active, previous, noise_features=None):
         nodes = self.local(hidden)
         if self.previous is not None:
             nodes = torch.where(active[..., None], nodes, self.previous(previous))
@@ -40,8 +66,17 @@ class SpatialCondition(nn.Module):
         weights = scores.masked_fill(~valid, torch.finfo(scores.dtype).min).softmax(-1) * valid
         values = self.value(nodes)
         context = (weights[..., None] * gather(values, graph.ids)).sum(2)
-        joint = torch.cat((nodes, context - values, self.snr(condition)), -1)
-        updates = self.fuse(joint).tanh().masked_fill(~valid.any(-1, keepdim=True), 0.)
+        channel = self.snr(condition)
+        if self.noise is not None:
+            channel = channel + self.noise(noise_features)[:, None, :]
+        has_neighbors = valid.any(-1, keepdim=True)
+        difference = context - values
+        if self.split:
+            # 空邻域聚合为零，不能将 -values 当作来自邻居的观测。
+            difference = difference.masked_fill(~has_neighbors, 0.)
+        joint = torch.cat((nodes, difference, channel), -1)
+        enabled = active[..., None] if self.split else has_neighbors
+        updates = self.fuse(joint).tanh().masked_fill(~enabled, 0.)
         feature, modulation = updates.chunk(2, -1)
         return hidden + feature, condition + modulation
 
@@ -49,19 +84,19 @@ class SpatialCondition(nn.Module):
 class SpatialContentMapping(ChannelMapping):
     """在第二、第三个残差块之前各交换一次信息，两个位置各自学习权重。"""
 
-    def __init__(self, inputs, outputs, hidden, *, previous_dim, residual=False):
+    def __init__(self, inputs, outputs, hidden, *, previous_dim, residual=False, split=False, noise_dim=0):
         super().__init__(inputs, outputs, hidden, residual=residual)
         # 额外参数不占用原网络后续层的初始化随机序列。
         with torch.random.fork_rng(devices=[]):
-            self.exchange = nn.ModuleList(SpatialCondition(hidden, previous_dim)
+            self.exchange = nn.ModuleList(SpatialCondition(hidden, previous_dim, split=split, noise_dim=noise_dim)
                                           for _ in self.blocks[1:])
 
-    def forward(self, value, snr, *, graph, active, previous):
+    def forward(self, value, snr, *, graph, active, previous, noise_features=None):
         if graph is None or not math.isfinite(float(snr)):
             raise ValueError('信道内部空间交互需要可见点的邻接图和有限 SNR')
         condition = self.snr(value.new_full((*value.shape[:-1], 1), float(snr)/20))
         hidden = self.blocks[0](self.input(value) + condition, condition)
         for i, exchange in enumerate(self.exchange, 1):
-            hidden, local = exchange(hidden, condition, graph, active, previous)
+            hidden, local = exchange(hidden, condition, graph, active, previous, noise_features)
             hidden = self.blocks[i](hidden, local)
         return self.readout(hidden)
