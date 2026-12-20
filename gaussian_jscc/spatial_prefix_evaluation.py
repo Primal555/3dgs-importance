@@ -18,6 +18,7 @@ from .online_geometry_scene import decoded_scene, sources
 from .online_geometry_training import load, read, write
 from .progressive_attribute_channel import state_digest
 from .progressive_attribute_experiment import _same_q1_inputs
+from .tier_messages import MODE as TIER_HEADS
 from .value_experiment import codec
 
 
@@ -41,18 +42,26 @@ def channel_pair(baseline, trial, records, device):
     base, new = load(baseline), load(trial)
     a, b = base['plan'], new['plan']
     options = [dict(spatial_prefix=True), dict(spatial_content=True)]
-    options.extend(dict(message_mode=m) for m in MESSAGE_WIDTHS if m != 'scalar12')
+    options.extend(dict(message_mode=m) for m in MESSAGE_WIDTHS if m not in ('scalar12', TIER_HEADS))
+    grouped = b['channel'].get('message_mode') == TIER_HEADS
+    changed = ('spatial_prefix', 'spatial_content', 'message_mode')
     attention = b['semantic_slot'].get('config', {}).get('context_attention', False)
-    if attention:
+    if grouped:
+        # 可直接与内部交互组配对，或使用两台服务器共同的原版参照。
+        changed = ('spatial_prefix', 'message_mode')
+        matched = (not attention and b['channel'] == dict(a['channel'], spatial_content=True,
+                                                          message_mode=TIER_HEADS)
+                   and _same_q1_inputs(a, b) and b.get('attribute_messages', {}).get('heads') == 4)
+    elif attention:
         matched = matched_semantic_backbones(base, new)
     else:
         matched = (any(b['channel'] == {**a['channel'], **option} for option in options)
                    and _same_q1_inputs(a, b))
-    if (any(k in a['channel'] for k in ('spatial_prefix', 'spatial_content', 'message_mode'))
+    if (any(k in a['channel'] for k in changed)
             or not matched or a['settings']['snr'] != 10.
             or any(a.get(k) != b.get(k) for k in ('schedule', 'wire_repair', 'attribute_context',
                     'local_response', 'render_stability', 'objective', 'bootstrap_objective'))):
-        raise ValueError('对照需匹配训练计划、语义配置和指定的单项结构变化')
+        raise ValueError('对照需匹配训练计划、语义配置和指定的结构变化')
     models = {key: restore_context(saved, records, device, through=3)
               for key, saved in [('baseline', base), ('spatial', new)]}
     if attention:
@@ -103,6 +112,8 @@ def run(args):
                 layouts=['q1', 'q2', 'q3', 'b80'], test_views={k: v['test_view_names'] for k, v in records.items()},
                 finite_attribute='clean attribute symbols with the same received JSCC coordinates and gains',
                 cost='actual complex channel uses in each transmission, public tier order and block lengths')
+    if cfg.message_mode == TIER_HEADS:
+        plan['baseline_channel'] = models['baseline'].layer_config.to_dict()
     start(args, plan)
     results = {}
     for scene in sources(args.manifest, args.root, records, evaluation=True):

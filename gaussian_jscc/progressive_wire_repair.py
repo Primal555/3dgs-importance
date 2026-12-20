@@ -95,13 +95,15 @@ class ProgressiveWireRepair(nn.Module):
         self.repaired_prefix = repaired_prefix
         self.disabled_tiers = ()
 
-    def forward(self, codec, received, scales, q, xyz, sigma, target, details, *, increments=None):
+    def forward(self, codec, received, scales, q, xyz, sigma, target, details, *, increments=None, graph=None):
         if self.training and self.disabled_tiers:
             raise ValueError('仅允许在评估时关闭指定段的码字修复')
         if not sigma or self.mode == 'raw':
             return received
         geometry = None
-        if self.mode == 'full':
+        if self.mode == 'full' and graph is not None:
+            geometry = graph.ids, graph.valid, graph.position[..., :4]
+        elif self.mode == 'full':
             ids, valid, offsets = codec.neighbor.neighborhood(xyz, q > 0)
             own = torch.arange(q.shape[1], device=q.device)[None, :, None]
             geometry = ids, valid & (ids != own), offsets

@@ -24,6 +24,10 @@ case "${3:-prefix}" in
           title='从 q1 重训各档 32 维邻域消息，保留组内共享的邻居权重' ;;
     vector) variant=(--message-mode vector12 --xyz-compression delta_zlib)
             title='从 q1 重训各档 12 维邻域消息，逐维学习邻居权重' ;;
+    tier_heads)
+        variant=(--spatial-content --message-mode tier_heads32 --xyz-compression delta_zlib)
+        title='从 q1 重训内部空间交互与分段四头属性消息'
+        ;;
     semantic)
         # Preserve the archived scene order when the dataset is installed outside the code tree.
         if [[ -z ${MANIFEST:-} ]]; then
@@ -61,8 +65,12 @@ PY
         variant=(--xyz-compression delta_zlib)
         title='冻结新语义主干，从 q1 重训基线三档信道'
         ;;
-    *) echo "实验选项应为 prefix、content、wide、vector 或 semantic" >&2; exit 2 ;;
+    *) echo "实验选项应为 prefix、content、wide、vector、tier_heads 或 semantic" >&2; exit 2 ;;
 esac
+baseline="$base/final.pt"
+if [[ ${3:-} == tier_heads && -n ${CONTENT_BASELINE:-} ]]; then
+    baseline=$CONTENT_BASELINE
+fi
 channel=(
     --semantic-checkpoint "$sem" --out "$out/channel" --manifest "$manifest"
     --train-scenes truck playroom bonsai --three-tier-scratch
@@ -82,7 +90,7 @@ paired=(
     --gain-checkpoint "$store/context_gain_gpu2_20261215_Efvsmd/fit/selected.pt"
     --center-run "$store/context_center_tail_gpu2_20261216_Yhyseu/run"
     --reference "$store/context_threshold_gpu2_20261215_VY0Aof"
-    --baseline "$base/final.pt" --trial "$out/channel/checkpoints/final.pt"
+    --baseline "$baseline" --trial "$out/channel/checkpoints/final.pt"
 )
 if [[ -n ${SPATIAL_MEMORY_FRACTION:-} ]]; then
     if (( ${#semantic[@]} )); then semantic+=(--memory-fraction "$SPATIAL_MEMORY_FRACTION"); fi

@@ -6,9 +6,10 @@ from torch import nn
 
 from .pointnet_context import gather, metric_coordinates
 from .semantic_attribute_codec import PRIVATE_ONLY, SPLIT128_LAYOUTS
+from .tier_messages import MODE, WIDTH, TierMessages
 
 
-MESSAGE_WIDTHS = {'scalar12': 12, 'scalar32': 32, 'vector12': 12}
+MESSAGE_WIDTHS = {'scalar12': 12, 'scalar32': 32, 'vector12': 12, MODE: WIDTH}
 
 
 @dataclass
@@ -162,12 +163,19 @@ def spatial_increment(layer, completed, core, q, graph, sigma, *, mode='full', f
 
 
 def received_context(layers, states, q, graph, sigma, *, mode='full', focus=None, prefix_trace=None,
-                     observations=None):
+                     observations=None, parts=None):
     """One synchronous read per arrival. Replace the old correction only where a prefix arrived."""
     correction = torch.zeros_like(states[0])
     result = states[0]
     base_difference = None
     donor_q, edge = _edges(q, graph, mode, focus)
+    # 末段覆盖全部保留点时，前面各层的外部修正一定被覆盖。只算末层，保留完整诊断回放路径。
+    last = len(states)
+    if (last > 1 and mode == 'full' and prefix_trace is None
+            and isinstance(layers[last-1].receiver, TierMessages)
+            and bool(((q == 0) | (q >= last) | (graph.valid & (donor_q >= last)).any(-1)).all())):
+        return states[-1] + layers[last-1].receiver(
+            states, q.clamp_max(last), graph, sigma, donor_tiers=donor_q.clamp_max(last), parts=parts)
     for level, layer in enumerate(layers[:len(states)], 1):
         tiers = q.clamp_max(level)
         donors = donor_q.clamp_max(level)
@@ -176,12 +184,18 @@ def received_context(layers, states, q, graph, sigma, *, mode='full', focus=None
             valid = valid & ~edge
         elif mode == 'high_base':
             donors = torch.where(edge, donors.clamp_max(focus), donors)
-        current = layer.receiver(states[:level], tiers, graph, sigma, valid=valid, donor_tiers=donors)
+        current_parts = [] if parts is not None else None
+        current = layer.receiver(states[:level], tiers, graph, sigma, valid=valid, donor_tiers=donors,
+                                 **({'parts': current_parts} if parts is not None else {}))
         if mode == 'low_base':
             if level == 1:
                 base_difference = layer.receiver(states[:1], tiers, graph, sigma) - current
             current = current + base_difference
         arrived = (q >= level) | (valid & (donors >= level)).any(-1)
+        if parts is not None:
+            # 混档中未收到任何新段的点沿用此前的分段贡献。
+            parts.append(torch.zeros_like(current))
+            parts[:] = [torch.where(arrived[..., None], new, old) for new, old in zip(current_parts, parts)]
         if hasattr(layer, 'cooperation'):
             # 做高档邻居消融时，选中边也必须从新增消息中消失。
             usable = valid if mode != 'high_base' else valid & ~edge

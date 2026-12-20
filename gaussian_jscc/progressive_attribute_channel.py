@@ -20,6 +20,7 @@ from .progressive_wire_repair import ProgressiveWireRepair
 from .semantic_attribute_codec import SemanticAttributeCodec
 from .spatial_content import SpatialContentMapping
 from .successive_channel import ChannelMapping, normalize_segment
+from .tier_messages import MODE, TierMessageLayer
 
 
 EIGHT_RATES = tuple(range(0, 65, 8))
@@ -60,7 +61,8 @@ class LayerConfig:
         if self.message_mode not in MESSAGE_WIDTHS or (self.message_mode != 'scalar12' and (
                 not self.attribute_context or not self.wire_repair or self.repaired_prefix or
                 self.separate_repairs or self.q2_sender_final_tiers or self.cooperative_through or
-                self.spatial_prefix or self.spatial_content or self.q3_decoder_extra_hidden)):
+                self.spatial_prefix or self.spatial_content != (self.message_mode == MODE)
+                or self.q3_decoder_extra_hidden)):
             raise ValueError('属性消息对照使用基线的三档邻域、逐段码字修复和档间传递')
         if type(self.spatial_content) is not bool or (self.spatial_content and (
                 not self.attribute_context or not self.wire_repair or self.repaired_prefix or
@@ -239,6 +241,7 @@ class LayeredAttributeCodec(nn.Module):
                 raise ValueError('attribute context requires the private 40/16/72 semantic model and XYZ16')
             with torch.random.fork_rng(devices=[]):
                 self.attribute_context = nn.ModuleList(
+                    TierMessageLayer(j) if c.message_mode == MODE else
                     AttributeContextLayer(hidden=MESSAGE_WIDTHS[c.message_mode], vector=c.message_mode == 'vector12',
                                           planned_sender=c.q2_sender_final_tiers and j == 2)
                     for j in range(1, c.layer_count+1))
@@ -347,7 +350,7 @@ class LayeredAttributeCodec(nn.Module):
             total.add_(self.advance(1, signal + sample, scales, previous, active, snr))
         return total / samples
 
-    def encode(self, y, q, snr, *, first_block=0, q2_proxy=None, xyz=None, q2_adjust=None):
+    def encode(self, y, q, snr, *, first_block=0, q2_proxy=None, xyz=None, q2_adjust=None, graph=None):
         """Encode a fixed delivery plan; each layer uses its actual donors.
 
         Progressive reception caps this plan at a layer boundary. It preserves
@@ -370,7 +373,8 @@ class LayeredAttributeCodec(nn.Module):
             q2_proxy = q2_proxy.to(y)
         proxy = torch.zeros_like(y)
         states = []
-        graph = neighborhood(self.neighbor, xyz, active) if self.attribute_context is not None else None
+        if self.attribute_context is not None and graph is None:
+            graph = neighborhood(self.neighbor, xyz, active)
         segments, scales, proxy_segments = [], [], []
         for j in range(1, highest+1):
             donors = q >= j
@@ -437,7 +441,7 @@ class LayeredAttributeCodec(nn.Module):
         return signal, gains
 
     def receive(self, received, scales, q, xyz, snr, *, neighbor=True, noise_variance=None, wire_target=None,
-                wire_details=None, context_mode='full', context_focus=None, prefix_trace=None):
+                wire_details=None, context_mode='full', context_focus=None, prefix_trace=None, graph=None):
         validate_tiers(q, self.layer_config.layer_count)
         highest = int(q.max())
         if (received.shape != (*q.shape, self.prefix_widths[highest]) or
@@ -461,14 +465,16 @@ class LayeredAttributeCodec(nn.Module):
             ], -1).masked_fill(~available, 0)
         increments = [] if self.layer_config.separate_repairs else None
         observed = signal
+        if graph is None and self.layer_config.message_mode == MODE:
+            graph = neighborhood(self.neighbor, xyz, q > 0)
         if self.wire_repair is not None:
             variance = 10**(-snr/10)/2 if noise_variance is None else noise_variance
             signal = self.wire_repair(self, observed, scales, q, xyz, math.sqrt(variance), wire_target,
-                                      wire_details, increments=increments)
+                                      wire_details, increments=increments, graph=graph)
             if wire_details is not None:
                 wire_details['restored'] = signal
-        graph = (neighborhood(self.neighbor, xyz, q > 0) if self.attribute_context is not None
-                 and (neighbor or self.layer_config.spatial_content) else None)
+        if graph is None and self.attribute_context is not None and (neighbor or self.layer_config.spatial_content):
+            graph = neighborhood(self.neighbor, xyz, q > 0)
         if self.layer_config.spatial_prefix and neighbor:
             completed = []
             for _ in range(highest):
@@ -493,9 +499,11 @@ class LayeredAttributeCodec(nn.Module):
         core = previous
         if neighbor and self.attribute_context is not None:
             variance = 10**(-snr/10)/2 if noise_variance is None else noise_variance
+            parts = (wire_details.setdefault('tier_messages', []) if self.layer_config.message_mode == MODE
+                     and wire_details is not None and not self.training and not torch.is_grad_enabled() else None)
             previous = received_context(self.attribute_context, states, q, graph, math.sqrt(variance),
                                         mode=context_mode, focus=context_focus, prefix_trace=prefix_trace,
-                                        observations=(signal, received, scales))
+                                        observations=(signal, received, scales), parts=parts)
         if neighbor and self.q1_receiver is not None:
             # Select by original block so batching a uniform and a mixed block cannot change either.
             ids = (q.amax(1) == 1).nonzero(as_tuple=True)[0]
@@ -538,7 +546,10 @@ class LayeredAttributeCodec(nn.Module):
                        condition_snr=None, first_block=0, q2_proxy=None, channel_noise=None):
         condition = snr if condition_snr is None else condition_snr
         side = delivered_positions(features[..., :3], q, self.cfg)
-        z, scales = self.encode(y, q, condition, first_block=first_block, q2_proxy=q2_proxy, xyz=side)
+        # 这里同一批次收发共享 XYZ16。独立收包（含坐标 JSCC）始终从实际收到的坐标重建图。
+        shared = (dict(graph=neighborhood(self.neighbor, side, q > 0))
+                  if self.layer_config.message_mode == MODE else {})
+        z, scales = self.encode(y, q, condition, first_block=first_block, q2_proxy=q2_proxy, xyz=side, **shared)
         if channel_noise is None:
             received = self.transmit(z, snr, noiseless=noiseless, generator=generator)
         else:
@@ -553,7 +564,7 @@ class LayeredAttributeCodec(nn.Module):
             details['transmitted'] = z
         if self.symbol_power is not None or self.wire_repair is not None or self.attribute_context is not None:
             receiver_options['noise_variance'] = 0. if noiseless else 10**(-snr/10)/2
-        yh, core = self.receive(received, scales, q, side, condition, neighbor=neighbor, **receiver_options)
+        yh, core = self.receive(received, scales, q, side, condition, neighbor=neighbor, **receiver_options, **shared)
         pred = self.semantic.decode(yh, q > 0, side)
         mask = self.symbol_mask(q, z.shape[-1])
         power = z.square().masked_fill(~mask, 0).sum() / (mask.sum()/2).clamp_min(1)

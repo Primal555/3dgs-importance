@@ -21,6 +21,7 @@ from .progressive_attribute_packet import export_packet, packet_metadata, receiv
 from .progressive_attribute_supervision import assess_attributes, summarize_attribute_recovery
 from .render_objective import image_metrics
 from .semantic_attribute_metrics import save_image
+from .tier_messages import MODE as TIER_HEADS
 
 
 def layout_for(scene, layer, seed, *, layers=8):
@@ -39,7 +40,7 @@ def layout_for(scene, layer, seed, *, layers=8):
 
 @torch.no_grad()
 def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, clean=False, neighbor=True,
-                  record_symbols=False, condition_snr=None, q2_proxies=None):
+                  record_symbols=False, condition_snr=None, q2_proxies=None, base_rows=None):
     if record_symbols and (clean or not noiseless):
         raise ValueError('symbol statistics require a uniform finite noiseless prefix')
     device = next(model.parameters()).device
@@ -48,6 +49,7 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
     rows, squared, count, energy, symbols = [], 0., 0, 0., 0
     wire_sse, wire_count = 0., 0
     spatial_sse = None
+    band_sums = None
     symbol_sum, symbol_products, symbol_points = 0., 0., 0
     rates = torch.as_tensor(model.layer_config.rates, device=device)
     for data, q, first_block, proxy in sender_batches(cached, layouts, q2_proxies):
@@ -62,7 +64,22 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
                                                   first_block=first_block, q2_proxy=proxy)
             n = int(rates[q].sum())
             energy += float(wire['transmitted_power'])*n; symbols += n
-            if model.layer_config.spatial_prefix and neighbor:
+            if 'tier_messages' in wire:
+                # 读出线性、各段门控独立。同一份码字减去某段贡献即可测量去掉该段消息的影响。
+                parts = wire['tier_messages']
+                core = wire['core']
+                error = yh - y
+                errors = [error, core-y] + [error-part for part in parts]
+                errors.extend([error] * (3-len(parts)))
+                mse = torch.stack([diff.square().mean(-1) for diff in errors], -1)
+                masks = q[..., None] == q.new_tensor([1, 2, 3])
+                totals = masks.flatten(0, 1).T.to(mse.dtype) @ torch.cat(
+                    (torch.ones_like(mse[..., :1]), mse), -1).flatten(0, 1)
+                band_sums = totals if band_sums is None else band_sums + totals
+                if base_rows is not None:
+                    base = model.semantic.decode(core + parts[0], active, delivered_positions(f[..., :3], q, model.cfg))
+                    base_rows.append(to_raw(base[active], scene.geometry, model).cpu())
+            if (model.layer_config.spatial_prefix or 'tier_messages' in wire) and neighbor:
                 # 与 latent_mse 同一批点，同一收包。只去掉当前层的空间增量。
                 sse = (wire['core'][active]-y[active]).square().sum()
                 spatial_sse = sse if spatial_sse is None else spatial_sse + sse
@@ -83,6 +100,11 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
         squared += float((yh[active]-y[active]).square().sum()); count += int(active.sum())*y.shape[-1]
         rows.append(to_raw(pred[active], scene.geometry, model).cpu())
     diagnostics = dict(latent_mse=squared/max(1, count), transmitted_power=energy/max(1, symbols))
+    if band_sums is not None:
+        keys = ('full', 'without_all', 'without_base', 'without_q2_increment', 'without_q3_increment')
+        diagnostics['receiver_message_latent_mse'] = {
+            f'q{i}': dict(points=int(n), **{k: value/n for k, value in zip(keys, sums)})
+            for i, (n, *sums) in enumerate(band_sums.tolist(), 1) if n}
     if spatial_sse is not None:
         diagnostics['pre_spatial_latent_mse'] = float(spatial_sse)/max(1, count)
     if wire_count:
@@ -338,10 +360,12 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                     json_write(result, row)
                     rows.append(row)
                     continue
+                base_rows = ([] if use_mixed and cap > 1 and trial == 0
+                             and model.layer_config.message_mode == TIER_HEADS else None)
                 raw, diagnostics = decode_cached(model, scene, cached, layouts, args.snr,
                     seed, noiseless=path == 'finite_noiseless', condition_snr=condition_snr,
                     record_symbols=record_symbols and path == 'finite_noiseless' and layer != 'mixed',
-                    q2_proxies=q2_proxies)
+                    q2_proxies=q2_proxies, base_rows=base_rows)
                 with tempfile.TemporaryDirectory(prefix='packet-', dir=folder) as tmp:
                     sender, receiver = Path(tmp)/'sender', Path(tmp)/'receiver'
                     measured, cost = export_packet(model, scene, cached, layouts, args.snr, seed, sender,
@@ -363,6 +387,11 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
                         **render_metrics(packet_raw, model, scene, cameras, perceptual,
                             folder/'images' if scope == 'test' and trial == 0 and path == 'awgn' else None,
                             **({'extra_references': extra} if extra else {})))
+                    if base_rows is not None:
+                        quality = render_metrics(torch.cat(base_rows), model, scene, cameras, None)
+                        row['without_receiver_enhancement_messages'] = {
+                            k: quality[k] for k in ('source_psnr', 'photo_psnr', 'source_mse', 'photo_mse')}
+                        del base_rows
                     if use_mixed:
                         row.update(tier_counts=torch.bincount(original_q, minlength=4).tolist(),
                                    max_tier=cap, layout='mixed_retained_xyz16', same_keep_clean={

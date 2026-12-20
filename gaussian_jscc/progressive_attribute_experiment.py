@@ -37,6 +37,7 @@ from .semantic_attribute_codec import PRIVATE_ONLY, fit_loss_scales, render_geom
 from .semantic_attribute_metrics import directions_for
 from .successive_multiscene_inputs import make_scene
 from .training import full_scene_step
+from . import tier_messages
 
 FAMILY = EIGHT_FAMILY
 
@@ -87,7 +88,7 @@ def parser():
     p.add_argument('--spatial-content', action='store_true',
                    help='从 q1 重训，在各段信道收发残差块内结合点特征、邻居与 SNR')
     p.add_argument('--message-mode', choices=tuple(MESSAGE_WIDTHS), default='scalar12',
-                   help='分组属性邻域对照，分别改变消息宽度或邻居注意力')
+                   help='分组属性邻域。tier_heads32 与 --spatial-content 同用，分段聚合四头消息')
     p.add_argument('--through-tier', type=int, choices=(1, 2, 3),
                    help='train and test through this uniform tier in a three-tier scratch run')
     p.add_argument('--bootstrap-steps', type=int,
@@ -260,7 +261,16 @@ def prepare(args):
         cache='frozen semantic latents in CPU RAM, rebuilt on resume; never cache noisy receiver outputs')
     if args.train_scenes:
         plan['settings']['train_scenes'] = args.train_scenes
-    if args.message_mode != 'scalar12':
+    if args.message_mode == tier_messages.MODE:
+        plan['attribute_messages'] = dict(
+            width=tier_messages.WIDTH, heads=tier_messages.HEADS, key_dim=tier_messages.KEY,
+            value_dim=tier_messages.VALUE, gate='one per attribute, band and head',
+            sides=['sender', 'receiver'], affinity='shared prefix capped at each band',
+            values='base, second minus base, third minus second. Independent donor sets and softmax.',
+            sender='source y for q1, simulated prefixes through previous tier for q2/q3',
+            receiver='all arrived bands. Replace external correction on arrival, retain otherwise.',
+            initial='zero output per band', wire_probe='current weighted wire / main auxiliary gradient norms on repair parameters, bootstrap only')
+    elif args.message_mode != 'scalar12':
         plan['attribute_messages'] = dict(
             width=MESSAGE_WIDTHS[args.message_mode], attention='channel' if args.message_mode == 'vector12' else 'scalar',
             sides=['sender', 'receiver'], gate='one per group', affinity='common prefix',
@@ -271,7 +281,9 @@ def prepare(args):
             before_residual_blocks=[2, 3], message_dim=MESSAGE_DIM, initial='zero residuals',
             inputs='own hidden, neighboring content contrast and SNR at both ends',
             active='same-segment hidden or earlier decoded prefix, excluding q0 and self',
-            state='original progressive recursion, outer attribute messages unchanged')
+            state=('original progressive recursion, separate outer base and enhancement messages'
+                   if args.message_mode == tier_messages.MODE else
+                   'original progressive recursion, outer attribute messages unchanged'))
     if args.spatial_prefix_from:
         inherited = sum(p['steps'] for p in phases[:2])
         plan['initialization'] = dict(q1_checkpoint=str(Path(args.spatial_prefix_from).resolve()),
@@ -537,6 +549,17 @@ def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tie
         terms['local_response'] = response
     if 'wire_loss' in wire:
         terms['wire_mse'] = wire['wire_loss']
+        if (gradient_probe is not None and gradient_probe.get('measure_wire_ratio')
+                and torch.is_grad_enabled()):
+            # 与起始校准使用同一组参数和同一口径。仅观测，不改变权重和优化器梯度。
+            parameters = tuple(model.wire_repair.layers[model.active_stage-1].parameters())
+            norms = []
+            for item in (auxiliary, wire['wire_loss']):
+                grads = torch.autograd.grad(item, parameters, retain_graph=True)
+                norms.append(torch.stack([g.detach().norm() for g in grads]).norm())
+            main, weighted = float(norms[0]), float(norms[1])*model.wire_weight
+            gradient_probe.update(wire_main_grad_norm=main, weighted_wire_grad_norm=weighted,
+                                  wire_to_main_grad_ratio=weighted/main if main else None)
         auxiliary = auxiliary + getattr(model, 'wire_weight', 0.)*wire['wire_loss']
     raw = to_raw(pred[active], scene.geometry, model)
     if shape_coverage is not None:
@@ -565,6 +588,10 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         options.update(response_centers=centers, response_seed=args.seed+900001*global_step,
                        gradient_probe=probe if visit == 1 or visit % 125 == 0 else None)
     if phase['phase'] == 'bootstrap':
+        if (args.message_mode == tier_messages.MODE and not noiseless
+                and visit % 125 in (1, 5)):
+            probe['measure_wire_ratio'] = True
+            options['gradient_probe'] = probe
         sample = sample_blocks(cache['blocks'], scene.record['blocks_per_batch'], visit,
                                args.seed+index*1009+layer*100003, with_indices=shape_weight is not None)
         data, active = sample[:2]
@@ -1064,6 +1091,16 @@ def run(args, max_updates, semantic, source, plan):
                         gradients = [m.channel_score.weight.grad for m in module.groups]
                         metrics['channel_score_'+side+'_grad_norm'] = [
                             float(g.norm()) if g is not None else 0. for g in gradients]
+                    if args.message_mode == tier_messages.MODE:
+                        # [几何、DC、SH][段][头]，每侧合并为一次主机读取。
+                        norms = []
+                        for group in module.groups:
+                            for band in group.bands:
+                                g = band.output.weight.grad
+                                norms.append(g.detach().unflatten(1, (tier_messages.HEADS, -1)).norm(dim=(0, 2))
+                                             if g is not None else band.output.weight.new_zeros(tier_messages.HEADS))
+                        metrics['band_head_'+side+'_grad_norm'] = torch.stack(norms).view(
+                            len(module.groups), module.levels, tier_messages.HEADS).tolist()
             if args.cooperative_from and mixed:
                 share = model.attribute_context[phase['stage']-1].cooperation
                 for part, module in [('tx', share.tx), ('rx', share.rx)]:
