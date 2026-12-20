@@ -21,15 +21,24 @@ from .progressive_attribute_channel import THREE_FAMILY, THREE_RATES, LayerConfi
 from .value_experiment import codec
 
 
+def zero_neighbor_difference(module, inputs):
+    """原融合层的三段输入依次为自身、邻域差值、条件。保留原图及有效邻居掩码。"""
+    own, difference, condition = inputs[0].chunk(3, dim=-1)
+    return (torch.cat((own, torch.zeros_like(difference), condition), -1),)
+
+
 @contextmanager
-def exchange(mappings, enabled):
-    """仅旁路信道残差块里的增量，外围属性消息和码字恢复保持原样。"""
+def exchange(mappings, enabled, *, isolate_neighbors=False):
+    """仅干预残差块内部的交互，外围属性消息和码字恢复保持原样。"""
     hooks = []
     try:
         if not enabled:
             for mapping in mappings:
                 for layer in mapping.exchange:
-                    hooks.append(layer.register_forward_hook(lambda module, inputs, output: inputs[:2]))
+                    if isolate_neighbors:
+                        hooks.append(layer.fuse.register_forward_pre_hook(zero_neighbor_difference))
+                    else:
+                        hooks.append(layer.register_forward_hook(lambda module, inputs, output: inputs[:2]))
         yield
     finally:
         for hook in hooks:
@@ -59,7 +68,7 @@ def paired_effects(rows):
 
     def diff(left, right):
         return {m: avg[left][m]-avg[right][m] for m in METRICS}
-    cross = {pair: diff(*pair) for pair in ('BA', 'DC', 'CA', 'DB', 'DA')}
+    cross = {pair: diff(*pair) for pair in ('BA', 'DC', 'CA', 'DB', 'DA') if all(k in avg for k in pair)}
     split = {}
     for key in ('A', 'D'):
         tx, rx, off = [key+'_'+k for k in ('tx', 'rx', 'off')]
@@ -69,15 +78,15 @@ def paired_effects(rows):
     return dict(means=avg, receiver_changes=cross, spatial_changes=split, trials=len(rows))
 
 
-def evaluate_packet(attr, tx, packet, rx, batch, measure, *, sender):
+def evaluate_packet(attr, tx, packet, rx, batch, measure, *, sender, isolate_neighbors=False):
     clean_mode = replace(rx, power=0.)
     scores = {}
     for receiver in (True, False):
         suffix = ('' if receiver else '_tx') if sender else ('_rx' if receiver else '_off')
-        with exchange(attr.decoders, receiver):
+        with exchange(attr.decoders, receiver, isolate_neighbors=isolate_neighbors):
             # 同一对观测。条件只切换属性接收端，绝不重算坐标、量程或增益。
             pairs = [('A', tx.clean, clean_mode), ('D', packet, rx)]
-            if sender and receiver:
+            if sender and receiver and not isolate_neighbors:
                 pairs += [('B', tx.clean, rx), ('C', packet, clean_mode)]
             for name, observed, mode in pairs:
                 scores[name+suffix] = measure(decoded_scene(attr, observed, mode, batch))
@@ -108,6 +117,11 @@ def run(args):
                 physical='A/B clean attribute, C/D identical 10 dB attribute noise',
                 toggles='tx/rx/off retain encoder/decoder/neither exchange. Sender proxy decoder stays intact',
                 cost='actual JSCC complex channel uses. Public tier order and block lengths')
+    if args.isolate_neighbors:
+        plan.update(version='spatial_difference_v1', receiver='A zero, D estimated attribute noise variance',
+                    physical='A clean attributes, D 10 dB AWGN, same received coordinates and gains',
+                    toggles='tx/rx/off retain neighbor differences on encoder/decoder/neither. '
+                            'Own features, condition, valid masks and sender proxy decoder retained.')
     start(args, plan)
     print(info, flush=True)
     results = {}
@@ -128,14 +142,15 @@ def run(args):
             rows.append(row)
         for sender in (True, False):
             key = 'tx_on' if sender else 'tx_off'
-            with exchange(attr.encoders, sender):
+            with exchange(attr.encoders, sender, isolate_neighbors=args.isolate_neighbors):
                 tx = Transmission(attr, scene, q, config.attribute_batch, args.batch)
             for i, (row, path) in enumerate(zip(rows, paths)):
                 if key in row['rx_power']:
                     continue
                 # 更改发送端时重算码字与增益，按原槽位和同一随机种子重建全部噪声。
                 packet, rx = receive(model, attr, scene, tx, row['draw'], fields)
-                row['scores'].update(evaluate_packet(attr, tx, packet, rx, args.batch, measure, sender=sender))
+                row['scores'].update(evaluate_packet(attr, tx, packet, rx, args.batch, measure, sender=sender,
+                                                     isolate_neighbors=args.isolate_neighbors))
                 row['rx_power'][key] = float(rx.power)
                 write(path, row)
                 print(scene.name, key, i, {k: round(v['photo_psnr'], 4) for k, v in row['scores'].items()}, flush=True)
@@ -156,5 +171,7 @@ if __name__ == '__main__':
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--batch', type=int, default=96)
     parser.add_argument('--memory-fraction', type=float, default=.32)
+    parser.add_argument('--isolate-neighbors', action='store_true',
+                        help='只将内部空间交互的邻域差值清零，保留自身调制')
     parser.add_argument('--resume', action='store_true')
     run(parser.parse_args())
