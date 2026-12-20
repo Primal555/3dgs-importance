@@ -20,6 +20,12 @@ case "${3:-prefix}" in
             title='从 q1 末步重训 q2、q3' ;;
     content) variant=(--spatial-content --xyz-compression delta_zlib)
              title='从 q1 重训各档信道收发器内部空间交互' ;;
+    wire)
+        content=$(realpath "${4:?请提供内部空间交互对照组的 channel 目录}")
+        test -s "$content/checkpoints/layer_01.pt"
+        variant=(--spatial-content --wire-recalibrate-from "$content/checkpoints/layer_01.pt")
+        title='继承内部空间交互组 q1，预训练 600 步后重校准当前增强段的码字监督'
+        ;;
     feedback) variant=(--spatial-content --noise-render-feedback --xyz-compression delta_zlib)
               title='内部空间交互组从 q1 训练，在带噪渲染阶段加入局部失真反馈' ;;
     wide) variant=(--message-mode scalar32 --xyz-compression delta_zlib)
@@ -67,10 +73,12 @@ PY
         variant=(--xyz-compression delta_zlib)
         title='冻结新语义主干，从 q1 重训基线三档信道'
         ;;
-    *) echo "实验选项应为 prefix、content、feedback、wide、vector、tier_heads 或 semantic" >&2; exit 2 ;;
+    *) echo "实验选项应为 prefix、content、wire、feedback、wide、vector、tier_heads 或 semantic" >&2; exit 2 ;;
 esac
 baseline="$base/final.pt"
-if [[ ( ${3:-} == tier_heads || ${3:-} == feedback ) && -n ${CONTENT_BASELINE:-} ]]; then
+if [[ ${3:-} == wire ]]; then
+    baseline="$content/checkpoints/final.pt"
+elif [[ ( ${3:-} == tier_heads || ${3:-} == feedback ) && -n ${CONTENT_BASELINE:-} ]]; then
     baseline=$CONTENT_BASELINE
 fi
 channel=(

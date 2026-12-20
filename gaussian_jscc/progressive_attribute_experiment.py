@@ -86,7 +86,9 @@ def parser():
     p.add_argument('--spatial-prefix-from', metavar='Q1_CHECKPOINT',
                    help='继承基线 q1，收发两端逐层传递完成属性邻域恢复的状态')
     p.add_argument('--spatial-content', action='store_true',
-                   help='从 q1 重训，在各段信道收发残差块内结合点特征、邻居与 SNR')
+                   help='在各段信道收发残差块内结合点特征、邻居与 SNR')
+    p.add_argument('--wire-recalibrate-from', metavar='Q1_CHECKPOINT',
+                   help='继承内部空间交互组 q1，q2、q3 分别在首次预训练验证步重新校准一次码字监督')
     p.add_argument('--noise-render-feedback', action='store_true',
                    help='内部空间交互组在抽取的 AWGN 渲染步骤根据局部新增失真调整 RGB 权重')
     p.add_argument('--message-mode', choices=tuple(MESSAGE_WIDTHS), default='scalar12',
@@ -156,6 +158,10 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if args.wire_recalibrate_from and (not args.spatial_content or args.message_mode != 'scalar12'
+            or args.noise_render_feedback or not args.stable_context_render or args.through_tier == 1
+            or args.bootstrap_steps <= 500):
+        raise ValueError('码字重校准需继承普通内部空间交互组的 q1，增强档预训练须超过首次验证步')
     if args.noise_render_feedback and (not args.spatial_content or args.message_mode != 'scalar12'
                                        or not args.stable_context_render or not args.render_finite_steps):
         raise ValueError('噪声反馈使用内部空间交互、原版属性消息、稳定渲染和有限符号轮换')
@@ -256,7 +262,7 @@ def prepare(args):
                                'bootstrap_finite_steps', 'render_finite_steps', 'attribute_context', 'train_scenes',
                                'stable_context_render', 'q2_sender_layout_from', 'cooperative_from', 'repaired_prefix_from',
                                'separate_repairs_from', 'spatial_prefix_from', 'spatial_content',
-                               'message_mode', 'memory_fraction', 'noise_render_feedback')},
+                               'message_mode', 'memory_fraction', 'noise_render_feedback', 'wire_recalibrate_from')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -294,11 +300,13 @@ def prepare(args):
         count = len(args.train_scenes)
         visits = context_visits(args.render_steps//count, args.render_finite_steps//count)
         plan['noise_render_feedback'] = protocol(visits, count)
-    if args.spatial_prefix_from:
+    if args.spatial_prefix_from or args.wire_recalibrate_from:
         inherited = sum(p['steps'] for p in phases[:2])
-        plan['initialization'] = dict(q1_checkpoint=str(Path(args.spatial_prefix_from).resolve()),
+        start = args.spatial_prefix_from or args.wire_recalibrate_from
+        plan['initialization'] = dict(q1_checkpoint=str(Path(start).resolve()),
                                       inherited_steps=inherited, remaining_steps=plan['total_updates']-inherited,
                                       first_train_tier=2, new_parameters=[])
+    if args.spatial_prefix_from:
         plan['spatial_prefix'] = dict(
             state='completed latent after one synchronous spatial increment per visible arrival',
             sender='simulate the same recurrence using the transmitted prefix without channel noise',
@@ -376,6 +384,12 @@ def prepare(args):
         plan['bootstrap_validation_steps'] = sorted(
             {v + v*args.bootstrap_finite_steps//args.bootstrap_steps
              for v in (500, 2000, 4000, args.bootstrap_steps) if v <= args.bootstrap_steps})
+        if args.wire_recalibrate_from:
+            plan['wire_recalibration'] = dict(
+                after_bootstrap_step=plan['bootstrap_validation_steps'][0],
+                calibration='repeat initial train-only gradient calibration once per enhancement tier',
+                scope='same pointwise and neighbor repair parameters, latent + attributes + local response',
+                target_ratio=plan['wire_repair']['gradient_ratio'], render='hold recalibrated weight fixed')
         plan['budget_reference'] = 'old 8/24/48 main had 8000 noisy minibatch updates for each prefix'
         plan['prefix_training'] = 'freeze the semantic model and all channel layers except the current increment'
     if args.grouped_attribute_supervision:
@@ -430,7 +444,7 @@ def prepare(args):
     semantic, saved = load_semantic_slot(source)
     old_plan = out/'plan.json'
     fork = (args.q2_sender_layout_from or args.cooperative_from or args.repaired_prefix_from
-            or args.separate_repairs_from or args.spatial_prefix_from)
+            or args.separate_repairs_from or args.spatial_prefix_from or args.wire_recalibrate_from)
     source_plan = Path(fork).resolve().parent.parent/'plan.json' if fork else None
     if (args.resume and old_plan.is_file()) or source_plan is not None:
         inherited_plan = old_plan if args.resume else source_plan
@@ -584,6 +598,34 @@ def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tie
     return raw, auxiliary, terms
 
 
+class RenderWireProbe:
+    """在渲染反传重放时累计整场梯度。按有效点数加权后才计算范数。"""
+
+    def __init__(self, model, tier):
+        self.parameters = tuple(model.wire_repair.layers[tier-1].parameters())
+        self.weight = model.wire_weight
+        self.total = {}
+
+    def observe(self, raw, auxiliary, terms):
+        if not torch.is_grad_enabled():
+            return
+        for key, loss in (('aux', auxiliary), ('wire', terms['wire_mse'])):
+            parts = torch.autograd.grad(loss, self.parameters, retain_graph=True)
+            grad = torch.cat([g.detach().flatten() for g in parts])
+            self.total[key] = self.total.get(key, 0.) + len(raw)*grad
+
+    def metrics(self, count):
+        full = torch.cat([p.grad.detach().flatten() for p in self.parameters])
+        aux = self.total['aux']/count
+        wire = self.total['wire']*(self.weight/count)
+        render = full-aux
+        w, main, image = (float(g.norm()) for g in (wire, aux-wire, render))
+        return dict(wire_main_grad_norm=main, weighted_wire_grad_norm=w,
+                    wire_to_main_grad_ratio=w/main if main else None,
+                    wire_to_render_grad_ratio=w/image if image else None,
+                    wire_render_cosine=float(torch.dot(wire, render))/(w*image) if w and image else None)
+
+
 def train_update(model, scene, cache, phase, visit, cameras, scales, args, index, *, global_step=None,
                  shape_weight=None, noiseless=False, mixed=False, feedback=False):
     if feedback and (noiseless or phase['phase'] != 'render' or not args.noise_render_feedback):
@@ -595,13 +637,16 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
     grouped_tier = layout if args.grouped_attribute_supervision else None
     options = dict(grouped_tier=grouped_tier, noiseless=noiseless)
     probe = {}
+    recalibrate = bool(getattr(args, 'wire_recalibrate_from', None)) and layer > 1
+    measure = not noiseless and visit % 125 in (1, 5)
+    if recalibrate:
+        probe['wire_weight'] = model.wire_weight if not noiseless else 0.
     if getattr(args, 'local_response_weight', 0.):
         centers = torch.stack([c.camera_center for c in scene.cameras]).to(device)
         options.update(response_centers=centers, response_seed=args.seed+900001*global_step,
                        gradient_probe=probe if visit == 1 or visit % 125 == 0 else None)
     if phase['phase'] == 'bootstrap':
-        if (args.message_mode == tier_messages.MODE and not noiseless
-                and visit % 125 in (1, 5)):
+        if (args.message_mode == tier_messages.MODE or recalibrate) and measure:
             probe['measure_wire_ratio'] = True
             options['gradient_probe'] = probe
         sample = sample_blocks(cache['blocks'], scene.record['blocks_per_batch'], visit,
@@ -634,6 +679,7 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
     if shape_weight is not None:
         task = ShapeRenderTask(task, cache['shape_teacher'], shape_weight)
     contexts = None
+    render_probe = RenderWireProbe(model, layer) if recalibrate and measure else None
     if feedback:
         from .noise_render_feedback import NoiseRenderTask, paired_batch
         task = NoiseRenderTask(task)
@@ -647,7 +693,10 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
             return paired_batch(model, data, q, scene, args.snr, seed, objective_for, task.finite_rows)
     else:
         def forward(data, q):
-            return batch_objective(model, scene, data, q, cameras, scales, args, **options)
+            result = batch_objective(model, scene, data, q, cameras, scales, args, **options)
+            if render_probe is not None:
+                render_probe.observe(*result)
+            return result
     # Auxiliary already contains its explicit latent/attribute weights.
     if getattr(args, 'stable_context_render', False):
         from .stable_raster import window_splits
@@ -658,6 +707,8 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
     if feedback:
         metrics.pop('scene_gradient_norms', None)  # 双场景拼接后不适用单场景的列切分。
         metrics['noise_render_feedback'] = task.metrics
+    if render_probe is not None:
+        probe.update(render_probe.metrics(metrics['retained_gaussians']))
     if getattr(args, 'stable_context_render', False):
         metrics['raster_window_splits'] = window_splits.get() - start_splits
     if shape_weight is not None:
@@ -688,6 +739,25 @@ def calibrate_wire_weight(model, scenes, caches, tier, scales, args):
                     raise ValueError(f'invalid wire calibration on {scene.name}: {norms}')
                 records.append(dict(scene=scene.name, visit=visit, main=norms[0], wire=norms[1]))
     return dict(weight=.1*median(r['main']/r['wire'] for r in records), records=records)
+
+
+def refresh_wire_weight(model, scenes, caches, tier, scales, args, progress):
+    """同一批训练块、同一目标比例。排除旧码字项，保留两次测量供复核。"""
+    cal = progress['wire_calibration']
+    initial = cal[str(tier)]
+    if tier not in (2, 3) or 'initial' in initial or model.wire_weight != initial['weight']:
+        raise ValueError('码字重校准必须从本增强段的初始标定开始')
+    model.wire_weight = 0.
+    try:
+        new = calibrate_wire_weight(model, scenes, caches, tier, scales, args)
+    finally:
+        model.wire_weight = initial['weight']
+    if not math.isfinite(new['weight']) or new['weight'] <= 0:
+        raise ValueError('重校准得到无效码字权重')
+    model.wire_weight = new['weight']
+    cal[str(tier)] = dict(new, initial=initial, after_bootstrap_step=progress['phase_step'])
+    print(f"q{tier} wire recalibration after {progress['phase_step']} updates: "
+          f"{initial['weight']:.8g} -> {model.wire_weight:.8g}", flush=True)
 
 
 def calibrate_shape_weight(model, scenes, caches, phase, scales, args, ratio):
@@ -758,10 +828,14 @@ def fork_q1(model, checkpoint, plan):
     old_channel = dict(plan['channel'])
     separate = old_channel.pop('separate_repairs', False)
     spatial = old_channel.pop('spatial_prefix', False)
+    recalibrate = 'wire_recalibration' in plan
+    if recalibrate and (not old_channel.get('spatial_content') or 'wire_recalibration' in parent
+                        or 'noise_render_feedback' in parent or parent.get('spatial_content') != plan['spatial_content']):
+        raise ValueError('重校准须从同结构且无噪声反馈的内部空间交互组 q1 继承')
     repaired = old_channel.get('repaired_prefix', False)
-    if not separate and not spatial:
+    if not separate and not spatial and not recalibrate:
         del old_channel['repaired_prefix' if repaired else 'q2_sender_final_tiers']
-    same_inputs = (_same_q1_inputs(parent, plan) if separate or spatial else
+    same_inputs = (_same_q1_inputs(parent, plan) if separate or spatial or recalibrate else
                    all(parent[k] == plan[k] for k in ('semantic_slot', 'selected_scenes', 'scene_records', 'settings')))
     q1, q2 = parent['schedule'][:2], plan['schedule'][:2]
     if (parent['channel'] != old_channel or q1 != q2 or saved['family'] != plan['version']
@@ -770,15 +844,15 @@ def fork_q1(model, checkpoint, plan):
             or (progress['phase_index'], progress['phase_step'], progress['step']) !=
                (1, q1[1]['steps'], sum(p['steps'] for p in q1))):
         raise ValueError('expected matched q1 end-of-render checkpoint, scene set and schedule')
-    if repaired or separate or spatial:
+    if repaired or separate or spatial or recalibrate:
         wire = dict(plan['wire_repair'])
-        if not spatial:
+        if repaired or separate:
             del wire['decoder_input' if separate else 'prefix_input']
         keys = ('local_response', 'render_stability', 'attribute_context', 'objective', 'bootstrap_objective')
         if (parent.get('wire_repair') != wire or any(parent.get(k) != plan.get(k) for k in keys)
                 or set(progress.get('wire_calibration', {})) != {'1'}):
             raise ValueError('q1 的监督、邻域配置或码字校准与计划不符')
-        if spatial:
+        if spatial or recalibrate:
             extra = {}
         elif separate:
             # 复制父存档未训练的增强段投影，不依赖新进程构造模型时的随机数。
@@ -792,7 +866,7 @@ def fork_q1(model, checkpoint, plan):
     else:
         extra = {k: v for k, v in model.state_dict().items()
                  if k.startswith('attribute_context.1.sender.') and k.endswith('.tier_embedding')}
-    if (not extra and not spatial) or set(extra) & set(saved['state']):
+    if (not extra and not spatial and not recalibrate) or set(extra) & set(saved['state']):
         raise ValueError('expected an unconditioned historical q1 model')
     model.load_state_dict({**saved['state'], **extra}, strict=True)
     saved['optimizer'] = None
@@ -1029,6 +1103,7 @@ def run(args, max_updates, semantic, source, plan):
                                    if isinstance(a, int) and isinstance(b, int))
                     print(f'{label} {scene.name} | AWGN mean PSNR {details}{gain}', flush=True)
         progress['evaluated'].append(label); checkpoint()
+    refresh_at = plan.get('wire_recalibration', {}).get('after_bootstrap_step')
     for pi in range(progress['phase_index'], len(plan['schedule'])):
         phase = plan['schedule'][pi]
         joint = phase['stage'] == 'joint'
@@ -1058,6 +1133,11 @@ def run(args, max_updates, semantic, source, plan):
                 json_write(out/'wire_calibration.json', cal)
                 checkpoint()
             model.wire_weight = cal[str(tier)]['weight']
+            if refresh_at is not None:
+                refreshed = phase['phase'] == 'render' or progress['phase_step'] >= refresh_at
+                if cal[str(tier)].get('after_bootstrap_step') != (refresh_at if refreshed else None):
+                    raise ValueError('存档的码字校准时机与训练进度不符')
+                json_write(out/'wire_calibration.json', cal)
         shape_weight = None
         if args.q1_shape_supervision:
             calibration = progress.setdefault('shape_calibration', {})
@@ -1169,10 +1249,15 @@ def run(args, max_updates, semantic, source, plan):
                         detail = f'render={row["render_loss"]:.6g}, aux={row["aux_loss"]:.6g} | {detail}'
                 print(f'{label} {phase["phase"]} {step}/{phase["steps"]}: {scene.name}, loss={row["loss"]:.7g}, '
                       f'views={len(cameras)}, sec={row["seconds"]:.2f}'+(f' | {detail}' if detail else ''), flush=True)
-            if step % args.save_every == 0 or step == phase['steps']:
+            refresh = phase['phase'] == 'bootstrap' and step == refresh_at
+            if refresh:
+                refresh_wire_weight(model, train_scenes, caches, tier, scales, args, progress)
+            if refresh or step % args.save_every == 0 or step == phase['steps']:
                 if frozen_digest(model) != progress['frozen']:
                     raise RuntimeError('frozen semantic/prior channel layers changed')
                 checkpoint()
+                if refresh:
+                    json_write(out/'wire_calibration.json', cal)
             if phase['phase'] != 'bootstrap' and step % args.validate_every == 0 and step != phase['steps']:
                 validation(f'monitor_{progress["step"]:06d}',
                            ['mixed'] if phase['phase'] == 'neighbor' else list(results))

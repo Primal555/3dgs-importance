@@ -46,7 +46,16 @@ def channel_pair(baseline, trial, records, device):
     grouped = b['channel'].get('message_mode') == TIER_HEADS
     changed = ('spatial_prefix', 'spatial_content', 'message_mode')
     attention = b['semantic_slot'].get('config', {}).get('context_attention', False)
-    if 'noise_render_feedback' in b:
+    if 'wire_recalibration' in b:
+        changed = ('spatial_prefix', 'message_mode')
+        matched = (b['channel'].get('spatial_content') and a['channel'] == b['channel']
+                   and a.get('spatial_content') == b.get('spatial_content')
+                   and 'noise_render_feedback' not in b and _same_q1_inputs(a, b))
+        for t in ('2', '3'):
+            cal = new['progress']['wire_calibration'][t]
+            if cal.get('after_bootstrap_step') != b['wire_recalibration']['after_bootstrap_step']:
+                raise ValueError('缺少增强段重校准记录')
+    elif 'noise_render_feedback' in b:
         changed = ('spatial_prefix', 'message_mode')
         matched = (not attention and not grouped and b['channel'] == dict(a['channel'], spatial_content=True)
                    and _same_q1_inputs(a, b))
@@ -61,7 +70,7 @@ def channel_pair(baseline, trial, records, device):
     else:
         matched = (any(b['channel'] == {**a['channel'], **option} for option in options)
                    and _same_q1_inputs(a, b))
-    if ('noise_render_feedback' in a or any(k in a['channel'] for k in changed)
+    if ('noise_render_feedback' in a or 'wire_recalibration' in a or any(k in a['channel'] for k in changed)
             or not matched or a['settings']['snr'] != 10.
             or any(a.get(k) != b.get(k) for k in ('schedule', 'wire_repair', 'attribute_context',
                     'local_response', 'render_stability', 'objective', 'bootstrap_objective'))):
@@ -70,9 +79,8 @@ def channel_pair(baseline, trial, records, device):
               for key, saved in [('baseline', base), ('spatial', new)]}
     if attention:
         return models
-    # 只有前缀递推实验继承基线 q1。
     frozen = ('semantic.',)
-    if b['channel'].get('spatial_prefix'):
+    if b['channel'].get('spatial_prefix') or 'wire_recalibration' in b:
         frozen += ('encoders.0.', 'decoders.0.', 'attribute_context.0.', 'wire_repair.layers.0.')
     if len({state_digest({k: v for k, v in s['state'].items() if k.startswith(frozen)})
             for s in (base, new)}) != 1:
@@ -110,9 +118,13 @@ def run(args):
         variant = 'attribute_messages_' + cfg.message_mode
     if models['spatial'].cfg.context_attention:
         variant = 'semantic_context_attention'
-    feedback = load(args.trial)['plan'].get('noise_render_feedback') if variant == 'spatial_content' else None
+    protocol = load(args.trial)['plan'] if variant == 'spatial_content' else {}
+    feedback = protocol.get('noise_render_feedback')
+    recalibration = protocol.get('wire_recalibration')
     if feedback:
         variant = 'noise_render_feedback'
+    if recalibration:
+        variant = 'wire_recalibration'
     plan = dict(version=variant+'_paired_v1',
                 geometry=geometry, batch=args.batch,
                 attributes={k: v.identity() for k, v in models.items()}, trials=3, snr_db=10.,
@@ -122,7 +134,9 @@ def run(args):
     if feedback:
         plan.update(noise_render_feedback=feedback,
                     same_spatial_architecture=models['baseline'].layer_config.spatial_content)
-    if cfg.message_mode == TIER_HEADS or feedback:
+    if recalibration:
+        plan['wire_recalibration'] = recalibration
+    if cfg.message_mode == TIER_HEADS or feedback or recalibration:
         plan['baseline_channel'] = models['baseline'].layer_config.to_dict()
     start(args, plan)
     results = {}
@@ -160,7 +174,7 @@ def run(args):
                     write(directory/f'{index}.json', row)
                     del packet, rx
                 del tx
-            if cfg.spatial_prefix and layout == 'q1' and any(abs(r['baseline'][p][k]-r['spatial'][p][k]) > 1.e-5
+            if (cfg.spatial_prefix or recalibration) and layout == 'q1' and any(abs(r['baseline'][p][k]-r['spatial'][p][k]) > 1.e-5
                                       for r in rows for p in ('awgn', 'finite_attribute') for k in METRICS):
                 raise RuntimeError('q1 同包检查未通过')
             summary = summarize(rows)
