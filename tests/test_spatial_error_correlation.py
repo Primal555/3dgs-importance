@@ -67,16 +67,16 @@ def test_layout_uses_archived_batch_rng_and_ply_order(tier):
     order = np.random.default_rng(42).permutation(n)
     geometry = Geometry.fit(original, 16)
     raw = original[order]
-    scene = SimpleNamespace(geom=geometry, raw=raw, order=order, record={'blocks_per_batch': 2})
+    scene = SimpleNamespace(geom=geometry, raw=raw, order=order, record={})
     xyz = geometry.normalize(raw).split(audit.BLOCK)
     groups = [pad_sequence(xyz[i:i+2], batch_first=True) for i in range(0, len(xyz), 2)]
     archived = SimpleNamespace(groups=groups, geometry=geometry,
                                group_ids=[torch.ones(g.shape[:2]) for g in groups])
     expected = scene_layout(archived, tier, 700043)
-    q = audit.validation_layout(scene, tier, True, 42)
+    q = audit.validation_layout(scene, tier, True, 42, blocks_per_batch=2)
     assert torch.equal(q[order], torch.cat([x.flatten() for x in expected]))
     assert set(q.tolist()) == set(range(tier+1))
-    assert (audit.validation_layout(scene, tier, False, 42) == tier).all()
+    assert (audit.validation_layout(scene, tier, False, 42, blocks_per_batch=2) == tier).all()
 
 
 def test_measured_mse_is_variance_plus_squared_mean_error():

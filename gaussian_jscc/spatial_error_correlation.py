@@ -31,16 +31,15 @@ METRICS = ('source_mse', 'photo_mse', 'source_psnr', 'photo_psnr',
            'variance', 'mean_to_source_mse', 'mean_to_photo_mse')
 
 
-def validation_layout(scene, tier, mixed, seed):
+def validation_layout(scene, tier, mixed, seed, *, blocks_per_batch):
     """复用信道验证的批次、归一化坐标、补齐和抽样顺序，结果转回原 PLY 行号。"""
     if not mixed:
         return torch.full((len(scene.raw),), tier, dtype=torch.long)
     rng = torch.Generator().manual_seed(seed + 700001)
-    batch = scene.record['blocks_per_batch']
     blocks = scene.geom.normalize(scene.raw[:, :3]).split(BLOCK)
     parts = []
-    for i in range(0, len(blocks), batch):
-        group = blocks[i:i+batch]
+    for i in range(0, len(blocks), blocks_per_batch):
+        group = blocks[i:i+blocks_per_batch]
         xyz = pad_sequence(group, batch_first=True)
         active = torch.arange(xyz.shape[1])[None] < torch.tensor([len(b) for b in group])[:, None]
         q = sample_layout(xyz, active, tier, scene.geom.span, rng)
@@ -160,6 +159,8 @@ def run(args):
     model, _, records, config, _, geometry = codec(args, SCENES[:2])
     paths = {name: getattr(args, name) for name in ARMS}
     base = load(paths['baseline']/'layer_01.pt')['plan']
+    # 坐标模型只保存了相机和点云记录。混档采样的批次来自属性信道验证配置。
+    batch_blocks = base['scene_records'][args.scene]['blocks_per_batch']
     entry = next(s for s in read(args.manifest)['scenes'] if s['name'] == args.scene)
     if args.scene == 'bonsai':
         records[args.scene] = dict(base['scene_records'][args.scene], ply_sha256=digest(args.root/entry['ply']))
@@ -184,7 +185,7 @@ def run(args):
         models = restore_models(paths, tier, records, args.device)
         for mixed in (False, True):
             layout = f'q{tier}' + ('_mixed' if mixed else '')
-            q = validation_layout(scene, tier, mixed, base['settings']['seed'])
+            q = validation_layout(scene, tier, mixed, base['settings']['seed'], blocks_per_batch=batch_blocks)
             fields = AllocationUses(scene, q, 3).fields
             meta = dict(layout=layout, tier_sha256=tier_hash(q), counts=torch.bincount(q, minlength=4).tolist(),
                         fields=fields, uses=sum(fields.values()))
