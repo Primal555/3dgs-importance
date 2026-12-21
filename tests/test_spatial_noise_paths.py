@@ -4,6 +4,7 @@ import torch
 from gaussian_jscc.attribute_neighborhood import Neighborhood
 from gaussian_jscc.position_delivery import delivered_positions
 from gaussian_jscc.spatial_error_correlation import regroup
+from gaussian_jscc.spatial_exchange_attribution import ARMS, attribute_batch, contribution
 from gaussian_jscc.spatial_noise_path_experiment import summarize_paths, trace_batch
 from gaussian_jscc.spatial_noise_paths import Receiver, hop_masks, perturbation_stats, select_queries
 from test_spatial_content import content, activate
@@ -103,3 +104,16 @@ def test_packed_mixed_batch_uses_the_same_permutations_as_scene_replay(content):
         groups = path['semantic']
         peers = sum(groups[k]['energy'] for k in ('direct', 'two_hop', 'further'))
         assert groups['to_q1']['energy'] + groups['to_q2']['energy'] == pytest.approx(peers)
+    replay = {}
+    attribute_batch(model, geom, .1, q, xyz, packet['scales'][:, :2], live, noisy, orders,
+                    slice(0, len(clean)), replay)
+    for i in range(2):
+        torch.testing.assert_close(replay['path_000', i], samples['wire', i])
+        torch.testing.assert_close(replay['path_111', i], samples['q1_exchange1', i])
+        assert all(torch.isfinite(replay[arm, i]).all() for arm in ARMS)
+
+
+def test_two_factorizations_add_up_including_interactions():
+    v = {name: 0. for name in ARMS}
+    v.update(path_111=3., keys=1., values=2.)
+    assert contribution(v) == dict(gap=3., keys=1., values=2., skip=1., feature=1., modulation=1.)

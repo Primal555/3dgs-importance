@@ -13,32 +13,15 @@ from .context_curve_experiment import SCENES, specs_for, start
 from .context_keep_experiment import photo
 from .context_wire_calibration import Transmission
 from .context_wire_experiment import receive
-from .data import Geometry, to_raw
+from .data import Geometry
 from .displacement_evaluation import restore_context
 from .displacement_experiment import base_args
 from .online_geometry_scene import receiver_batches, sources
 from .online_geometry_training import digest, load, read, render, write
 from .spatial_error_correlation import NAMES, METRICS, measure, regroup, validation_layout
-from .spatial_noise_paths import HOPS, Receiver, hop_masks, perturbation_stats, select_queries
+from .spatial_exchange_attribution import attribute_batch, contribution
+from .spatial_noise_paths import HOPS, Receiver, hop_masks, pack, perturbation_stats, raw, select_queries, trial_order
 from .value_experiment import codec
-
-
-def pack(values, live):
-    x = values.new_zeros(*live.shape, values.shape[-1])
-    x[live] = values
-    return x
-
-
-def trial_order(live, packed):
-    trials = len(packed)
-    identity = torch.arange(trials, device=live.device)[:, None, None]
-    order = identity.expand(trials, *live.shape).clone()
-    order[:, live] = packed
-    return order.flatten(0, 1)
-
-
-def raw(attr, geom, f, live, trials):
-    return to_raw(f[live.repeat(trials, 1)], geom, attr).view(trials, -1, f.size(-1))
 
 
 def trace_batch(attr, geom, power, q, xyz, scales, live, observed, clean, dc, random, mixed,
@@ -104,9 +87,13 @@ def collect(model, attr, scene, q, config, args, specs, meta):
     for rows, _, live, z, scales, qb, xyz in receiver_batches(first, rx, args.chunk, rx.unit):
         if z.size(-1) != first.received.size(-1):
             raise ValueError('同批受检块缺少最高档位')
-        cuts = trace_batch(attr, geom, float(rx.power), qb, xyz, scales, live, observed,
-                           tx.clean.received, dc, random, meta['layout'] == 'q2_mixed',
-                           orders, rows, samples, masks, stats)
+        if args.attribution:
+            cuts = attribute_batch(attr, geom, float(rx.power), qb, xyz, scales, live, observed,
+                                   orders, rows, samples)
+        else:
+            cuts = trace_batch(attr, geom, float(rx.power), qb, xyz, scales, live, observed,
+                               tx.clean.received, dc, random, meta['layout'] == 'q2_mixed',
+                               orders, rows, samples, masks, stats)
     if any(not torch.equal(v[..., :3], samples['natural'][:1, :, :3].expand_as(v[..., :3]))
            for v in samples.values()):
         raise ValueError('高斯坐标或行顺序改变')
@@ -169,9 +156,13 @@ def render_cuts(samples, cuts, views, scene, device, archive):
                                                  < v['source_mse'] for i, v in enumerate(scores['natural'][0]))
             change[key] = delta
             print(scene.name, key, round(delta['source_psnr'], 5), round(delta['photo_psnr'], 5), flush=True)
-    comparison = {k: {m: averages[k][m]-archive['means'][arm][m] for m in METRICS}
-                  for k, arm in [('natural', 'natural'), ('semantic', 'point')]}
-    return dict(scores=scores, means=averages, change=change, replay_minus_archive=comparison)
+    pairs = [('natural', 'natural'), ('semantic', 'point')] if 'semantic' in cuts else [
+        ('natural', 'natural'), ('path_000', 'wire'), ('path_111', 'q1_exchange1')]
+    comparison = {k: {m: averages[k][m]-archive['means'][arm][m] for m in METRICS} for k, arm in pairs}
+    result = dict(scores=scores, means=averages, change=change, replay_minus_archive=comparison)
+    if 'path_000' in cuts:
+        result['contributions'] = {m: contribution({k: averages[k][m] for k in cuts}) for m in METRICS}
+    return result
 
 
 @torch.no_grad()
@@ -195,6 +186,10 @@ def run(args):
         raise ValueError('点云与信道训练存档不一致')
     specs = specs_for(scene, 'validation', config, 4, scenes=(*SCENES, 'bonsai'))
     old = read(args.archive/'plan.json')
+    if args.attribution:
+        old['checkpoints'] = {'spatial': old['spatial']}
+        if old['version'] != 'spatial_noise_paths_v1':
+            raise ValueError('归因检查需要上一轮逐层重排记录')
     shared = dict(scene=args.scene, geometry=geometry, batch=args.batch, snr_db=10., split='validation',
                   views=list(specs[0].views), geometry_draw=specs[0].draw,
                   attribute_draws=[s.draw for s in specs], repeats=2, layout_seed=base['settings']['seed']+700001)
@@ -206,6 +201,12 @@ def run(args):
                 paths='sum of per-point mean squared changes, disjoint first four hops, two paired trials',
                 image_response='view x pair x (all, self, peers), MSE relative to the unmodified observation',
                 change='one receiver cut per replay, minus natural')
+    if args.attribution:
+        plan.update(version='spatial_exchange_attribution_v1', spatial=hashes,
+                    paths='q1 exchange 1, matched donor trials for skip, feature and modulation, in that order',
+                    change='000 matches wire, 111 matches q1_exchange1, keys and values switch independently',
+                    split='mean marginal change over all switch orders within each decomposition')
+        del plan['pairs'], plan['image_response']
     start(args, plan)
     lookup, ref = scene.views(selected=specs[0].views)
     views = [(lookup[k], ref.get(lookup[k], args.device), photo(lookup[k], args.device)) for k in specs[0].views]
@@ -219,21 +220,23 @@ def run(args):
             fields = AllocationUses(scene, q, 3).fields
             meta = dict(layout=layout, tier_sha256=tier_hash(q), counts=torch.bincount(q, minlength=4).tolist(),
                         fields=fields, uses=sum(fields.values()))
-            archive = read(args.archive/f'{layout}_spatial.json')
+            archive = read(args.archive/(f'{layout}.json' if args.attribution else f'{layout}_spatial.json'))
             if any(archive[k] != v for k, v in meta.items()):
                 raise ValueError('受检布局或交付成本与历史记录不一致')
             path = args.out/f'{layout}.json'
             if not path.exists():
                 print(scene.name, layout, meta['counts'], flush=True)
                 cuts, samples, masks, stats, power = collect(model, attr, scene, q, config, args, specs, meta)
-                paths = summarize_paths(stats)
-                print(scene.name, layout, 'paths', {k: round(v['semantic']['self']['share'], 5)
-                                                    for k, v in paths.items()}, flush=True)
-                write(args.out/f'{layout}_paths.json', paths)
-                images = image_response(samples, masks, views, scene, args.device)
-                write(args.out/f'{layout}_images.json', images)
-                row = dict(meta, noise_power=power, paths=paths, images=images,
-                           **render_cuts(samples, cuts, views, scene, args.device, archive))
+                row = dict(meta, noise_power=power)
+                if not args.attribution:
+                    paths = summarize_paths(stats)
+                    print(scene.name, layout, 'paths', {k: round(v['semantic']['self']['share'], 5)
+                                                        for k, v in paths.items()}, flush=True)
+                    write(args.out/f'{layout}_paths.json', paths)
+                    images = image_response(samples, masks, views, scene, args.device)
+                    write(args.out/f'{layout}_images.json', images)
+                    row.update(paths=paths, images=images)
+                row.update(render_cuts(samples, cuts, views, scene, args.device, archive))
                 write(path, row)
                 del samples, masks, stats
             else:
@@ -241,6 +244,9 @@ def run(args):
                 if any(row[k] != v for k, v in meta.items()):
                     raise ValueError('续测布局或通信成本不同')
             results[layout] = {k: row[k] for k in ('uses', 'means', 'change', 'replay_minus_archive')}
+            if args.attribution:
+                results[layout]['contributions'] = row['contributions']
+                print(scene.name, layout, row['contributions']['source_psnr'], flush=True)
             write(args.out/'progress.json', results)
         del attr
     write(args.out/'complete.json', results)
@@ -256,4 +262,5 @@ if __name__ == '__main__':
     parser.add_argument('--chunk', type=int, default=16)
     parser.add_argument('--memory-fraction', type=float, default=.5)
     parser.add_argument('--resume', action='store_true')
+    parser.add_argument('--attribution', action='store_true')
     run(parser.parse_args())

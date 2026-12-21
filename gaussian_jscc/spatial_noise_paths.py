@@ -14,6 +14,24 @@ from .semantic_attribute_codec import shape_opacity_errors
 HOPS = ('self', 'direct', 'two_hop', 'further')
 
 
+def pack(values, live):
+    x = values.new_zeros(*live.shape, values.shape[-1])
+    x[live] = values
+    return x
+
+
+def trial_order(live, packed):
+    trials = len(packed)
+    identity = torch.arange(trials, device=live.device)[:, None, None]
+    order = identity.expand(trials, *live.shape).clone()
+    order[:, live] = packed
+    return order.flatten(0, 1)
+
+
+def raw(attr, geom, f, live, trials):
+    return to_raw(f[live.repeat(trials, 1)], geom, attr).view(trials, -1, f.size(-1))
+
+
 def hop_masks(graph, live, selected):
     """有向边按信息流计数。直接邻居是读取了被扰动点的接收者。"""
     def readers(points):
