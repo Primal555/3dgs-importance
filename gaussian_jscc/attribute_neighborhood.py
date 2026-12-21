@@ -33,6 +33,20 @@ def neighborhood(search, xyz, active):
     return Neighborhood(ids, valid, torch.cat((relative, gap[..., None]), -1))
 
 
+class LowTierModulation(nn.Module):
+    """低档邻居只能调制接收点自己的新增量。两个无偏置投影保证零增量仍为零。"""
+    def __init__(self, width, hidden):
+        super().__init__()
+        self.increment = nn.Linear(width, hidden, bias=False)
+        self.condition = nn.Linear(2*hidden+1, hidden)
+        self.output = nn.Linear(hidden, width, bias=False)
+        nn.init.zeros_(self.output.weight)
+
+    def forward(self, previous, increment, context, sigma):
+        modulation = self.condition(torch.cat((previous, context, sigma), -1)).tanh()
+        return self.output(self.increment(increment) * modulation)
+
+
 class AttributeMessages(nn.Module):
     """Match at the common prefix, read delivered values, gate the entire residual."""
 
@@ -48,13 +62,14 @@ class AttributeMessages(nn.Module):
         self.tier_embedding = nn.Parameter(torch.zeros(4, hidden)) if planned_layout else None
         nn.init.zeros_(self.output.weight)
         self.channel_score = None
+        self.low_modulation = None
         if vector:
             # Keep the initial scalar scores and the RNG stream for every other group.
             with torch.random.fork_rng(devices=[]):
                 self.channel_score = nn.Linear(2*hidden + 2, hidden, bias=False)
                 nn.init.zeros_(self.channel_score.weight)
 
-    def forward(self, states, tiers, donor_tiers, graph, valid, noise_std, layout=None):
+    def forward(self, states, tiers, donor_tiers, graph, valid, noise_std, layout=None, *, lower=None):
         common = tiers[..., None].minimum(donor_tiers)
         agreement = torch.zeros_like(common, dtype=states[0].dtype)
         affinity = None
@@ -82,6 +97,15 @@ class AttributeMessages(nn.Module):
             relative = relative + (self.tier_embedding[donor_plan] - self.tier_embedding[own_plan][:, :, None])
         edge = torch.cat((relative, common[..., None] / 3., donor_tiers[..., None] / 3.), -1)
         logits = agreement + self.score(edge).squeeze(-1)
+        extra = None
+        if lower is not None:
+            # 两组边独立归一化，防止低档通过分母或门控间接写入同档消息。
+            valid = valid & ~lower
+            low_weights = logits.masked_fill(~lower, torch.finfo(logits.dtype).min).softmax(-1) * lower
+            context_low = (low_weights[..., None] * (values + relative)).sum(2)
+            extra = self.low_modulation(self.query(states[-2]), states[-1]-states[-2], context_low,
+                                        context_low.new_full((*tiers.shape, 1), noise_std))
+            extra = extra.masked_fill(~lower.any(-1, keepdim=True), 0.)
         if self.channel_score is None:
             weights = logits.masked_fill(~valid, torch.finfo(logits.dtype).min).softmax(-1) * valid
             weights = weights[..., None]
@@ -95,7 +119,8 @@ class AttributeMessages(nn.Module):
         own = self.query(states[-1])
         gate = self.gate(torch.cat((own, context, tiers[..., None] / 3.,
                                    context.new_full((*tiers.shape, 1), noise_std)), -1)).sigmoid()
-        return (gate * self.output(context)).masked_fill(~valid.any(-1)[..., None], 0.)
+        result = (gate * self.output(context)).masked_fill(~valid.any(-1)[..., None], 0.)
+        return result if extra is None else result + extra
 
 
 class GroupedContext(nn.Module):
@@ -108,9 +133,16 @@ class GroupedContext(nn.Module):
     def forward(self, states, tiers, graph, noise_std, *, valid=None, donor_tiers=None, planned_tiers=None):
         if donor_tiers is None:
             donor_tiers = gather(tiers, graph.ids)
+        valid = graph.valid if valid is None else valid
+        lower = None
+        if self.groups[0].low_modulation is not None:
+            # 只有本点刚收到增强段才使用这条路径。低档接收点仍可读取高档邻居。
+            edges = valid & (tiers == len(states))[..., None] & (donor_tiers < len(states)) & (donor_tiers > 0)
+            if edges.any():
+                lower = edges
         layout = None if planned_tiers is None else (planned_tiers, gather(planned_tiers, graph.ids))
         return torch.cat([group([s[..., start:end] for s in states], tiers, donor_tiers, graph,
-                                graph.valid if valid is None else valid, noise_std, layout)
+                                valid, noise_std, layout, lower=lower)
                           for (start, end), group in zip(self.slices, self.groups)], -1)
 
 

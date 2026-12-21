@@ -55,7 +55,7 @@ class SpatialCondition(nn.Module):
         # 使首步与逐点映射完全一致，之后由相同训练目标学习特征增量和调制增量。
         nn.init.zeros_(self.fuse[-1].weight)
 
-    def forward(self, hidden, condition, graph, active, previous, noise_features=None):
+    def forward(self, hidden, condition, graph, active, previous, noise_features=None, *, own_skip=False):
         nodes = self.local(hidden)
         if self.previous is not None:
             nodes = torch.where(active[..., None], nodes, self.previous(previous))
@@ -78,14 +78,21 @@ class SpatialCondition(nn.Module):
         enabled = active[..., None] if self.split else has_neighbors
         updates = self.fuse(joint).tanh().masked_fill(~enabled, 0.)
         feature, modulation = updates.chunk(2, -1)
+        if own_skip:
+            # 同一套融合权重和有效邻居掩码。只从直连移除邻域差值，主分支保留完整交互。
+            own = self.fuse(torch.cat((nodes, torch.zeros_like(difference), channel), -1))
+            own = own.chunk(2, -1)[0].tanh().masked_fill(~enabled, 0.)
+            return hidden + feature, condition + modulation, hidden + own
         return hidden + feature, condition + modulation
 
 
 class SpatialContentMapping(ChannelMapping):
     """在第二、第三个残差块之前各交换一次信息，两个位置各自学习权重。"""
 
-    def __init__(self, inputs, outputs, hidden, *, previous_dim, residual=False, split=False, noise_dim=0):
+    def __init__(self, inputs, outputs, hidden, *, previous_dim, residual=False, split=False, noise_dim=0,
+                 own_skip=False):
         super().__init__(inputs, outputs, hidden, residual=residual)
+        self.own_skip = own_skip
         # 额外参数不占用原网络后续层的初始化随机序列。
         with torch.random.fork_rng(devices=[]):
             self.exchange = nn.ModuleList(SpatialCondition(hidden, previous_dim, split=split, noise_dim=noise_dim)
@@ -97,6 +104,7 @@ class SpatialContentMapping(ChannelMapping):
         condition = self.snr(value.new_full((*value.shape[:-1], 1), float(snr)/20))
         hidden = self.blocks[0](self.input(value) + condition, condition)
         for i, exchange in enumerate(self.exchange, 1):
-            hidden, local = exchange(hidden, condition, graph, active, previous, noise_features)
-            hidden = self.blocks[i](hidden, local)
+            inputs = exchange(hidden, condition, graph, active, previous, noise_features,
+                              own_skip=self.own_skip and i == 1)
+            hidden = self.blocks[i](*inputs)
         return self.readout(hidden)

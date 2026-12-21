@@ -123,7 +123,7 @@ def restore_models(paths, tier, records, device):
     return models
 
 
-def check_layout(model, attr, scene, q, config, args, fields, specs, views):
+def check_layout(model, attr, scene, q, config, args, fields, specs, views, *, probe=None):
     tx = Transmission(attr, scene, q, config.attribute_batch, args.batch)
     first, rx = receive(model, attr, scene, tx, specs[0].draw, fields)
     # 只出一次坐标、量程和增益观测。无噪声参照和所有带噪样本共用接收点序。
@@ -137,6 +137,7 @@ def check_layout(model, attr, scene, q, config, args, fields, specs, views):
     if not torch.equal(samples[..., :3], clean[None, :, :3].expand_as(samples[..., :3])):
         raise ValueError('同一高斯在不同试次中的坐标不一致')
     counts, power = first.counts, float(rx.power)
+    extra = {} if probe is None else dict(paths=probe(attr, tx, first, rx))
     del first, tx, clean, rx
     scores['natural'] = [measure(samples, views, scene)]
     for offset, scale in enumerate(('block', 'point')):
@@ -144,7 +145,7 @@ def check_layout(model, attr, scene, q, config, args, fields, specs, views):
         for repeat in range(args.repeats):
             seed = specs[0].draw + 2*repeat + offset
             scores[scale].append(measure(regroup(samples, counts, scale, seed), views, scene))
-    return dict(scores=scores, noise_power=power, **summarize(scores))
+    return dict(scores=scores, noise_power=power, **summarize(scores), **extra)
 
 
 @torch.no_grad()

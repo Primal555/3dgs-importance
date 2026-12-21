@@ -15,11 +15,26 @@ arm=split_g40_dc16_sh72_128
 sem="$reference/$arm/checkpoints/final.pt"
 manifest="${MANIFEST:-$root/configs/attribute_context_three_scenes.json}"
 semantic=()
+reconstruction=0
 case "${3:-prefix}" in
     prefix) variant=(--spatial-prefix-from "$base/layer_01.pt")
             title='从 q1 末步重训 q2、q3' ;;
     content) variant=(--spatial-content --xyz-compression delta_zlib)
              title='从 q1 重训各档信道收发器内部空间交互' ;;
+    own_skip|low_modulation)
+        reconstruction=1
+        content=$(realpath "${4:?请提供内部空间交互对照组的 channel 目录}")
+        test -s "$content/checkpoints/layer_02.pt"
+        variant=(--spatial-content --through-tier 2 --xyz-compression delta_zlib)
+        if [[ $3 == own_skip ]]; then
+            variant+=(--spatial-variant own_skip)
+            title='重训 q1、q2，第一次内部交互保留本点直连'
+        else
+            test -s "$content/checkpoints/layer_01.pt"
+            variant+=(--low-modulation-from "$content/checkpoints/layer_01.pt")
+            title='继承原版内部交互 q1，q2 低档邻居调制本点增强量'
+        fi
+        ;;
     noise|split)
         variant=(--spatial-content --spatial-variant "$3" --xyz-compression delta_zlib)
         if [[ $3 == noise ]]; then
@@ -81,10 +96,12 @@ PY
         variant=(--xyz-compression delta_zlib)
         title='冻结新语义主干，从 q1 重训基线三档信道'
         ;;
-    *) echo "实验选项应为 prefix、content、noise、split、wire、feedback、wide、vector、tier_heads 或 semantic" >&2; exit 2 ;;
+    *) echo "实验选项应为 prefix、content、own_skip、low_modulation、noise、split、wire、feedback、wide、vector、tier_heads 或 semantic" >&2; exit 2 ;;
 esac
 baseline="$base/final.pt"
-if [[ ${3:-} == wire ]]; then
+if (( reconstruction )); then
+    baseline="$content/checkpoints/layer_02.pt"
+elif [[ ${3:-} == wire ]]; then
     baseline="$content/checkpoints/final.pt"
 elif [[ ( ${3:-} == tier_heads || ${3:-} == feedback || ${3:-} == noise || ${3:-} == split ) && -n ${CONTENT_BASELINE:-} ]]; then
     baseline=$CONTENT_BASELINE
@@ -107,9 +124,14 @@ paired=(
     --attribute "$store/attribute_context_alternating_gpu0_20261211_131712/checkpoints/q3_pass_2_end.pt"
     --gain-checkpoint "$store/context_gain_gpu2_20261215_Efvsmd/fit/selected.pt"
     --center-run "$store/context_center_tail_gpu2_20261216_Yhyseu/run"
-    --reference "$store/context_threshold_gpu2_20261215_VY0Aof"
     --baseline "$baseline" --trial "$out/channel/checkpoints/final.pt"
 )
+evaluator=gaussian_jscc.spatial_prefix_evaluation
+if (( reconstruction )); then
+    evaluator=gaussian_jscc.spatial_reconstruction_evaluation
+else
+    paired+=(--reference "$store/context_threshold_gpu2_20261215_VY0Aof")
+fi
 if [[ -n ${SPATIAL_MEMORY_FRACTION:-} ]]; then
     if (( ${#semantic[@]} )); then semantic+=(--memory-fraction "$SPATIAL_MEMORY_FRACTION"); fi
     channel+=(--memory-fraction "$SPATIAL_MEMORY_FRACTION")
@@ -138,4 +160,4 @@ if [[ ! -f "$out/channel/complete.json" ]]; then
 fi
 test -s "$out/channel/complete.json"
 echo "$(date -Is) 用相同的坐标 JSCC 和噪声配对验证"
-exec "$py" -u -m gaussian_jscc.spatial_prefix_evaluation "${paired[@]}" >>"$out/paired.log" 2>&1
+exec "$py" -u -m "$evaluator" "${paired[@]}" >>"$out/paired.log" 2>&1

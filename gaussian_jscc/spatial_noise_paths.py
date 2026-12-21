@@ -73,9 +73,9 @@ class Receiver:
     def __init__(self, attr, q, xyz, scales, power, trials):
         check_endpoint(attr)
         cfg = attr.layer_config
-        if (not cfg.spatial_content or cfg.spatial_variant != 'base' or cfg.message_mode != 'scalar12'
+        if (not cfg.spatial_content or cfg.spatial_variant not in ('base', 'own_skip') or cfg.message_mode != 'scalar12'
                 or cfg.spatial_prefix or scales.size(1) not in (1, 2)):
-            raise ValueError('需要原始内部空间交互组的 q1 或 q2 存档')
+            raise ValueError('需要内部空间交互基线或直连、跨档重构的 q1 或 q2 存档')
         self.attr, self.trials = attr, trials
         self.sigma = math.sqrt(power*.5)
         self.q = q.repeat(trials, 1)

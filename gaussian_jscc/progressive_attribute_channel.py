@@ -56,10 +56,14 @@ class LayerConfig:
     spatial_content: bool = False
     message_mode: str = 'scalar12'
     spatial_variant: str = 'base'
+    low_modulation: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
-        if self.spatial_variant not in ('base', 'noise', 'split') or (
+        if type(self.low_modulation) is not bool or (self.low_modulation and (
+                not self.spatial_content or self.message_mode != 'scalar12' or self.spatial_variant != 'base')):
+            raise ValueError('跨档调制需要原版内部空间交互和分属性消息')
+        if self.spatial_variant not in ('base', 'noise', 'split', 'own_skip') or (
                 self.spatial_variant != 'base' and (not self.spatial_content or self.message_mode != 'scalar12')):
             raise ValueError('内部空间交互变体需启用 spatial_content 并保留原版属性消息')
         if self.message_mode not in MESSAGE_WIDTHS or (self.message_mode != 'scalar12' and (
@@ -135,6 +139,8 @@ class LayerConfig:
             del config['message_mode']
         if self.spatial_variant == 'base':
             del config['spatial_variant']
+        if not self.low_modulation:
+            del config['low_modulation']
         if not self.attribute_context:
             del config['attribute_context']
         if not self.q2_sender_final_tiers:
@@ -214,6 +220,7 @@ class LayeredAttributeCodec(nn.Module):
         def mapping(j, inputs, outputs, *, receiver=False, **kwargs):
             if c.spatial_content:
                 return SpatialContentMapping(inputs, outputs, c.hidden, previous_dim=d if j else 0,
+                    own_skip=receiver and j == 0 and c.spatial_variant == 'own_skip',
                     split=c.spatial_variant == 'split',
                     noise_dim=j+2 if receiver and c.spatial_variant == 'noise' else 0, **kwargs)
             cls = BandMapping if self.matcher and j == 2 else ChannelMapping
@@ -253,6 +260,11 @@ class LayeredAttributeCodec(nn.Module):
                     AttributeContextLayer(hidden=MESSAGE_WIDTHS[c.message_mode], vector=c.message_mode == 'vector12',
                                           planned_sender=c.q2_sender_final_tiers and j == 2)
                     for j in range(1, c.layer_count+1))
+                if c.low_modulation:
+                    from .attribute_neighborhood import LowTierModulation
+                    for layer in self.attribute_context[1:]:
+                        for group in layer.receiver.groups:
+                            group.low_modulation = LowTierModulation(group.query.in_features, group.query.out_features)
                 if c.cooperative_through:
                     from .attribute_sharing_refinement import CooperativeIncrement
                     for j in range(2, c.cooperative_through+1):

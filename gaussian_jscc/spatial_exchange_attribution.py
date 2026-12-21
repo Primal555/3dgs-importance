@@ -6,7 +6,7 @@ import torch
 
 from .pointnet_context import gather
 from .semantic_attribute_codec import reuse_decoder_geometry
-from .spatial_noise_paths import Receiver
+from .spatial_noise_paths import Receiver, pack, raw, trial_order
 
 
 ARMS = tuple(f'path_{s}{f}{m}' for s, f, m in product(range(2), repeat=3)) + ('keys', 'values')
@@ -28,6 +28,8 @@ def contribution(values):
 def first_block(r, wire, perm):
     """0 沿用各邻居自己的试次，1 让邻居与读它的点来自同一试次。两种方式各自保持边缘分布。"""
     decoder = r.attr.decoders[0]
+    if decoder.own_skip:
+        raise ValueError('直连重构后不再具备原版的三条路径')
     exchange = decoder.exchange[0]
     graph = r.graph
     n = len(r.q)//r.trials
@@ -75,8 +77,6 @@ def first_block(r, wire, perm):
 
 
 def attribute_batch(attr, geom, power, q, xyz, scales, live, observed, orders, rows, samples):
-    from .spatial_noise_paths import pack, raw, trial_order
-
     trials = len(observed)
     z = torch.cat([pack(t[rows], live) for t in observed])
     r = Receiver(attr, q, xyz, scales, power, trials)

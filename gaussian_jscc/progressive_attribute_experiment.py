@@ -87,10 +87,12 @@ def parser():
                    help='继承基线 q1，收发两端逐层传递完成属性邻域恢复的状态')
     p.add_argument('--spatial-content', action='store_true',
                    help='在各段信道收发残差块内结合点特征、邻居与 SNR')
-    p.add_argument('--spatial-variant', choices=('base', 'noise', 'split'), default='base',
-                   help='noise 向接收端显式提供属性噪声估计，split 在收发两端区分自身与邻居贡献')
+    p.add_argument('--spatial-variant', choices=('base', 'noise', 'split', 'own_skip'), default='base',
+                   help='noise 接收端显式噪声估计，split 区分自身与邻居，own_skip 限制 q1 首次交互的直连')
     p.add_argument('--wire-recalibrate-from', metavar='Q1_CHECKPOINT',
                    help='继承内部空间交互组 q1，q2、q3 分别在首次预训练验证步重新校准一次码字监督')
+    p.add_argument('--low-modulation-from', metavar='Q1_CHECKPOINT',
+                   help='继承内部空间交互组 q1，低档邻居只调制当前点的新增量')
     p.add_argument('--noise-render-feedback', action='store_true',
                    help='内部空间交互组在抽取的 AWGN 渲染步骤根据局部新增失真调整 RGB 权重')
     p.add_argument('--message-mode', choices=tuple(MESSAGE_WIDTHS), default='scalar12',
@@ -160,6 +162,10 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if args.low_modulation_from and (not args.spatial_content or args.message_mode != 'scalar12'
+            or args.spatial_variant != 'base' or args.noise_render_feedback or args.wire_recalibrate_from
+            or not args.stable_context_render or args.through_tier == 1):
+        raise ValueError('跨档调制继承原版内部空间交互组的 q1，使用相同监督和渲染配置')
     if args.spatial_variant != 'base' and (not args.spatial_content or args.message_mode != 'scalar12'
             or args.noise_render_feedback or args.wire_recalibrate_from):
         raise ValueError('内部交互变体独立从 q1 训练，使用原版空间交互组的属性消息和监督')
@@ -252,6 +258,7 @@ def prepare(args):
                       repaired_prefix=args.repaired_prefix, separate_repairs=bool(args.separate_repairs_from),
                       spatial_prefix=bool(args.spatial_prefix_from), spatial_content=args.spatial_content,
                       message_mode=args.message_mode, spatial_variant=args.spatial_variant,
+                      low_modulation=bool(args.low_modulation_from),
                       q2_sender_final_tiers=bool(args.q2_sender_layout_from),
                       cooperative_through=args.through_tier if args.cooperative_from else 0)
     last_tier = 1 if args.q1_content_gate or args.q1_shape_supervision else args.through_tier or cfg.layer_count
@@ -268,7 +275,7 @@ def prepare(args):
                                'stable_context_render', 'q2_sender_layout_from', 'cooperative_from', 'repaired_prefix_from',
                                'separate_repairs_from', 'spatial_prefix_from', 'spatial_content',
                                'message_mode', 'spatial_variant', 'memory_fraction', 'noise_render_feedback',
-                               'wire_recalibrate_from')},
+                               'wire_recalibrate_from', 'low_modulation_from')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -307,17 +314,26 @@ def prepare(args):
         if args.spatial_variant == 'split':
             plan['spatial_content']['fusion'] = (
                 'own and neighbor contrast branches at both ends, isolated active points retain own branch')
+        if args.spatial_variant == 'own_skip':
+            plan['spatial_content']['shortcut'] = (
+                'first q1 decoder exchange only, zero neighbor contrast on the skip, full residual branch')
     if args.noise_render_feedback:
         from .noise_render_feedback import protocol
         count = len(args.train_scenes)
         visits = context_visits(args.render_steps//count, args.render_finite_steps//count)
         plan['noise_render_feedback'] = protocol(visits, count)
-    if args.spatial_prefix_from or args.wire_recalibrate_from:
+    if args.spatial_prefix_from or args.wire_recalibrate_from or args.low_modulation_from:
         inherited = sum(p['steps'] for p in phases[:2])
-        start = args.spatial_prefix_from or args.wire_recalibrate_from
+        start = args.spatial_prefix_from or args.wire_recalibrate_from or args.low_modulation_from
         plan['initialization'] = dict(q1_checkpoint=str(Path(start).resolve()),
                                       inherited_steps=inherited, remaining_steps=plan['total_updates']-inherited,
                                       first_train_tier=2, new_parameters=[])
+    if args.low_modulation_from:
+        plan['initialization']['new_parameters'] = ['attribute_context.{1,2}.receiver.groups.*.low_modulation']
+        plan['low_modulation'] = dict(
+            scope='only lower-tier donors to a point receiving its current enhancement',
+            context='independent masked attention for low donors and the original same-tier messages',
+            update='bias-free output of modulated local enhancement, zero output at initialization')
     if args.spatial_prefix_from:
         plan['spatial_prefix'] = dict(
             state='completed latent after one synchronous spatial increment per visible arrival',
@@ -456,7 +472,8 @@ def prepare(args):
     semantic, saved = load_semantic_slot(source)
     old_plan = out/'plan.json'
     fork = (args.q2_sender_layout_from or args.cooperative_from or args.repaired_prefix_from
-            or args.separate_repairs_from or args.spatial_prefix_from or args.wire_recalibrate_from)
+            or args.separate_repairs_from or args.spatial_prefix_from or args.wire_recalibrate_from
+            or args.low_modulation_from)
     source_plan = Path(fork).resolve().parent.parent/'plan.json' if fork else None
     if (args.resume and old_plan.is_file()) or source_plan is not None:
         inherited_plan = old_plan if args.resume else source_plan
@@ -840,14 +857,15 @@ def fork_q1(model, checkpoint, plan):
     old_channel = dict(plan['channel'])
     separate = old_channel.pop('separate_repairs', False)
     spatial = old_channel.pop('spatial_prefix', False)
+    low = old_channel.pop('low_modulation', False)
     recalibrate = 'wire_recalibration' in plan
-    if recalibrate and (not old_channel.get('spatial_content') or 'wire_recalibration' in parent
+    if (recalibrate or low) and (not old_channel.get('spatial_content') or 'wire_recalibration' in parent
                         or 'noise_render_feedback' in parent or parent.get('spatial_content') != plan['spatial_content']):
-        raise ValueError('重校准须从同结构且无噪声反馈的内部空间交互组 q1 继承')
+        raise ValueError('须从同结构且无噪声反馈的内部空间交互组 q1 继承')
     repaired = old_channel.get('repaired_prefix', False)
-    if not separate and not spatial and not recalibrate:
+    if not separate and not spatial and not recalibrate and not low:
         del old_channel['repaired_prefix' if repaired else 'q2_sender_final_tiers']
-    same_inputs = (_same_q1_inputs(parent, plan) if separate or spatial or recalibrate else
+    same_inputs = (_same_q1_inputs(parent, plan) if separate or spatial or recalibrate or low else
                    all(parent[k] == plan[k] for k in ('semantic_slot', 'selected_scenes', 'scene_records', 'settings')))
     q1, q2 = parent['schedule'][:2], plan['schedule'][:2]
     if (parent['channel'] != old_channel or q1 != q2 or saved['family'] != plan['version']
@@ -856,7 +874,7 @@ def fork_q1(model, checkpoint, plan):
             or (progress['phase_index'], progress['phase_step'], progress['step']) !=
                (1, q1[1]['steps'], sum(p['steps'] for p in q1))):
         raise ValueError('expected matched q1 end-of-render checkpoint, scene set and schedule')
-    if repaired or separate or spatial or recalibrate:
+    if repaired or separate or spatial or recalibrate or low:
         wire = dict(plan['wire_repair'])
         if repaired or separate:
             del wire['decoder_input' if separate else 'prefix_input']
@@ -864,7 +882,11 @@ def fork_q1(model, checkpoint, plan):
         if (parent.get('wire_repair') != wire or any(parent.get(k) != plan.get(k) for k in keys)
                 or set(progress.get('wire_calibration', {})) != {'1'}):
             raise ValueError('q1 的监督、邻域配置或码字校准与计划不符')
-        if spatial or recalibrate:
+        if low:
+            extra = {k: v for k, v in model.state_dict().items()
+                     if k.startswith(('attribute_context.1.receiver.', 'attribute_context.2.receiver.'))
+                     and '.low_modulation.' in k}
+        elif spatial or recalibrate:
             extra = {}
         elif separate:
             # 复制父存档未训练的增强段投影，不依赖新进程构造模型时的随机数。
@@ -1215,6 +1237,11 @@ def run(args, max_updates, semantic, source, plan):
                         if grads:
                             for name, g in zip(('own', 'peer'), torch.stack(grads).chunk(2, -1)):
                                 metrics[f'spatial_{side}_{name}_readout_grad_norm'] = float(g.norm())
+            if args.low_modulation_from and mixed:
+                groups = model.attribute_context[phase['stage']-1].receiver.groups
+                grads = [p.grad.detach().square().sum() for g in groups
+                         for p in g.low_modulation.parameters() if p.grad is not None]
+                metrics['low_modulation_grad_norm'] = float(torch.stack(grads).sum().sqrt()) if grads else 0.
             if args.message_mode != 'scalar12' and (step in (1, 2) or step % 250 == 0):
                 layer = model.attribute_context[phase['stage']-1]
                 for side, module in [('tx', layer.sender), ('rx', layer.receiver)]:

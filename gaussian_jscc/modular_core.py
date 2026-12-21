@@ -109,10 +109,10 @@ class ChannelResidualBlock(nn.Module):
         nn.init.normal_(self.output.weight,std=1e-3)
         nn.init.zeros_(self.output.bias)
 
-    def forward(self,h,condition):
+    def forward(self,h,condition,shortcut=None):
         scale,shift=self.modulation(condition).chunk(2,-1)
         x=h*(1+.1*scale.tanh())+.1*shift.tanh()
-        return h+self.output(torch.nn.functional.gelu(self.input(x)))
+        return (h if shortcut is None else shortcut)+self.output(torch.nn.functional.gelu(self.input(x)))
 
 
 class SemanticDecoder(nn.Module):
