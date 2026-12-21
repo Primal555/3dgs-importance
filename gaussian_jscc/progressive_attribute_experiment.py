@@ -87,8 +87,10 @@ def parser():
                    help='继承基线 q1，收发两端逐层传递完成属性邻域恢复的状态')
     p.add_argument('--spatial-content', action='store_true',
                    help='在各段信道收发残差块内结合点特征、邻居与 SNR')
-    p.add_argument('--spatial-variant', choices=('base', 'noise', 'split', 'own_skip'), default='base',
-                   help='noise 接收端显式噪声估计，split 区分自身与邻居，own_skip 限制 q1 首次交互的直连')
+    p.add_argument('--spatial-variant', choices=('base', 'noise', 'split', 'own_skip', 'surface'), default='base',
+                   help='noise 显式噪声估计，split 分开自身与邻居，own_skip 限制直连，surface 加入切平面偏置')
+    p.add_argument('--surface-consistency', action='store_true',
+                   help='只在训练时监督源高斯的切向覆盖和局部法向厚度')
     p.add_argument('--wire-recalibrate-from', metavar='Q1_CHECKPOINT',
                    help='继承内部空间交互组 q1，q2、q3 分别在首次预训练验证步重新校准一次码字监督')
     p.add_argument('--low-modulation-from', metavar='Q1_CHECKPOINT',
@@ -162,6 +164,11 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if getattr(args, 'surface_consistency', False) and (
+            args.spatial_variant != 'base' or not args.spatial_content or args.message_mode != 'scalar12'
+            or args.noise_render_feedback or args.low_modulation_from or args.wire_recalibrate_from
+            or args.grouped_attribute_supervision):
+        raise ValueError('局部几何监督单独配合原版空间交互组，从 q1 训练')
     if args.low_modulation_from and (not args.spatial_content or args.message_mode != 'scalar12'
             or args.spatial_variant != 'base' or args.noise_render_feedback or args.wire_recalibrate_from
             or not args.stable_context_render or args.through_tier == 1):
@@ -275,7 +282,7 @@ def prepare(args):
                                'stable_context_render', 'q2_sender_layout_from', 'cooperative_from', 'repaired_prefix_from',
                                'separate_repairs_from', 'spatial_prefix_from', 'spatial_content',
                                'message_mode', 'spatial_variant', 'memory_fraction', 'noise_render_feedback',
-                               'wire_recalibrate_from', 'low_modulation_from')},
+                               'wire_recalibrate_from', 'low_modulation_from', 'surface_consistency')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -317,6 +324,15 @@ def prepare(args):
         if args.spatial_variant == 'own_skip':
             plan['spatial_content']['shortcut'] = (
                 'first q1 decoder exchange only, zero neighbor contrast on the skip, full residual branch')
+        if args.spatial_variant == 'surface':
+            plan['spatial_content']['surface'] = dict(
+                bias=[7, 32, 16, 1], initial='zero final projection', sides=['sender', 'receiver'],
+                fit='two-pass weighted PCA on delivered coordinates, confidence product, unchanged candidates')
+        if args.surface_consistency:
+            plan['surface_consistency'] = dict(
+                target='source PLY', fit='two-pass weighted PCA on delivered coordinates',
+                terms=['tangential coverage', 'local mean log normal radius'],
+                gradient_ratio=.1, calibration='median per tier on recovered latent before first update')
     if args.noise_render_feedback:
         from .noise_render_feedback import protocol
         count = len(args.train_scenes)
@@ -566,12 +582,16 @@ def clean_response_loss(model, scene, pred, target, centers, seed):
 
 def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tier=None,
                     response_centers=None, response_seed=None, gradient_probe=None, shape_coverage=None,
-                    noiseless=False, reconstruction=None):
+                    noiseless=False, reconstruction=None, surface_batch=None):
     from .semantic_attribute_codec import attribute_objective
     latent_end = 59 + model.cfg.latent_dim
     f, y, active = data[..., :59], data[..., 59:latent_end], q > 0
+    surface = getattr(args, 'surface_consistency', False)
     if reconstruction is None:
-        reconstruction = model.forward_cached(f, y, q, args.snr, noiseless=noiseless)
+        options = {}
+        if surface or surface_batch is not None:
+            options['surface_batch'] = {} if surface_batch is None else surface_batch
+        reconstruction = model.forward_cached(f, y, q, args.snr, noiseless=noiseless, **options)
     pred, yh, wire = reconstruction
     directions = directions_for(scene, f, active, cameras)
     if grouped_tier is not None:
@@ -615,6 +635,23 @@ def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tie
                                   wire_to_main_grad_ratio=weighted/main if main else None)
         auxiliary = auxiliary + getattr(model, 'wire_weight', 0.)*wire['wire_loss']
     raw = to_raw(pred[active], scene.geometry, model)
+    if surface:
+        from .surface_geometry import surface_errors
+        target = to_raw(f[active].detach(), scene.geometry, model)
+        coverage, thickness, mass = surface_errors(raw, target, wire['surface_graph'], active, wire['surface_xyz'])
+        unit = coverage + thickness
+        weight = model.surface_weight
+        if (gradient_probe is not None and 'surface_unit_norm' not in gradient_probe
+                and torch.is_grad_enabled()):
+            main, = torch.autograd.grad(auxiliary, yh, retain_graph=True)
+            extra, = torch.autograd.grad(unit, yh, retain_graph=True)
+            m, e = float(main.norm()), float(extra.norm())
+            gradient_probe.update(surface_main_norm=m, surface_unit_norm=e,
+                                  surface_gradient_ratio=weight*e/m if m else None,
+                                  surface_cosine=float((main*extra).sum())/(m*e) if m*e else None)
+        if weight:
+            auxiliary = auxiliary + weight*unit
+        terms.update(surface_coverage=coverage, surface_thickness=thickness, surface_weighted=weight*unit)
     if shape_coverage is not None:
         teacher, blocks, weight = shape_coverage
         coverage = teacher.coverage(raw, blocks, cameras)
@@ -720,6 +757,17 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
                                        reconstruction=observation, **options)
             seed = 2**31 + args.seed + global_step*1000003 + batch
             return paired_batch(model, data, q, scene, args.snr, seed, objective_for, task.finite_rows)
+    elif getattr(args, 'surface_consistency', False) or getattr(args, 'spatial_variant', '') == 'surface':
+        # 固定的满档布局按场景和批次复用平面。混档删点后重建，只在当次反传重放时复用。
+        if mixed:
+            contexts = [{} for _ in batches]
+        else:
+            if 'surface_planes' not in cache:
+                cache['surface_planes'] = [{} for _ in batches]
+            contexts = cache['surface_planes']
+
+        def forward(data, q, batch):
+            return batch_objective(model, scene, data, q, cameras, scales, args, surface_batch=batch, **options)
     else:
         def forward(data, q):
             result = batch_objective(model, scene, data, q, cameras, scales, args, **options)
@@ -758,8 +806,10 @@ def calibrate_wire_weight(model, scenes, caches, tier, scales, args):
             for visit in (1, 2):
                 data, active = sample_blocks(caches[scene.name]['blocks'], scene.record['blocks_per_batch'],
                                              visit, args.seed+i*1009+tier*100003)
+                probe = {} if getattr(args, 'surface_consistency', False) else None
                 _, main, terms = batch_objective(model, scene, data.to(device), active.to(device).long()*tier,
-                    cameras, scales, args, response_centers=centers, response_seed=args.seed+visit)
+                    cameras, scales, args, response_centers=centers, response_seed=args.seed+visit,
+                    gradient_probe=probe)
                 norms = []
                 for loss in (main, terms['wire_mse']):
                     grads = torch.autograd.grad(loss, parameters, retain_graph=True)
@@ -767,7 +817,15 @@ def calibrate_wire_weight(model, scenes, caches, tier, scales, args):
                 if not all(math.isfinite(v) and v > 0 for v in norms):
                     raise ValueError(f'invalid wire calibration on {scene.name}: {norms}')
                 records.append(dict(scene=scene.name, visit=visit, main=norms[0], wire=norms[1]))
-    return dict(weight=.1*median(r['main']/r['wire'] for r in records), records=records)
+                if probe is not None:
+                    records[-1].update(probe)
+    result = dict(weight=.1*median(r['main']/r['wire'] for r in records), records=records)
+    if getattr(args, 'surface_consistency', False):
+        if not all(math.isfinite(r[k]) and r[k] > 0 for r in records
+                   for k in ('surface_main_norm', 'surface_unit_norm')):
+            raise ValueError('局部几何监督校准样本缺少有效的平面梯度')
+        result['surface_weight'] = .1*median(r['surface_main_norm']/r['surface_unit_norm'] for r in records)
+    return result
 
 
 def refresh_wire_weight(model, scenes, caches, tier, scales, args, progress):
@@ -1163,10 +1221,15 @@ def run(args, max_updates, semantic, source, plan):
             cal = progress.setdefault('wire_calibration', {})
             if str(tier) not in cal:
                 model.wire_weight = 0.
+                if args.surface_consistency:
+                    model.surface_weight = 0.
                 cal[str(tier)] = calibrate_wire_weight(model, train_scenes, caches, tier, scales, args)
                 json_write(out/'wire_calibration.json', cal)
                 checkpoint()
             model.wire_weight = cal[str(tier)]['weight']
+            if args.surface_consistency:
+                model.surface_weight = cal[str(tier)]['surface_weight']
+                print(f"q{tier} surface weight {model.surface_weight:.8g}", flush=True)
             if refresh_at is not None:
                 refreshed = phase['phase'] == 'render' or progress['phase_step'] >= refresh_at
                 if cal[str(tier)].get('after_bootstrap_step') != (refresh_at if refreshed else None):

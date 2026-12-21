@@ -63,7 +63,7 @@ class LayerConfig:
         if type(self.low_modulation) is not bool or (self.low_modulation and (
                 not self.spatial_content or self.message_mode != 'scalar12' or self.spatial_variant != 'base')):
             raise ValueError('跨档调制需要原版内部空间交互和分属性消息')
-        if self.spatial_variant not in ('base', 'noise', 'split', 'own_skip') or (
+        if self.spatial_variant not in ('base', 'noise', 'split', 'own_skip', 'surface') or (
                 self.spatial_variant != 'base' and (not self.spatial_content or self.message_mode != 'scalar12')):
             raise ValueError('内部空间交互变体需启用 spatial_content 并保留原版属性消息')
         if self.message_mode not in MESSAGE_WIDTHS or (self.message_mode != 'scalar12' and (
@@ -222,6 +222,7 @@ class LayeredAttributeCodec(nn.Module):
                 return SpatialContentMapping(inputs, outputs, c.hidden, previous_dim=d if j else 0,
                     own_skip=receiver and j == 0 and c.spatial_variant == 'own_skip',
                     split=c.spatial_variant == 'split',
+                    surface=c.spatial_variant == 'surface',
                     noise_dim=j+2 if receiver and c.spatial_variant == 'noise' else 0, **kwargs)
             cls = BandMapping if self.matcher and j == 2 else ChannelMapping
             return cls(inputs, outputs, c.hidden, **kwargs)
@@ -570,12 +571,20 @@ class LayeredAttributeCodec(nn.Module):
         return z + noise[..., :z.shape[-1]]
 
     def forward_cached(self, features, y, q, snr, *, noiseless=False, generator=None, neighbor=True,
-                       condition_snr=None, first_block=0, q2_proxy=None, channel_noise=None):
+                       condition_snr=None, first_block=0, q2_proxy=None, channel_noise=None,
+                       surface_batch=None):
         condition = snr if condition_snr is None else condition_snr
         side = delivered_positions(features[..., :3], q, self.cfg)
         # 这里同一批次收发共享 XYZ16。独立收包（含坐标 JSCC）始终从实际收到的坐标重建图。
-        shared = (dict(graph=neighborhood(self.neighbor, side, q > 0))
-                  if self.layer_config.message_mode == MODE else {})
+        shared = {}
+        if self.layer_config.message_mode == MODE or self.layer_config.spatial_variant == 'surface' or surface_batch is not None:
+            graph = neighborhood(self.neighbor, side, q > 0)
+            shared['graph'] = graph
+            if surface_batch is not None:
+                from .surface_geometry import fit_planes
+                graph.planes = surface_batch.get('planes')
+                if graph.planes is None:
+                    graph.planes = surface_batch['planes'] = fit_planes(graph)
         z, scales = self.encode(y, q, condition, first_block=first_block, q2_proxy=q2_proxy, xyz=side, **shared)
         if channel_noise is None:
             received = self.transmit(z, snr, noiseless=noiseless, generator=generator)
@@ -586,6 +595,8 @@ class LayeredAttributeCodec(nn.Module):
             received = z + channel_noise[..., :z.shape[-1]]
         receiver_options = {}
         details = {}
+        if surface_batch is not None:
+            details.update(surface_graph=graph, surface_xyz=side.detach()*self.neighbor.scene_span)
         if self.wire_repair is not None:
             receiver_options.update(wire_target=z, wire_details=details)
             details['transmitted'] = z

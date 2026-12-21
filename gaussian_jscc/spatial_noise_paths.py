@@ -73,7 +73,7 @@ class Receiver:
     def __init__(self, attr, q, xyz, scales, power, trials):
         check_endpoint(attr)
         cfg = attr.layer_config
-        if (not cfg.spatial_content or cfg.spatial_variant not in ('base', 'own_skip') or cfg.message_mode != 'scalar12'
+        if (not cfg.spatial_content or cfg.spatial_variant not in ('base', 'own_skip', 'surface') or cfg.message_mode != 'scalar12'
                 or cfg.spatial_prefix or scales.size(1) not in (1, 2)):
             raise ValueError('需要内部空间交互基线或直连、跨档重构的 q1 或 q2 存档')
         self.attr, self.trials = attr, trials
@@ -86,18 +86,21 @@ class Receiver:
 
     def attention_mass(self, clean):
         """以干净属性码字固定选点，按 q1 首次内部交互的实际注意力列和选高关注点。"""
+        weights = self.attention_weights(clean)
+        return weights.new_zeros(self.q.shape).scatter_add_(1, self.graph.ids.flatten(1), weights.flatten(1))
+
+    def attention_weights(self, clean):
         module = self.attr.decoders[0].exchange[0]
         parts = {}
         with ExitStack() as stack:
-            for name in ('query', 'key', 'geometry'):
+            for name in ('query', 'key'):
                 watch(stack, getattr(module, name), parts, name)
             self.advance(1, clean, [])
         query = parts['query']
         scores = (query[:, :, None]*gather(parts['key'], self.graph.ids)).sum(-1)/math.sqrt(query.size(-1))
-        scores = scores + parts['geometry'].squeeze(-1)
+        scores = scores + module.geometry_bias(self.graph)
         valid = self.graph.valid & (self.q > 0)[..., None]
-        weights = scores.masked_fill(~valid, torch.finfo(scores.dtype).min).softmax(-1)*valid
-        return weights.new_zeros(self.q.shape).scatter_add_(1, self.graph.ids.flatten(1), weights.flatten(1))
+        return scores.masked_fill(~valid, torch.finfo(scores.dtype).min).softmax(-1)*valid
 
     def wire(self, z):
         return self.attr.wire_repair(self.attr, z, self.scales, self.q, self.xyz, self.sigma,

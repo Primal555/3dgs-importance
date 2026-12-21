@@ -21,12 +21,18 @@ case "${3:-prefix}" in
             title='从 q1 末步重训 q2、q3' ;;
     content) variant=(--spatial-content --xyz-compression delta_zlib)
              title='从 q1 重训各档信道收发器内部空间交互' ;;
-    own_skip|low_modulation)
+    own_skip|low_modulation|surface|surface_loss)
         reconstruction=1
         content=$(realpath "${4:?请提供内部空间交互对照组的 channel 目录}")
         test -s "$content/checkpoints/layer_02.pt"
         variant=(--spatial-content --through-tier 2 --xyz-compression delta_zlib)
-        if [[ $3 == own_skip ]]; then
+        if [[ $3 == surface ]]; then
+            variant+=(--spatial-variant surface)
+            title='G1 从 q1 重训至 q2，收发端内部交互加入局部切平面偏置'
+        elif [[ $3 == surface_loss ]]; then
+            variant+=(--surface-consistency)
+            title='G2 从 q1 重训至 q2，按源点云监督切向覆盖和局部厚度'
+        elif [[ $3 == own_skip ]]; then
             variant+=(--spatial-variant own_skip)
             title='重训 q1、q2，第一次内部交互保留本点直连'
         else
@@ -96,7 +102,7 @@ PY
         variant=(--xyz-compression delta_zlib)
         title='冻结新语义主干，从 q1 重训基线三档信道'
         ;;
-    *) echo "实验选项应为 prefix、content、own_skip、low_modulation、noise、split、wire、feedback、wide、vector、tier_heads 或 semantic" >&2; exit 2 ;;
+    *) echo "实验选项应为 prefix、content、own_skip、low_modulation、surface、surface_loss、noise、split、wire、feedback、wide、vector、tier_heads 或 semantic" >&2; exit 2 ;;
 esac
 baseline="$base/final.pt"
 if (( reconstruction )); then

@@ -6,6 +6,7 @@ from torch import nn
 
 from .pointnet_context import gather
 from .successive_channel import ChannelMapping
+from .surface_geometry import surface_features
 
 
 MESSAGE_DIM = 32
@@ -31,7 +32,7 @@ class SplitInputs(nn.Module):
 class SpatialCondition(nn.Module):
     """本段的收发点读同段隐特征，低档邻居只提供已到达的前缀。"""
 
-    def __init__(self, hidden, previous_dim, *, split=False, noise_dim=0):
+    def __init__(self, hidden, previous_dim, *, split=False, noise_dim=0, surface=False):
         super().__init__()
         d = MESSAGE_DIM
         self.local = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, d))
@@ -45,6 +46,7 @@ class SpatialCondition(nn.Module):
         self.fuse = nn.Sequential(nn.Linear(3*d, 2*d), nn.GELU(), nn.Linear(2*d, 2*hidden, bias=False))
         self.split = split
         self.noise = None
+        self.surface_bias = None
         # 保留两个位置原有的初始化顺序。无噪声时新增投影严格为零。
         with torch.random.fork_rng(devices=[]):
             if split:
@@ -52,8 +54,19 @@ class SpatialCondition(nn.Module):
             if noise_dim:
                 self.noise = nn.Linear(noise_dim, d, bias=False)
                 nn.init.zeros_(self.noise.weight)
+            if surface:
+                self.surface_bias = nn.Sequential(nn.Linear(7, 32), nn.GELU(), nn.Linear(32, 16),
+                                                  nn.GELU(), nn.Linear(16, 1, bias=False))
+                nn.init.zeros_(self.surface_bias[-1].weight)
         # 使首步与逐点映射完全一致，之后由相同训练目标学习特征增量和调制增量。
         nn.init.zeros_(self.fuse[-1].weight)
+
+    def geometry_bias(self, graph):
+        scores = self.geometry(graph.position).squeeze(-1)
+        if self.surface_bias is not None:
+            edges = surface_features(graph)
+            scores = scores + edges[..., 4]*edges[..., 5]*self.surface_bias(edges).squeeze(-1)
+        return scores
 
     def forward(self, hidden, condition, graph, active, previous, noise_features=None, *, own_skip=False):
         nodes = self.local(hidden)
@@ -61,7 +74,7 @@ class SpatialCondition(nn.Module):
             nodes = torch.where(active[..., None], nodes, self.previous(previous))
         query = self.query(nodes)[:, :, None]
         scores = (query * gather(self.key(nodes), graph.ids)).sum(-1) / math.sqrt(MESSAGE_DIM)
-        scores = scores + self.geometry(graph.position).squeeze(-1)
+        scores = scores + self.geometry_bias(graph)
         valid = graph.valid & active[..., None]
         weights = scores.masked_fill(~valid, torch.finfo(scores.dtype).min).softmax(-1) * valid
         values = self.value(nodes)
@@ -90,12 +103,13 @@ class SpatialContentMapping(ChannelMapping):
     """在第二、第三个残差块之前各交换一次信息，两个位置各自学习权重。"""
 
     def __init__(self, inputs, outputs, hidden, *, previous_dim, residual=False, split=False, noise_dim=0,
-                 own_skip=False):
+                 own_skip=False, surface=False):
         super().__init__(inputs, outputs, hidden, residual=residual)
         self.own_skip = own_skip
         # 额外参数不占用原网络后续层的初始化随机序列。
         with torch.random.fork_rng(devices=[]):
-            self.exchange = nn.ModuleList(SpatialCondition(hidden, previous_dim, split=split, noise_dim=noise_dim)
+            self.exchange = nn.ModuleList(SpatialCondition(hidden, previous_dim, split=split, noise_dim=noise_dim,
+                                                           surface=surface)
                                           for _ in self.blocks[1:])
 
     def forward(self, value, snr, *, graph, active, previous, noise_features=None):

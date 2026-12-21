@@ -1,4 +1,4 @@
-"""对齐 q2 完成时的完整属性与坐标 JSCC，配对评估原版、直连重构或跨档调制。"""
+"""对齐 q2 完成时的完整属性与坐标 JSCC，配对评估空间交互和局部几何实验。"""
 import argparse
 from pathlib import Path
 
@@ -19,8 +19,9 @@ from .progressive_attribute_channel import state_digest
 from .progressive_attribute_experiment import _same_q1_inputs
 from .spatial_error_correlation import METRICS, check_layout, validation_layout
 from .semantic_attribute_codec import reuse_decoder_geometry
-from .spatial_noise_path_experiment import summarize_paths
-from .spatial_noise_paths import Receiver, hop_masks, pack, perturbation_stats, select_queries
+from .spatial_noise_path_experiment import image_response, summarize_paths
+from .spatial_noise_paths import Receiver, hop_masks, pack, perturbation_stats, raw, select_queries
+from .surface_geometry import surface_errors, surface_features
 from .value_experiment import codec
 
 
@@ -28,9 +29,13 @@ def verify_pair(base, trial):
     a, b = base['plan'], trial['plan']
     variant = b['channel'].get('spatial_variant')
     low = b['channel'].get('low_modulation', False)
-    changed = dict(low_modulation=True) if low else dict(spatial_variant='own_skip')
+    surface_loss = 'surface_consistency' in b
+    changed = dict(low_modulation=True) if low else ({} if surface_loss else dict(spatial_variant=variant))
     if (not a['channel'].get('spatial_content') or 'spatial_variant' in a['channel']
-            or 'low_modulation' in a['channel'] or (not low and variant != 'own_skip')
+            or 'low_modulation' in a['channel'] or 'surface_consistency' in a
+            or sum([low, surface_loss, variant in ('own_skip', 'surface')]) != 1
+            or (surface_loss and b['surface_consistency'].get('gradient_ratio') != .1)
+            or (variant == 'surface') != ('surface' in b.get('spatial_content', {}))
             or b['channel'] != {**a['channel'], **changed} or not _same_q1_inputs(a, b)
             or any(k in p for k in ('noise_render_feedback', 'wire_recalibration') for p in (a, b))
             or b['schedule'] != a['schedule'][:4] or b['total_updates'] != 38244
@@ -43,7 +48,7 @@ def verify_pair(base, trial):
     if len({state_digest({k: v for k, v in p['state'].items() if k.startswith(frozen)})
             for p in (base, trial)}) != 1:
         raise ValueError('冻结权重不一致')
-    return 'low_modulation' if low else variant
+    return 'low_modulation' if low else ('surface_loss' if surface_loss else variant)
 
 
 def paired(rows):
@@ -58,12 +63,49 @@ def paired(rows):
     return result
 
 
+def surface_stats(actual, exact, code, pred, target, xyz):
+    """固定同一份干净属性码字和块增益，只更换 q1 解码器看到的坐标。"""
+    a = actual.attention_weights(code)
+    b = exact.attention_weights(code)
+    graph = actual.graph
+    h, _, back, dot, ci, cj, _ = surface_features(graph).unbind(-1)
+    surface_features(exact.graph)
+    # 阈值只用于分组统计，不参与训练、选边或推理。
+    trusted = graph.valid & (ci >= .15) & (cj >= .15)
+    aligned = trusted & (dot >= .85) & (h <= .15) & (back <= .15)
+    live = actual.q > 0
+    left, right = graph.planes, exact.graph.planes
+    conf = left.confidence*right.confidence
+    similarity = (left.normal*right.normal).sum(-1).abs().clamp_max(1.)
+    # 两次收包的邻居可能换序或缺失。按原块内点号对齐后计算总变差距离。
+    def dense(g, weights):
+        return a.new_zeros(*live.shape, live.size(1)).scatter_add_(2, g.ids, weights)
+    shift = (dense(graph, a)-dense(exact.graph, b)).abs().sum(-1)*.5
+    coverage, thickness, mass = surface_errors(pred, target, graph, live, xyz)
+    return torch.stack([live.sum(), left.confidence.sum(), right.confidence.sum(), conf.sum(),
+                        (similarity*conf).sum(), shift.sum(), a.sum(), (a*aligned).sum(),
+                        (a*(trusted & ~aligned)).sum(), (a*~trusted).sum(),
+                        mass, mass*coverage, mass*thickness]).double()
+
+
+def summarize_surface(stats):
+    if not torch.isfinite(stats).all():
+        raise FloatingPointError('局部几何统计出现非有限值')
+    n, rx, tx, joint, agreement, shift, total, aligned, cross, weak, w, cov, thick = stats.tolist()
+    return dict(rx_confidence=rx/n, tx_confidence=tx/n, normal_agreement=agreement/joint if joint else None,
+                attention_tv=shift/n, aligned_mass=aligned/total if total else None,
+                cross_mass=cross/total if total else None, uncertain_mass=weak/total if total else None,
+                coverage_error=cov/w if w else None, thickness_error=thick/w if w else None)
+
+
 class PairedPaths:
     """按基线注意力固定受扰点。第二个模型在相同的接收行和噪声试次上回放。"""
-    def __init__(self, scene, specs, cross_tier):
+    def __init__(self, scene, specs, cross_tier, *, surface_views=None):
         self.scene, self.specs, self.cross_tier = scene, specs, cross_tier
         self.picks = {}
         self.ids = None
+        self.surface_views = surface_views
+        self.diagnostics = None
 
     def __call__(self, attr, tx, first, rx):
         reference = self.ids is None
@@ -78,10 +120,19 @@ class PairedPaths:
         attr.set_scene_geometry(geom)
         obs = [first.received]+[tx.draw(attr, s.draw).received for s in self.specs[1:]]
         stats = {}
+        surface = self.surface_views is not None
+        if surface:
+            sums = 0
+            samples = {k: torch.empty(2, len(tx.ids), 59) for k in ('base', 'popular')}
+            masks = dict(popular=torch.empty(len(tx.ids), dtype=torch.bool))
+            source = self.scene.raw[self.ids]
+            points = torch.as_tensor(first.points, device=rx.unit.device, dtype=rx.unit.dtype)
         for rows, _, live, z, scales, q, xyz in receiver_batches(first, rx, 32, rx.unit):
-            if reference:
+            if reference or surface:
                 r = Receiver(attr, q, xyz, scales, rx.power, 1)
-                mass = r.attention_mass(pack(tx.clean.received[rows, :z.size(-1)], live))
+                code = pack(tx.clean.received[rows, :z.size(-1)], live)
+            if reference:
+                mass = r.attention_mass(code)
                 picks = select_queries(q, r.graph, mass, pack(dc[rows], live),
                                        pack(rand[rows], live).squeeze(-1), mixed=self.cross_tier)
                 self.picks[rows.start] = {k: v.cpu() for k, v in picks.items()}
@@ -89,13 +140,28 @@ class PairedPaths:
             before, after = torch.cat([pack(t[rows, :z.size(-1)], live) for t in obs]).chunk(2)
             with reuse_decoder_geometry(attr.semantic):
                 base = pair.trace(before)
+                if surface:
+                    pred = raw(attr, geom, base['semantic'], live, 2)
+                    samples['base'][:, rows].copy_(pred)
+                    attr.set_scene_geometry(self.scene.geom)
+                    exact = Receiver(attr, q, pack(points[rows], live), scales, rx.power, 1)
+                    attr.set_scene_geometry(geom)
+                    sums = sums + surface_stats(r, exact, code, pred[0], source[rows].to(q.device),
+                                                 xyz*attr.neighbor.scene_span)
                 for name, mask in self.picks[rows.start].items():
                     selected = mask.to(q.device).repeat(2, 1)
                     alt = pair.trace(torch.where(selected[..., None], after, before))
+                    if surface and name == 'popular':
+                        masks[name][rows] = mask[live.cpu()]
+                        samples[name][:, rows].copy_(raw(attr, geom, alt['semantic'], live, 2))
                     hops = hop_masks(pair.graph, pair.q > 0, selected)
                     group = stats.setdefault(name, {})
                     for key, value in perturbation_stats(base, alt, pair, hops, geom).items():
                         group[key] = value + group.get(key, 0)
+        if surface:
+            self.diagnostics = dict(surface=summarize_surface(sums),
+                                    perturbation=image_response(samples, masks, self.surface_views,
+                                                                self.scene, rx.unit.device))
         return summarize_paths(stats)
 
 
@@ -123,6 +189,12 @@ def run(args):
                 paths='same points chosen on the baseline, replace attribute draws 0 with 2 and 1 with 3',
                 change='trial minus base, gap is finite_attribute minus natural PSNR',
                 geometry_scope='same noise seed across codecs, fixed within each codec and layout')
+    surface = variant in ('surface', 'surface_loss')
+    if surface:
+        plan['surface_probe'] = dict(attention='q1 decoder exchange 1, fixed clean attribute symbols',
+                                     thresholds=dict(confidence=.15, abs_dot=.85, height=.15),
+                                     shape='AWGN draw 0, source PLY, received geometry',
+                                     images='popular points, identical baseline picks, two noise pairs')
     start(args, plan)
     progress = {}
     for scene in sources(args.manifest, args.root, records, evaluation=True):
@@ -146,9 +218,12 @@ def run(args):
                 if any(result[k] != v for k, v in meta.items()):
                     raise ValueError('检查续测布局、视角和计费')
             else:
-                probe = PairedPaths(scene, specs, mixed and tier == 2)
-                rows = {k: check_layout(model, attr, scene, q, config, args, fields, specs, views, probe=probe)
-                        for k, attr in attrs.items()}
+                probe = PairedPaths(scene, specs, mixed and tier == 2, surface_views=views if surface else None)
+                rows = {}
+                for k, attr in attrs.items():
+                    rows[k] = check_layout(model, attr, scene, q, config, args, fields, specs, views, probe=probe)
+                    if surface:
+                        rows[k].update(probe.diagnostics)
                 result = dict(**meta, rows=rows, delta=paired(rows))
                 write(path, result)
             progress[label] = dict(uses=result['uses'], delta=result['delta'])

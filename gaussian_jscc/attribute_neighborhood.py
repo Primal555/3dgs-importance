@@ -17,6 +17,8 @@ class Neighborhood:
     ids: torch.Tensor
     valid: torch.Tensor
     position: torch.Tensor
+    planes: object = None
+    surface_edges: torch.Tensor = None
 
 
 @torch.no_grad()
