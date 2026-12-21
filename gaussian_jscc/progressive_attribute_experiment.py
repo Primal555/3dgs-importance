@@ -14,6 +14,7 @@ from torch.nn.utils.rnn import pad_sequence
 from .attribute_context_layout import context_visits, masked_batch, sample_layout, scene_layout
 from .attribute_neighborhood import MESSAGE_WIDTHS
 from .channel_supervision_controls import color_directions
+from .channel_host_memory import ChannelHost
 from .cli import device_for, seed_all
 from .data import read_ply, to_raw
 from .local_response import local_response_loss
@@ -1108,19 +1109,33 @@ def run(args, max_updates, semantic, source, plan):
     elif isinstance(plan['initialization'], dict) and 'q1_checkpoint' in plan['initialization']:
         saved = fork_q1(model, plan['initialization']['q1_checkpoint'], plan)
         progress = saved['progress']
-    specs, scenes, train_raws = plan['selected_scenes'], [], []
-    for spec in specs:
+    host = ChannelHost(out)
+    host.headroom('loading')
+
+    def load_scene(spec):
         old = source['scene_records'][spec['name']]
         scene_args = argparse.Namespace(**source['plan']['settings'])
+        scene_args.photo_pool = host.photos
         for key in ('resolution', 'images', 'white_background', 'blocks_per_batch', 'views_per_step'):
             setattr(scene_args, key, old[key])
         scene_args.validation_views = len(old['validation_view_names'])
         scene_args.test_views = len(old['test_view_names']); scene_args.net_bits_per_use = 2.
         raw, degree = read_ply(spec['ply'])
-        if spec['role'] == 'train':
-            train_raws.append(raw)
         scene = make_scene(spec, raw, degree, model, scene_args, out, old=old)
-        scenes.append(scene)
+        if host.directory:
+            scene.reference.max_cache_bytes = host.reference_limit
+            host.photos.clear()
+            host.record('loaded:'+scene.name)
+        return scene, raw
+
+    def frozen_cache(scene):
+        response = bool(args.local_response_weight) and scene.spec['role'] == 'train'
+        return host.cached_scene(model, scene, plan['semantic_slot'], response,
+                                 lambda: cache_scene(model, scene, local_response=response))
+
+    specs = plan['selected_scenes']
+    # 留出场景只在最终测试时创建，避免提前常驻大点云和全部语义特征。
+    train_scenes, train_raws = map(list, zip(*(load_scene(s) for s in specs if s['role'] == 'train')))
     scales = fit_loss_scales(train_raws)
     if args.grouped_attribute_supervision:
         scales.update(fit_color_scales(train_raws))
@@ -1129,10 +1144,9 @@ def run(args, max_updates, semantic, source, plan):
         raise ValueError('training-only loss scales changed')
     json_write(out/'attribute_statistics.json', scales)
     caches = {}
-    for scene in scenes:
+    for scene in train_scenes:
         print(f'Caching frozen {model.semantic.arm} latent: {scene.name}', flush=True)
-        caches[scene.name] = cache_scene(model, scene,
-            local_response=bool(args.local_response_weight) and scene.spec['role'] == 'train')
+        caches[scene.name] = frozen_cache(scene)
         if args.q1_shape_supervision and scene.spec['role'] == 'train':
             print(f'Caching clean semantic visibility on {len(scene.cameras)} training cameras: {scene.name}', flush=True)
             with preserved_rng(device):
@@ -1141,7 +1155,7 @@ def run(args, max_updates, semantic, source, plan):
     from .progressive_attribute_preflight import verify_execution
     check_layers = max(layer for layer in delivery_layers if isinstance(layer, int))
     print(f'Checking {check_layers} prefixes and received-file decoding on {device}', flush=True)
-    execution_check = verify_execution(model, scenes[0], caches[scenes[0].name]['batches'],
+    execution_check = verify_execution(model, train_scenes[0], caches[train_scenes[0].name]['batches'],
                                        args, out, max_layer=check_layers)
     if paired_power:
         execution_check['initial_channel_sha256'] = initial_channel_sha256
@@ -1149,7 +1163,7 @@ def run(args, max_updates, semantic, source, plan):
     from comparison_baselines.run import _execute
     _execute(args.digital_python, 'comparison_baselines.digital_link',
              ['self-test', '--device', args.digital_device, '--snr-db', 30], out/'digital_preflight.log')
-    train_scenes = [s for s in scenes if s.spec['role'] == 'train']
+    host.record('ready')
     cycles = {}
     tier_phases = {}
     for pi, phase in enumerate(plan['schedule']):
@@ -1177,7 +1191,7 @@ def run(args, max_updates, semantic, source, plan):
             return
         if args.three_tier_scratch or args.three_tier_joint:
             print(f'Validation {label} at global step {progress["step"]}', flush=True)
-        with preserved_rng(device):
+        with host.validation(label, progress['step'], train_scenes), preserved_rng(device):
             for scene in train_scenes:
                 rows = assess(model, scene, caches[scene.name]['batches'], args, out/'evaluation'/label/scene.name,
                               scope='validation', layers=layers, perceptual=perceptual,
@@ -1194,6 +1208,7 @@ def run(args, max_updates, semantic, source, plan):
                                    f'{awgn[b]-awgn[a]:+.3f} dB' for a, b in zip(layers, layers[1:])
                                    if isinstance(a, int) and isinstance(b, int))
                     print(f'{label} {scene.name} | AWGN mean PSNR {details}{gain}', flush=True)
+                host.record('assessed:'+scene.name, progress['step'])
         progress['evaluated'].append(label); checkpoint()
     refresh_at = plan.get('wire_recalibration', {}).get('after_bootstrap_step')
     for pi in range(progress['phase_index'], len(plan['schedule'])):
@@ -1246,7 +1261,28 @@ def run(args, max_updates, semantic, source, plan):
             shape_weight = calibration[kind]['weight']
             json_write(out/'shape_calibration.json', calibration)
             print(f'{kind}: fixed shape coefficient {shape_weight:.8g}', flush=True)
+        def due_validation(step):
+            # 存档可以落在整场验证之前。续训先补齐该步，再进行下一次更新。
+            if not step:
+                return
+            current = [task['stage'] for _, task in tasks]
+            if phase['phase'] != 'bootstrap' and step % args.validate_every == 0 and step != phase['steps']:
+                validation(f'monitor_{progress["step"]:06d}',
+                           ['mixed'] if phase['phase'] == 'neighbor' else current)
+            if phase['phase'] == 'bootstrap' and (step in plan.get('bootstrap_validation_steps', ()) or
+                    (args.attribute_context and step == phase['steps'])):
+                label = 'joint' if joint else f'layer_{phase["stage"]:02d}'
+                if args.noise_render_feedback and step == phase['steps']:
+                    checkpoint(label+'_bootstrap')
+                early_layout = (args.q2_sender_layout_from or args.cooperative_from) and step == min(plan['bootstrap_validation_steps'])
+                check_mixed = args.attribute_context and (step == phase['steps'] or early_layout)
+                validation(f'{label}_bootstrap_{step:05d}', current+(['mixed'] if check_mixed else []),
+                           phase['stage'] if check_mixed else None)
+
+        due_validation(progress['phase_step'])
         for step in range(progress['phase_step']+1, phase['steps']+1):
+            if step == 1 or step % (100 if phase['phase'] == 'bootstrap' else 5) == 0:
+                host.headroom('train', progress['step'], train_scenes)
             index = (step-1) % len(train_scenes); scene = train_scenes[index]
             visit = (step-1)//len(train_scenes)+1
             noiseless = visit*clean_steps//phase['steps'] > (visit-1)*clean_steps//phase['steps']
@@ -1369,18 +1405,7 @@ def run(args, max_updates, semantic, source, plan):
                 checkpoint()
                 if refresh:
                     json_write(out/'wire_calibration.json', cal)
-            if phase['phase'] != 'bootstrap' and step % args.validate_every == 0 and step != phase['steps']:
-                validation(f'monitor_{progress["step"]:06d}',
-                           ['mixed'] if phase['phase'] == 'neighbor' else list(results))
-            if phase['phase'] == 'bootstrap' and (step in plan.get('bootstrap_validation_steps', ()) or
-                    (args.attribute_context and step == phase['steps'])):
-                label = 'joint' if joint else f'layer_{phase["stage"]:02d}'
-                if args.noise_render_feedback and step == phase['steps']:
-                    checkpoint(label+'_bootstrap')
-                early_layout = (args.q2_sender_layout_from or args.cooperative_from) and step == min(plan['bootstrap_validation_steps'])
-                check_mixed = args.attribute_context and (step == phase['steps'] or early_layout)
-                validation(f'{label}_bootstrap_{step:05d}', list(results)+(['mixed'] if check_mixed else []),
-                           phase['stage'] if check_mixed else None)
+            due_validation(step)
             executed += 1
             if max_updates is not None and executed >= max_updates:
                 checkpoint(); return dict(status='interrupted', step=progress['step'])
@@ -1400,13 +1425,22 @@ def run(args, max_updates, semantic, source, plan):
     if state_digest(model.semantic.state_dict()) != plan['semantic_slot']['state_sha256']:
         raise RuntimeError('semantic model changed')
     checkpoint('final')
-    with preserved_rng(device):
-        for scene in scenes:
-            assess(model, scene, caches[scene.name]['batches'], args, out/'evaluation/final'/scene.name,
+    with host.validation('final', progress['step'], train_scenes), preserved_rng(device):
+        for spec in specs:
+            if spec['role'] == 'train':
+                scene = next(s for s in train_scenes if s.name == spec['name'])
+                batches = caches[scene.name]['batches']
+            else:
+                scene, original = load_scene(spec)
+                del original
+                batches = frozen_cache(scene)['batches']
+            assess(model, scene, batches, args, out/'evaluation/final'/scene.name,
                 scope='test', layers=delivery_layers, perceptual=perceptual,
                 actual=True, core_comparison=args.neighbor_steps > 0, paired_reconstruction=paired_power,
                 mixed_cap=check_layers if args.attribute_context else None,
                 wire_ablation=args.wire_repair)
+            host.release([scene])
+            del batches, scene
     complete = dict(status='complete', version=plan['version'], step=progress['step'], semantic_frozen_verified=True,
                     codec_id=model.identity(), rates=list(model.layer_config.rates), selection='fixed_final')
     if args.three_tier_joint:

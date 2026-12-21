@@ -72,7 +72,7 @@ def hybrid_parameter_scenes(received, reference, position_seed=None):
 
 
 def load_cameras(source, resolution=2, white_background=False, images="images", split="test",
-                 *, stream_images=False):
+                 *, stream_images=False, photo_pool=None):
     from scene.dataset_readers import sceneLoadTypeCallbacks
     from utils.camera_utils import cameraList_from_camInfos
 
@@ -87,14 +87,19 @@ def load_cameras(source, resolution=2, white_background=False, images="images", 
     if not infos:
         raise ValueError(f"scene has no {split} cameras")
     args = SimpleNamespace(resolution=resolution, data_device="cpu")
-    if stream_images:
+    if stream_images or photo_pool is not None:
         # A decoded full-resolution PIL image and CUDA camera workspace per worker
         # can exceed RAM when all scenes are resident. Keep one decode in flight.
         from utils.camera_utils import loadCam
         cameras = []
         for index, camera_info in enumerate(infos):
             try:
-                cameras.append(loadCam(args, index, camera_info, 1.0))
+                camera = loadCam(args, index, camera_info, 1.0)
+                if (photo_pool is not None and Path(source, "sparse").exists()
+                        and camera_info.image.mode == 'RGB'):
+                    from .channel_host_memory import PhotoCamera
+                    camera = PhotoCamera(camera, camera_info.image_path, photo_pool)
+                cameras.append(camera)
             finally:
                 camera_info.image.close()
         return cameras

@@ -9,6 +9,8 @@ store="$root/output"
 py=${PYTHON_BIN:-python}
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-1}
 export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+export GS_CHANNEL_HOST_DIR="${GS_CHANNEL_HOST_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/3dgs-importance/channel-host-$(hostname)}"
+mkdir -p "$GS_CHANNEL_HOST_DIR"
 base="$store/attribute_context_stable_gpu2_20261210_015850/checkpoints"
 reference="$store/semantic_private128_8train4heldout_gpu0_20261204_112030"
 arm=split_g40_dc16_sh72_128
@@ -165,5 +167,8 @@ if [[ ! -f "$out/channel/complete.json" ]]; then
     "$py" -u -m gaussian_jscc.progressive_attribute_experiment "${channel[@]}" >>"$out/channel.log" 2>&1
 fi
 test -s "$out/channel/complete.json"
+echo "$(date -Is) 等待整场验证时隙"
+exec 9>"$GS_CHANNEL_HOST_DIR/validation.lock"
+flock 9
 echo "$(date -Is) 用相同的坐标 JSCC 和噪声配对验证"
 exec "$py" -u -m "$evaluator" "${paired[@]}" >>"$out/paired.log" 2>&1
