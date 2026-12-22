@@ -95,6 +95,24 @@ def readout(attr, z, gains, rx, tier, batch, noise, ids=None):
     return torch.cat(pred)
 
 
+def paired_observations(args, model, scene, pairs, tier, waves):
+    """同一场景、档位和试次下复用坐标、量程及增益噪声。"""
+    n = len(pairs['block'])
+    counts = np.full(n, BLOCK, dtype=np.int64)
+    points = scene.grid[:len(scene.grid)//BLOCK*BLOCK].reshape(-1, BLOCK, 3)[pairs['block']].reshape(-1, 3)/65535.
+    seed = args.seed+91
+    rx = model(points, counts, scene.geom, waves[0][1], 10., seed, gain_counts=np.full(n, tier))
+    obs = []
+    for _, h in waves:
+        frame, received, power, _, _ = model.common(scene.geom, h, 10., seed, gain_counts=np.full(n, tier))
+        torch.testing.assert_close(frame, rx.frame)
+        if abs(power-rx.power) > 1e-6:
+            raise RuntimeError('增益噪声未配对')
+        obs.append(received)
+    torch.testing.assert_close(obs[0], rx.gains)
+    return rx, obs
+
+
 def assess(args, model, attr, scene, pairs, tier, variants, encoded, out, renderer=None):
     slot = torch.tensor(pairs['slot'], device='cuda')
     n = len(slot)
@@ -110,19 +128,7 @@ def assess(args, model, attr, scene, pairs, tier, variants, encoded, out, render
                               for v, h in waves[1:]])
     out[key+'energy'] = components.cpu().numpy()
     out[key+'oracle'] = binary_error(components.sum(-1)).cpu().numpy()
-    counts = np.full(n, BLOCK, dtype=np.int64)
-    points = scene.grid[:len(scene.grid)//BLOCK*BLOCK].reshape(-1, BLOCK, 3)[pairs['block']].reshape(-1, 3)/65535.
-    # 仅选定的完整块进入坐标链。固定一次实际坐标、量程和增益观测，属性噪声独立重放。
-    seed = args.seed+91
-    rx = model(points, counts, scene.geom, g, 10., seed, gain_counts=np.full(n, tier))
-    obs = []
-    for _, h in waves:
-        frame, received, power, _, _ = model.common(scene.geom, h, 10., seed, gain_counts=np.full(n, tier))
-        torch.testing.assert_close(frame, rx.frame)
-        if abs(power-rx.power) > 1e-6:
-            raise RuntimeError('增益噪声未配对')
-        obs.append(received)
-    torch.testing.assert_close(obs[0], rx.gains)
+    rx, obs = paired_observations(args, model, scene, pairs, tier, waves)
     stats = space(z, slot)
     stats['rx_snr_db'] = -10*math.log10(rx.power)
     scores = []
