@@ -50,7 +50,7 @@ def channel_pair(baseline, trial, records, device):
     if 'render_contrast' in b:
         changed = ('spatial_prefix', 'message_mode', 'spatial_variant')
         matched = (not attention and b['channel'].get('spatial_content') and a['channel'] == b['channel']
-                   and b['render_contrast'].get('side') in ('tx', 'rx')
+                   and b['render_contrast'].get('side') in ('tx', 'rx', 'tx_multi')
                    and a.get('spatial_content') == b.get('spatial_content') and _same_q1_inputs(a, b)
                    and all(k not in b for k in ('surface_consistency', 'wire_recalibration', 'noise_render_feedback')))
     elif variant in ('noise', 'split'):

@@ -23,13 +23,13 @@ case "${3:-prefix}" in
             title='从 q1 末步重训 q2、q3' ;;
     content) variant=(--spatial-content --xyz-compression delta_zlib)
              title='从 q1 重训各档信道收发器内部空间交互' ;;
-    contrast_tx|contrast_rx)
+    contrast_tx|contrast_rx|contrast_tx_multi)
         content=$(realpath "${4:?需要内部空间交互对照的 channel 目录}")
         side=${3#contrast_}
         ref=$(realpath "${5:?需要独立保存的三档扰动参照权重}")
         test -s "$ref"
         variant=(--spatial-content --xyz-compression delta_zlib --render-contrast "$side" --contrast-reference "$ref")
-        title="从 q1 重训三档，双状态渲染监督 $side"
+        title="从 q1 重训三档，渲染对比监督 $side"
         ;;
     own_skip|low_modulation|surface|surface_loss)
         reconstruction=1
@@ -112,12 +112,12 @@ PY
         variant=(--xyz-compression delta_zlib)
         title='冻结新语义主干，从 q1 重训基线三档信道'
         ;;
-    *) echo "实验选项应为 prefix、content、contrast_tx、contrast_rx、own_skip、low_modulation、surface、surface_loss、noise、split、wire、feedback、wide、vector、tier_heads 或 semantic" >&2; exit 2 ;;
+    *) echo "实验选项应为 prefix、content、contrast_tx、contrast_rx、contrast_tx_multi、own_skip、low_modulation、surface、surface_loss、noise、split、wire、feedback、wide、vector、tier_heads 或 semantic" >&2; exit 2 ;;
 esac
 baseline="$base/final.pt"
 if (( reconstruction )); then
     baseline="$content/checkpoints/layer_02.pt"
-elif [[ ${3:-} == wire || ${3:-} == contrast_tx || ${3:-} == contrast_rx ]]; then
+elif [[ ${3:-} == wire || ${3:-} == contrast_* ]]; then
     baseline="$content/checkpoints/final.pt"
 elif [[ ( ${3:-} == tier_heads || ${3:-} == feedback || ${3:-} == noise || ${3:-} == split ) && -n ${CONTENT_BASELINE:-} ]]; then
     baseline=$CONTENT_BASELINE

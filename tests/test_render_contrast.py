@@ -90,10 +90,13 @@ def test_matched_resident_reference_and_protocol(monkeypatch, tmp_path):
     base = make([])
     monkeypatch.setattr(paired, 'load', lambda x: x)
     monkeypatch.setattr(paired, 'restore_context', lambda x, *a, **kw: x)
-    for side in ('tx', 'rx'):
+    for side in ('tx', 'rx', 'tx_multi'):
         new = make(['--render-contrast', side, '--contrast-reference', str(ref)])
         p = new['plan']
         assert p['total_updates'] == 57366 and p['render_contrast']['side'] == side
+        if side == 'tx_multi':
+            assert p['render_contrast']['gradient_scope'].startswith('current tx')
+            assert len(p['render_contrast']['candidates']) == 5
         assert base['plan'] == {k: v for k, v in p.items() if k != 'render_contrast'}
         assert paired.channel_pair(base, new, {}, 'cpu')['spatial'] is new
         with pytest.raises(ValueError):
@@ -103,7 +106,8 @@ def test_matched_resident_reference_and_protocol(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize('tier', [1, 2, 3])
-@pytest.mark.parametrize('side,phase', [('tx', 'bootstrap'), ('tx', 'render'), ('rx', 'render')])
+@pytest.mark.parametrize('side,phase', [('tx', 'bootstrap'), ('tx', 'render'), ('rx', 'render'),
+                                        ('tx_multi', 'bootstrap'), ('tx_multi', 'render')])
 def test_one_sided_update_real_channel_same_rng_mixed_layout(content, tier, side, phase):
     model, geom, f, q = content
     activate(model)
@@ -138,6 +142,10 @@ def test_one_sided_update_real_channel_same_rng_mixed_layout(content, tier, side
     assert torch.equal(loss, loss0) and torch.equal(state, torch.get_rng_state())
     assert baseline.keys() == grads.keys()
     active = set(dual.side_parameters(model, side))
+    if side == 'tx_multi':
+        assert active == set(dual.side_parameters(model, 'tx'))
+        assert metrics['render_contrast']['observations'] > 0
+        assert 0. <= metrics['render_contrast']['nearest_error'] <= 1.
     assert any(not torch.equal(grads[p], baseline[p]) for p in active)
     assert all(torch.equal(grads[p], baseline[p]) for p in grads if p not in active)
     assert 0 < metrics['render_contrast']['gradient_ratio'] <= .10001

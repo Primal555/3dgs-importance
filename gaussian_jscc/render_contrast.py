@@ -1,4 +1,4 @@
-"""用冻结参照的真实属性误差生成同点双状态，只通过训练视角给当前档单侧增加梯度。"""
+"""用冻结参照的真实属性误差生成同点候选，只通过训练视角给当前档单侧增加梯度。"""
 from dataclasses import dataclass
 import hashlib
 import math
@@ -24,8 +24,8 @@ SIGMA = math.sqrt(.5*10**(-DB/10))
 def protocol(side, path):
     with Path(path).open('rb') as stream:
         sha = hashlib.file_digest(stream, 'sha256').hexdigest()
-    tx = side == 'tx'
-    return dict(side=side, reference_sha256=sha, fields=list(FIELDS), noise_db=DB,
+    tx = side in ('tx', 'tx_multi')
+    plan = dict(side=side, reference_sha256=sha, fields=list(FIELDS), noise_db=DB,
                 pairs='one retained current-tier point per sampled Morton block, single attribute',
                 magnitudes=list(SCALES), selection='nearest to d/(2 sigma) in [0.5, 2] on frozen reference',
                 source='training PLY and four current training views, same active rows in both states',
@@ -37,6 +37,15 @@ def protocol(side, path):
                 balance=('sqrt RGB energy capped at 3x positive median, lower total strength when one pair exceeds 25%'
                          if tx else 'half of the gradient budget each for variance and detail on changed pixels'),
                 inference='no changes')
+    if side == 'tx_multi':
+        plan.update(pairs='one visible current-tier Gaussian per sampled view, four training views',
+                    candidates=['original', 'opacity', 'scale', 'rotation', 'dc or sh with equal probability'],
+                    source='fixed retained PLY per view, replace one source point or its entire recovered block',
+                    noise='independent AWGN per candidate through the current full attribute receiver',
+                    objective='rendered squared RGB distance, cost-weighted competing odds',
+                    balance='temperature = median positive pair SSE, scale loss by temperature, '
+                            'wrong odds weighted by relative source RGB L2 capped at 3')
+    return plan
 
 
 def reference_model(path, plan, device):
@@ -102,26 +111,37 @@ def physical_choice(distances):
     return (priority+x.new_tensor(SCALES).log2().abs()[:, None]*1.e-5).argmin(0)
 
 
+def visible_points(scene, features, cameras):
+    points = scene.geometry.denormalize(features[..., :3])
+    cams = [cameras[k] for k in torch.randperm(len(cameras))[:VIEWS].tolist()]
+    visible = []
+    for cam in cams:
+        matrix = cam.full_proj_transform.to(features.device)
+        clip = points @ matrix[:3]+matrix[3]
+        visible.append((clip[..., 3] > .2) & (clip[..., :2].abs().amax(-1) < clip[..., 3]))
+    return cams, torch.stack(visible)
+
+
 @torch.no_grad()
 def propose(ref, scene, features, q, block_ids, cameras, tier):
     device = features.device
     ref.set_scene_geometry(scene.geometry)
     xyz = delivered_positions(features[..., :3], q, ref.cfg)
     indices = block_ids[:, None]*ref.cfg.block_size + torch.arange(q.shape[1], device=device)
-    points = scene.geometry.denormalize(features[..., :3])
-    cams = [cameras[k] for k in torch.randperm(len(cameras))[:VIEWS].tolist()]
-    visible = torch.zeros_like(q, dtype=torch.bool)
-    for cam in cams:
-        matrix = cam.full_proj_transform.to(device)
-        clip = points @ matrix[:3]+matrix[3]
-        visible |= (clip[..., 3] > .2) & (clip[..., :2].abs().amax(-1) < clip[..., 3])
-    valid = (q == tier) & visible
+    cams, visible = visible_points(scene, features, cameras)
+    valid = (q == tier) & visible.any(0)
     keep = valid.any(1)
     if not bool(keep.any()):
         return None
     f, q, xyz, indices = [x[keep] for x in (features, q, xyz, indices)]
     slots = torch.rand(q.shape, device=device).masked_fill(~valid[keep], -1.).argmax(-1)
     fields = (torch.randperm(len(q), device=device)+torch.randint(len(FIELDS), (), device=device)) % len(FIELDS)
+    return field_pairs(ref, scene, f, q, xyz, indices, slots, fields, cams)
+
+
+@torch.no_grad()
+def field_pairs(ref, scene, f, q, xyz, indices, slots, fields, cams):
+    device = f.device
     ids = torch.arange(len(q), device=device)
     src = scene.raw[indices[ids, slots].cpu()].to(device)
     graph = neighborhood(ref.neighbor, xyz, q > 0)
@@ -163,21 +183,26 @@ def encode_pair(model, pair):
     return send(ya), send(yb), graph, xyz
 
 
-def source_rows(scene, pair, layouts):
+def retained_source(scene, indices, tiers, layouts):
     """渲染阶段按本次混档布局取点。预训练只在抽到的块内应用 q0。"""
-    device = pair.features.device
+    device = tiers.device
     if layouts is None:
         keep = torch.ones(len(scene.raw), dtype=torch.bool, device=device)
-        valid = pair.rows < len(keep)
-        keep[pair.rows[valid]] = pair.tiers[valid] > 0
+        valid = indices < len(keep)
+        keep[indices[valid]] = tiers[valid] > 0
     else:
         keep = torch.cat([q.flatten() for q in layouts])[:len(scene.raw)].to(device) > 0
     remap = keep.long().cumsum(0)-1
+    if not keep[indices[tiers > 0]].all():
+        raise ValueError('辅助渲染的有效点与实际布局不一致')
+    return scene.raw.to(device)[keep], remap
+
+
+def source_rows(scene, pair, layouts):
+    source, remap = retained_source(scene, pair.rows, pair.tiers, layouts)
     rows = pair.rows[pair.tiers > 0]
     slots = pair.rows.gather(1, pair.slots[:, None]).flatten()
-    if not keep[rows].all():
-        raise ValueError('辅助渲染的有效点与实际布局不一致')
-    return scene.raw.to(device)[keep], remap[rows], remap[slots]
+    return source, remap[rows], remap[slots]
 
 
 def image(raw, cam, scene):
@@ -294,7 +319,7 @@ def receiver(model, scene, pair, layouts, metrics):
 def side_parameters(model, side):
     i = model.active_stage-1
     context = model.attribute_context[i]
-    modules = ((model.encoders[i], context.sender) if side == 'tx' else
+    modules = ((model.encoders[i], context.sender) if side in ('tx', 'tx_multi') else
                (model.decoders[i], context.receiver, model.wire_repair.layers[i]))
     return tuple(p for m in modules for p in m.parameters() if p.requires_grad and p.grad is not None)
 
@@ -319,7 +344,7 @@ def augment(terms, params, metrics):
         metrics[name] = dict(loss=float(value.detach()), norm=float(unit_norm), weight=float(coefficient),
                              cosine=float(torch.dot(base, extra)/(norm*unit_norm).clamp_min(1.e-20)))
     if not torch.isfinite(total).all():
-        raise FloatingPointError('双状态监督出现非有限梯度')
+        raise FloatingPointError('渲染对比监督出现非有限梯度')
     metrics.update(main_norm=float(norm), gradient_ratio=float(total.norm()/norm.clamp_min(1.e-20)),
                    cosine=float(torch.dot(base, total)/(norm*total.norm()).clamp_min(1.e-20)))
     for p, g in zip(params, total.split([p.numel() for p in params])):
@@ -342,6 +367,12 @@ def update(model, reference, scene, cameras, side, seed, *, sample=None, layouts
             unique = list(dict.fromkeys(ids))
             rows = [ids.index(k) for k in unique]
             features, q, ids = features[rows, :, :59], q[rows], torch.tensor(unique)
+        if side == 'tx_multi':
+            from .render_candidates import sender_competition
+            terms = sender_competition(model, reference, scene, features.to(device), q.to(device),
+                                       ids.to(device), cameras, layouts, metrics)
+            augment(terms, side_parameters(model, side), metrics)
+            return metrics
         pair = propose(reference, scene, features.to(device), q.to(device),
                        ids.to(device), cameras, model.active_stage)
         if pair is None:

@@ -98,8 +98,8 @@ def parser():
                    help='继承内部空间交互组 q1，低档邻居只调制当前点的新增量')
     p.add_argument('--noise-render-feedback', action='store_true',
                    help='内部空间交互组在抽取的 AWGN 渲染步骤根据局部新增失真调整 RGB 权重')
-    p.add_argument('--render-contrast', choices=('tx', 'rx'),
-                   help='tx 按源图变化分配码字间距，rx 监督噪声方差和真实渲染变化')
+    p.add_argument('--render-contrast', choices=('tx', 'rx', 'tx_multi'),
+                   help='tx 监督发送码距，rx 监督接收方差与细节，tx_multi 用带噪渲染的多候选判别监督发送端')
     p.add_argument('--contrast-reference', help='冻结的内部空间交互组权重，仅用于构造训练扰动')
     p.add_argument('--message-mode', choices=tuple(MESSAGE_WIDTHS), default='scalar12',
                    help='分组属性邻域。tier_heads32 与 --spatial-content 同用，分段聚合四头消息')
@@ -169,14 +169,14 @@ def schedule(args, layers):
 
 def validate_settings(args):
     if bool(args.render_contrast) != bool(args.contrast_reference):
-        raise ValueError('双状态训练必须同时指定监督侧和冻结扰动参照')
+        raise ValueError('渲染对比训练必须同时指定监督方式和冻结扰动参照')
     if args.render_contrast and (not args.three_tier_scratch or not args.spatial_content
             or args.message_mode != 'scalar12' or args.spatial_variant != 'base'
             or not args.stable_context_render or args.grouped_attribute_supervision
             or args.wire_recalibrate_from or args.low_modulation_from or args.noise_render_feedback
             or args.surface_consistency or args.views_per_step < 4 or args.snr != 10.
             or args.through_tier or not args.bootstrap_finite_steps or not args.render_finite_steps):
-        raise ValueError('双状态实验使用 10 dB 内部空间交互基线和完整三档轮换')
+        raise ValueError('渲染对比实验使用 10 dB 内部空间交互基线和完整三档轮换')
     if getattr(args, 'surface_consistency', False) and (
             args.spatial_variant != 'base' or not args.spatial_content or args.message_mode != 'scalar12'
             or args.noise_render_feedback or args.low_modulation_from or args.wire_recalibrate_from
@@ -714,8 +714,8 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
     if contrast is not None:
         from .render_contrast import update as add_contrast
         contrast_seed = 2**32 + args.seed + 1000003*global_step
-        if noiseless or (phase['phase'] == 'bootstrap' and args.render_contrast != 'tx'):
-            raise ValueError('当前更新不接受双状态监督')
+        if noiseless or (phase['phase'] == 'bootstrap' and args.render_contrast not in ('tx', 'tx_multi')):
+            raise ValueError('当前更新不接受渲染对比监督')
     if feedback and (noiseless or phase['phase'] != 'render' or not args.noise_render_feedback):
         raise ValueError('局部噪声反馈只能用于指定的带噪渲染更新')
     device = next(model.parameters()).device
@@ -1258,7 +1258,7 @@ def run(args, max_updates, semantic, source, plan):
         if contrast is not None:
             if phase['phase'] == 'render':
                 contrast_visits = {v for v, (finite, _) in enumerate(visits, 1) if not finite}
-            elif args.render_contrast == 'tx':
+            elif args.render_contrast in ('tx', 'tx_multi'):
                 from .noise_render_feedback import selected_visits
                 contrast_visits = selected_visits(visits)
         if args.noise_render_feedback and phase['phase'] == 'render':
