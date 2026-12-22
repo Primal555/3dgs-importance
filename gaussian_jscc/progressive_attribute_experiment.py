@@ -98,6 +98,9 @@ def parser():
                    help='继承内部空间交互组 q1，低档邻居只调制当前点的新增量')
     p.add_argument('--noise-render-feedback', action='store_true',
                    help='内部空间交互组在抽取的 AWGN 渲染步骤根据局部新增失真调整 RGB 权重')
+    p.add_argument('--render-contrast', choices=('tx', 'rx'),
+                   help='tx 按源图变化分配码字间距，rx 监督噪声方差和真实渲染变化')
+    p.add_argument('--contrast-reference', help='冻结的内部空间交互组权重，仅用于构造训练扰动')
     p.add_argument('--message-mode', choices=tuple(MESSAGE_WIDTHS), default='scalar12',
                    help='分组属性邻域。tier_heads32 与 --spatial-content 同用，分段聚合四头消息')
     p.add_argument('--through-tier', type=int, choices=(1, 2, 3),
@@ -165,6 +168,15 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if bool(args.render_contrast) != bool(args.contrast_reference):
+        raise ValueError('双状态训练必须同时指定监督侧和冻结扰动参照')
+    if args.render_contrast and (not args.three_tier_scratch or not args.spatial_content
+            or args.message_mode != 'scalar12' or args.spatial_variant != 'base'
+            or not args.stable_context_render or args.grouped_attribute_supervision
+            or args.wire_recalibrate_from or args.low_modulation_from or args.noise_render_feedback
+            or args.surface_consistency or args.views_per_step < 4 or args.snr != 10.
+            or args.through_tier or not args.bootstrap_finite_steps or not args.render_finite_steps):
+        raise ValueError('双状态实验使用 10 dB 内部空间交互基线和完整三档轮换')
     if getattr(args, 'surface_consistency', False) and (
             args.spatial_variant != 'base' or not args.spatial_content or args.message_mode != 'scalar12'
             or args.noise_render_feedback or args.low_modulation_from or args.wire_recalibrate_from
@@ -283,7 +295,8 @@ def prepare(args):
                                'stable_context_render', 'q2_sender_layout_from', 'cooperative_from', 'repaired_prefix_from',
                                'separate_repairs_from', 'spatial_prefix_from', 'spatial_content',
                                'message_mode', 'spatial_variant', 'memory_fraction', 'noise_render_feedback',
-                               'wire_recalibrate_from', 'low_modulation_from', 'surface_consistency')},
+                               'wire_recalibrate_from', 'low_modulation_from', 'surface_consistency',
+                               'render_contrast', 'contrast_reference')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -339,6 +352,9 @@ def prepare(args):
         count = len(args.train_scenes)
         visits = context_visits(args.render_steps//count, args.render_finite_steps//count)
         plan['noise_render_feedback'] = protocol(visits, count)
+    if args.render_contrast:
+        from .render_contrast import protocol
+        plan['render_contrast'] = protocol(args.render_contrast, args.contrast_reference)
     if args.spatial_prefix_from or args.wire_recalibrate_from or args.low_modulation_from:
         inherited = sum(p['steps'] for p in phases[:2])
         start = args.spatial_prefix_from or args.wire_recalibrate_from or args.low_modulation_from
@@ -694,7 +710,12 @@ class RenderWireProbe:
 
 
 def train_update(model, scene, cache, phase, visit, cameras, scales, args, index, *, global_step=None,
-                 shape_weight=None, noiseless=False, mixed=False, feedback=False):
+                 shape_weight=None, noiseless=False, mixed=False, feedback=False, contrast=None):
+    if contrast is not None:
+        from .render_contrast import update as add_contrast
+        contrast_seed = 2**32 + args.seed + 1000003*global_step
+        if noiseless or (phase['phase'] == 'bootstrap' and args.render_contrast != 'tx'):
+            raise ValueError('当前更新不接受双状态监督')
     if feedback and (noiseless or phase['phase'] != 'render' or not args.noise_render_feedback):
         raise ValueError('局部噪声反馈只能用于指定的带噪渲染更新')
     device = next(model.parameters()).device
@@ -717,7 +738,7 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
             probe['measure_wire_ratio'] = True
             options['gradient_probe'] = probe
         sample = sample_blocks(cache['blocks'], scene.record['blocks_per_batch'], visit,
-                               args.seed+index*1009+layer*100003, with_indices=shape_weight is not None)
+                               args.seed+index*1009+layer*100003, with_indices=shape_weight is not None or contrast is not None)
         data, active = sample[:2]
         if shape_weight is not None:
             options['shape_coverage'] = (cache['shape_teacher'], sample[2], shape_weight)
@@ -730,6 +751,9 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         _, loss, terms = batch_objective(model, scene, data.to(device), q.to(device), cameras, scales, args,
                                         **options)
         loss.backward()
+        if contrast is not None:
+            probe['render_contrast'] = add_contrast(model, contrast, scene, cameras, args.render_contrast,
+                                                    contrast_seed, sample=(data, q, sample[2]))
         return loss.detach(), {**{k+'_loss': float(v.detach()) for k, v in terms.items()}, **probe}
     layout_seed = args.seed+visit*1009+index
     batches = cache['training_batches']
@@ -782,6 +806,9 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
     loss, metrics = full_scene_step(model, list(zip(batches, layouts)), scene.geometry, args.snr,
         'none' if noiseless else 'awgn', task, attr_weight=1., mode='replay', profile=True,
         **render_geometry_batches(model.semantic, scene, forward, contexts))
+    if contrast is not None:
+        probe['render_contrast'] = add_contrast(model, contrast, scene, cameras, args.render_contrast,
+                                                contrast_seed, layouts=layouts)
     if feedback:
         metrics.pop('scene_gradient_norms', None)  # 双场景拼接后不适用单场景的列切分。
         metrics['noise_render_feedback'] = task.metrics
@@ -1112,6 +1139,10 @@ def run(args, max_updates, semantic, source, plan):
     host = ChannelHost(out, device=device, memory_fraction=args.memory_fraction)
     host.headroom('loading')
     host.check_gpu(progress['step'])
+    contrast = None
+    if args.render_contrast:
+        from .render_contrast import reference_model
+        contrast = reference_model(args.contrast_reference, plan, device)
 
     def load_scene(spec):
         old = source['scene_records'][spec['name']]
@@ -1223,6 +1254,13 @@ def run(args, max_updates, semantic, source, plan):
         visits = (context_visits(phase['uniform_awgn_steps']//len(train_scenes),
                                  phase['uniform_finite_steps']//len(train_scenes)) if args.attribute_context else None)
         feedback_visits = set()
+        contrast_visits = set()
+        if contrast is not None:
+            if phase['phase'] == 'render':
+                contrast_visits = {v for v, (finite, _) in enumerate(visits, 1) if not finite}
+            elif args.render_contrast == 'tx':
+                from .noise_render_feedback import selected_visits
+                contrast_visits = selected_visits(visits)
         if args.noise_render_feedback and phase['phase'] == 'render':
             from .noise_render_feedback import selected_visits
             feedback_visits = selected_visits(visits)
@@ -1274,7 +1312,7 @@ def run(args, max_updates, semantic, source, plan):
             if phase['phase'] == 'bootstrap' and (step in plan.get('bootstrap_validation_steps', ()) or
                     (args.attribute_context and step == phase['steps'])):
                 label = 'joint' if joint else f'layer_{phase["stage"]:02d}'
-                if args.noise_render_feedback and step == phase['steps']:
+                if (args.noise_render_feedback or contrast is not None) and step == phase['steps']:
                     checkpoint(label+'_bootstrap')
                 early_layout = (args.q2_sender_layout_from or args.cooperative_from) and step == min(plan['bootstrap_validation_steps'])
                 check_mixed = args.attribute_context and (step == phase['steps'] or early_layout)
@@ -1306,7 +1344,8 @@ def run(args, max_updates, semantic, source, plan):
                 cameras = [scene.cameras[i] for i in cycle.next(args.views_per_step)]
                 loss, metrics = train_update(model, scene, caches[scene.name], task, visit, cameras, scales,
                                              args, index, global_step=progress['step']+1, shape_weight=shape_weight,
-                                             noiseless=noiseless, mixed=mixed, feedback=visit in feedback_visits)
+                                             noiseless=noiseless, mixed=mixed, feedback=visit in feedback_visits,
+                                             contrast=contrast if visit in contrast_visits else None)
                 if not torch.isfinite(loss):
                     raise RuntimeError(f'nonfinite training loss at layer {tier}')
                 results[tier] = dict(loss=float(loss), views=[str(c.image_name) for c in cameras],

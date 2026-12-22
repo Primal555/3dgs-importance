@@ -47,7 +47,13 @@ def channel_pair(baseline, trial, records, device):
     changed = ('spatial_prefix', 'spatial_content', 'message_mode', 'spatial_variant')
     attention = b['semantic_slot'].get('config', {}).get('context_attention', False)
     variant = b['channel'].get('spatial_variant')
-    if variant in ('noise', 'split'):
+    if 'render_contrast' in b:
+        changed = ('spatial_prefix', 'message_mode', 'spatial_variant')
+        matched = (not attention and b['channel'].get('spatial_content') and a['channel'] == b['channel']
+                   and b['render_contrast'].get('side') in ('tx', 'rx')
+                   and a.get('spatial_content') == b.get('spatial_content') and _same_q1_inputs(a, b)
+                   and all(k not in b for k in ('surface_consistency', 'wire_recalibration', 'noise_render_feedback')))
+    elif variant in ('noise', 'split'):
         changed = ('spatial_prefix', 'message_mode', 'spatial_variant')
         matched = (not attention and 'noise_render_feedback' not in b and 'wire_recalibration' not in b
                    and b['channel'] == dict(a['channel'], spatial_content=True, spatial_variant=variant)
@@ -76,7 +82,8 @@ def channel_pair(baseline, trial, records, device):
     else:
         matched = (any(b['channel'] == {**a['channel'], **option} for option in options)
                    and _same_q1_inputs(a, b))
-    if ('noise_render_feedback' in a or 'wire_recalibration' in a or any(k in a['channel'] for k in changed)
+    if ('noise_render_feedback' in a or 'wire_recalibration' in a or 'render_contrast' in a
+            or 'surface_consistency' in a or any(k in a['channel'] for k in changed)
             or not matched or a['settings']['snr'] != 10.
             or any(a.get(k) != b.get(k) for k in ('schedule', 'wire_repair', 'attribute_context',
                     'local_response', 'render_stability', 'objective', 'bootstrap_objective'))):
@@ -128,6 +135,9 @@ def run(args):
         variant = 'semantic_context_attention'
     protocol = load(args.trial)['plan'] if variant == 'spatial_content' else {}
     feedback = protocol.get('noise_render_feedback')
+    contrast = protocol.get('render_contrast')
+    if contrast:
+        variant = 'render_contrast_' + contrast['side']
     recalibration = protocol.get('wire_recalibration')
     if feedback:
         variant = 'noise_render_feedback'
@@ -144,7 +154,9 @@ def run(args):
                     same_spatial_architecture=models['baseline'].layer_config.spatial_content)
     if recalibration:
         plan['wire_recalibration'] = recalibration
-    if cfg.spatial_variant != 'base' or cfg.message_mode == TIER_HEADS or feedback or recalibration:
+    if contrast:
+        plan['render_contrast'] = contrast
+    if cfg.spatial_variant != 'base' or cfg.message_mode == TIER_HEADS or feedback or recalibration or contrast:
         plan['baseline_channel'] = models['baseline'].layer_config.to_dict()
     start(args, plan)
     results = {}
