@@ -62,10 +62,12 @@ def test_host_pressure_releases_only_recomputable_state(tmp_path, monkeypatch):
 def test_gpu_guard_counts_existing_pool_and_yields_after_checkpoint(tmp_path, monkeypatch):
     enable(monkeypatch, tmp_path)
     monkeypatch.setenv('GS_CHANNEL_GPU_RESERVE_MIB', '768')
-    gpu = torch.device('cuda:0')
+    gpu = torch.device('cuda')
     props = SimpleNamespace(total_memory=24000*hm.MIB)
-    with patch.object(torch.cuda, 'get_device_properties', return_value=props):
+    with patch.object(torch.cuda, 'current_device', return_value=1), \
+         patch.object(torch.cuda, 'get_device_properties', return_value=props):
         host = hm.ChannelHost(tmp_path, device=gpu, memory_fraction=.1)
+        assert host.device == torch.device('cuda:1')
         with pytest.raises(ValueError, match='memory-fraction'):
             hm.ChannelHost(tmp_path, device=gpu)
     saved = []

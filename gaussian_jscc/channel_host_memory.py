@@ -121,7 +121,9 @@ class ChannelHost:
             if margin and device is not None and device.type == 'cuda':
                 if memory_fraction is None or not 0 < memory_fraction <= 1:
                     raise ValueError('启用显存余量检查时需指定 --memory-fraction')
-                total = torch.cuda.get_device_properties(device).total_memory
+                if device.index is None:
+                    self.device = torch.device('cuda', torch.cuda.current_device())
+                total = torch.cuda.get_device_properties(self.device).total_memory
                 self.gpu_required = int(total * memory_fraction) + margin*MIB
                 if self.gpu_required > total:
                     raise ValueError('显存上限与预留量之和超过显卡容量')
