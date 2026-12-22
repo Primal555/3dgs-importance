@@ -101,11 +101,13 @@ def trim_host():
 
 
 class ChannelHost:
-    def __init__(self, out):
+    def __init__(self, out, *, device=None, memory_fraction=None):
         folder = os.environ.get('GS_CHANNEL_HOST_DIR')
         self.directory = Path(folder).resolve() if folder else None
         self.out = out
         self.photos = None
+        self.device = device
+        self.gpu_required = 0
         if self.directory:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.photos = PhotoPool()
@@ -113,6 +115,31 @@ class ChannelHost:
             self.reference_limit = int(os.environ.get('GS_CHANNEL_REFERENCE_MIB', '384'))*MIB
             if min(self.reserve, self.reference_limit) < 0:
                 raise ValueError('主机预留内存和参考图缓存上限必须为非负数')
+            margin = int(os.environ.get('GS_CHANNEL_GPU_RESERVE_MIB', '0'))
+            if margin < 0:
+                raise ValueError('显存预留量必须为非负数')
+            if margin and device is not None and device.type == 'cuda':
+                if memory_fraction is None or not 0 < memory_fraction <= 1:
+                    raise ValueError('启用显存余量检查时需指定 --memory-fraction')
+                total = torch.cuda.get_device_properties(device).total_memory
+                self.gpu_required = int(total * memory_fraction) + margin*MIB
+                if self.gpu_required > total:
+                    raise ValueError('显存上限与预留量之和超过显卡容量')
+
+    def check_gpu(self, step, checkpoint=None):
+        """仅在完整更新之间让出显卡，供外部队列换卡续训。"""
+        if not self.gpu_required:
+            return
+        free, _ = torch.cuda.mem_get_info(self.device)
+        # 进程的 PyTorch 上限已包括其保留池，不能再从可用额度中扣一次。
+        available = free + torch.cuda.memory_reserved(self.device)
+        if available < self.gpu_required:
+            if checkpoint is not None:
+                checkpoint()
+            self.record('yield_gpu', step)
+            print(f'第 {step} 步显存余量不足，空闲与本进程保留池共 {available//MIB} MiB，'
+                  f'低于 {self.gpu_required//MIB} MiB，让出显卡等待重新调度', flush=True)
+            raise SystemExit(75)
 
     def record(self, event, step=None):
         if not self.directory:
@@ -146,7 +173,7 @@ class ChannelHost:
         trim_host()
 
     @contextmanager
-    def validation(self, label, step, scenes):
+    def validation(self, label, step, scenes, checkpoint=None):
         if not self.directory:
             yield
             return
@@ -155,6 +182,7 @@ class ChannelHost:
         print(f'等待整场验证时隙 {label}', flush=True)
         with exclusive(self.directory/'validation.lock'):
             self.headroom('begin:'+label, step)
+            self.check_gpu(step, checkpoint)
             print(f'进入整场验证 {label}', flush=True)
             try:
                 yield

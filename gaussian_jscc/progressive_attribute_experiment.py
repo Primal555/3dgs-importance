@@ -1109,8 +1109,9 @@ def run(args, max_updates, semantic, source, plan):
     elif isinstance(plan['initialization'], dict) and 'q1_checkpoint' in plan['initialization']:
         saved = fork_q1(model, plan['initialization']['q1_checkpoint'], plan)
         progress = saved['progress']
-    host = ChannelHost(out)
+    host = ChannelHost(out, device=device, memory_fraction=args.memory_fraction)
     host.headroom('loading')
+    host.check_gpu(progress['step'])
 
     def load_scene(spec):
         old = source['scene_records'][spec['name']]
@@ -1164,6 +1165,7 @@ def run(args, max_updates, semantic, source, plan):
     _execute(args.digital_python, 'comparison_baselines.digital_link',
              ['self-test', '--device', args.digital_device, '--snr-db', 30], out/'digital_preflight.log')
     host.record('ready')
+    host.check_gpu(progress['step'])
     cycles = {}
     tier_phases = {}
     for pi, phase in enumerate(plan['schedule']):
@@ -1191,7 +1193,7 @@ def run(args, max_updates, semantic, source, plan):
             return
         if args.three_tier_scratch or args.three_tier_joint:
             print(f'Validation {label} at global step {progress["step"]}', flush=True)
-        with host.validation(label, progress['step'], train_scenes), preserved_rng(device):
+        with host.validation(label, progress['step'], train_scenes, checkpoint), preserved_rng(device):
             for scene in train_scenes:
                 rows = assess(model, scene, caches[scene.name]['batches'], args, out/'evaluation'/label/scene.name,
                               scope='validation', layers=layers, perceptual=perceptual,
@@ -1283,6 +1285,8 @@ def run(args, max_updates, semantic, source, plan):
         for step in range(progress['phase_step']+1, phase['steps']+1):
             if step == 1 or step % (100 if phase['phase'] == 'bootstrap' else 5) == 0:
                 host.headroom('train', progress['step'], train_scenes)
+            if phase['phase'] != 'bootstrap' or step == 1 or step % 100 == 0:
+                host.check_gpu(progress['step'], checkpoint)
             index = (step-1) % len(train_scenes); scene = train_scenes[index]
             visit = (step-1)//len(train_scenes)+1
             noiseless = visit*clean_steps//phase['steps'] > (visit-1)*clean_steps//phase['steps']

@@ -59,6 +59,31 @@ def test_host_pressure_releases_only_recomputable_state(tmp_path, monkeypatch):
     assert scene.raw.item() == 1
 
 
+def test_gpu_guard_counts_existing_pool_and_yields_after_checkpoint(tmp_path, monkeypatch):
+    enable(monkeypatch, tmp_path)
+    monkeypatch.setenv('GS_CHANNEL_GPU_RESERVE_MIB', '768')
+    gpu = torch.device('cuda:0')
+    props = SimpleNamespace(total_memory=24000*hm.MIB)
+    with patch.object(torch.cuda, 'get_device_properties', return_value=props):
+        host = hm.ChannelHost(tmp_path, device=gpu, memory_fraction=.1)
+        with pytest.raises(ValueError, match='memory-fraction'):
+            hm.ChannelHost(tmp_path, device=gpu)
+    saved = []
+    with patch.object(torch.cuda, 'memory_reserved', return_value=1200*hm.MIB), \
+         patch.object(torch.cuda, 'mem_get_info', side_effect=[
+             (1968*hm.MIB, props.total_memory), (1967*hm.MIB, props.total_memory),
+             (2400*hm.MIB, props.total_memory)]):
+        host.check_gpu(17, lambda: saved.append(17))
+        with pytest.raises(SystemExit) as exc, host.validation('v', 18, [], lambda: saved.append(18)):
+            pytest.fail('显存不足时不应开始验证')
+        assert exc.value.code == 75
+        assert saved == [18]
+        with host.validation('v', 18, []):
+            pass
+    records = [json.loads(l) for l in (tmp_path/'host_memory.jsonl').read_text().splitlines()]
+    assert [r['step'] for r in records if r['event'] == 'yield_gpu'] == [18]
+
+
 def test_shared_batches_match_unmanaged_run_and_resume_pending_validation(tmp_path, monkeypatch):
     torch.set_num_threads(1)
     loaded, checked = [], []
