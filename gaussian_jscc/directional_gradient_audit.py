@@ -3,6 +3,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import random
 import time
 from pathlib import Path
@@ -12,7 +13,9 @@ import torch
 
 from . import directional_supervision as direction
 from .attribute_context_layout import context_visits
+from .attribute_neighborhood import neighborhood
 from .codeword_sensitivity import pixel_probes
+from .position_delivery import delivered_positions
 from .progressive_attribute_snr_check import endpoint_scene
 from .refinement_views import RefinementViewCycle
 from .rendering import render
@@ -64,8 +67,13 @@ def cadence(plan):
                 global_stride={str(n): summary(n, False) for n in (8, 4, 2, 1)})
 
 
-@torch.no_grad()
 def branches(layer, optimizer, extra, limit, ratios=RATIOS):
+    cosines, rows = branch_grid(layer, optimizer, {direction.VIEWS: extra}, limit, ratios)
+    return cosines[direction.VIEWS], rows
+
+
+@torch.no_grad()
+def branch_grid(layer, optimizer, gradients, limit, ratios):
     """每个候选都从同一组参数、主梯度和 Adam 矩出发。返回只差保护层的模型。"""
     trainable = [p for group in optimizer.param_groups for p in group['params']]
     protected = list(layer.parameters())
@@ -73,23 +81,32 @@ def branches(layer, optimizer, extra, limit, ratios=RATIOS):
     if not ids.issubset(map(id, trainable)) or ratios[0] != 0:
         raise ValueError('需要包含保护层的优化器和零附加梯度对照')
     main = flatten(p.grad for p in protected).double()
-    aux = flatten(extra).double()
-    a, b = main.norm(), aux.norm()
-    if not (a > 0 and b > 0 and torch.isfinite(a+b)):
-        raise ValueError('方向或主梯度异常')
+    a = main.norm()
+    aux_by_count = {count: flatten(extra).double() for count, extra in gradients.items()}
+    cosines = {}
+    for count, aux in aux_by_count.items():
+        b = aux.norm()
+        if not (a > 0 and b > 0 and torch.isfinite(a+b)):
+            raise ValueError('方向或主梯度异常')
+        cosines[count] = float((main @ aux)/(a*b))
     before = flatten(protected).double()
     initial = [p.clone() for p in trainable]
     grads = [p.grad.clone() if p.grad is not None else None for p in trainable]
     history = copy.deepcopy(optimizer.state_dict())
     others = [p for p in trainable if id(p) not in ids]
     results = []
-    for ratio in ratios:
+    # 只有一个零附加项，所有视角数共用它。候选之间不累积动量或参数变化。
+    grid = [(next(iter(gradients)), 0.)]
+    grid.extend((count, r) for count in gradients for r in ratios[1:])
+    for count, ratio in grid:
+        extra, aux = gradients[count], aux_by_count[count]
         for p, value, g in zip(trainable, initial, grads, strict=True):
             p.copy_(value)
             p.grad = None if g is None else g.clone()
         optimizer.load_state_dict(copy.deepcopy(history))
+        scale = float(ratio*a/aux.norm())
         for p, g in zip(protected, extra, strict=True):
-            p.grad.add_(g, alpha=float(ratio*a/b))
+            p.grad.add_(g, alpha=scale)
         achieved = (flatten(p.grad for p in protected).double()-main).norm()/a
         norm = torch.nn.utils.clip_grad_norm_(trainable, limit, error_if_nonfinite=True)
         optimizer.step()
@@ -98,33 +115,80 @@ def branches(layer, optimizer, extra, limit, ratios=RATIOS):
             ref, other_values = delta, [p.clone() for p in others]
         elif any(not torch.equal(p, v) for p, v in zip(others, other_values, strict=True)):
             raise ValueError('全局裁剪或优化器改变了保护层以外的参数，无法单独归因')
-        row = dict(ratio=ratio, measured=float(achieved), grad_norm=float(norm),
+        row = dict(ratio=ratio, supervision_views=count if ratio else 0,
+                   measured=float(achieved), grad_norm=float(norm),
                    update_norm=float(delta.norm()), relative_change=float((delta-ref).norm()/ref.norm()),
-                   main_linear=float(delta @ main), direction_linear=float(delta @ aux))
+                   main_linear=float(delta @ main), direction_linear=float(delta @ aux),
+                   reference_direction_linear=float(ref @ aux))
         results.append((row, copy.deepcopy(layer.state_dict())))
-    return float((main @ aux)/(a*b)), results
+    return cosines, results
 
 
-def replay(model, opt, scene, cache, cameras, scales, settings, index, seed, limit):
-    saved = []
-    finish = direction.DirectionalUpdate.finish
+class PairedProbes:
+    """共享一次主损失与分块重放，用嵌套的训练相机集合比较方向监督。"""
 
-    def observe(task):
-        values = finish(task)
-        saved.append(task.grad)
-        return values
+    def __init__(self, base, counts, task, model, tier, scene, cameras, snr, seed, calibration):
+        if (counts[0] != direction.VIEWS or list(counts) != sorted(set(counts))
+                or counts[-1] > len(cameras) or calibration.get('weight') != 0.):
+            raise ValueError('应从原始监督视角数开始递增，并单独保留主梯度')
+        self.task = task
+        self.probes = {}
+        self.times = {}
+        order = torch.randperm(len(cameras), generator=torch.Generator().manual_seed(seed)).tolist()
+        for count in counts:
+            probe = base(task, model, tier, scene, cameras, snr, seed, calibration)
+            probe.cameras = [cameras[i] for i in order[:count]]
+            self.probes[count] = probe
+
+    def backward_scene(self, points):
+        loss = self.task.backward_scene(points)
+        if points.is_cuda:
+            torch.cuda.synchronize(points.device)
+        for count, probe in self.probes.items():
+            start = time.perf_counter()
+            probe.probe = pixel_probes(points, probe.cameras, probe.scene, 1, probe.rng)[0]
+            if points.is_cuda:
+                torch.cuda.synchronize(points.device)
+            self.times[count] = time.perf_counter()-start
+        # 像素投影消耗的随机数随视角数改变。沿用旧四视角投影后的状态，
+        # 保证所有视角数在每个原批次上都使用与历史回放相同的独立 AWGN。
+        state = self.probes[direction.VIEWS].rng.get_state()
+        for probe in self.probes.values():
+            probe.rng.set_state(state)
+        return loss
+
+    def observe(self, *args, **kwargs):
+        for probe in self.probes.values():
+            probe.observe(*args, **kwargs)
+
+    def finish(self):
+        self.metrics = {k: dict(p.finish(), projection_seconds=self.times[k]) for k, p in self.probes.items()}
+        return self.metrics[direction.VIEWS]
+
+
+def replay(model, opt, scene, cache, cameras, scales, settings, index, seed, limit, counts, ratios):
+    base = direction.DirectionalUpdate
+    holder = []
+
+    def capture(*args):
+        task = PairedProbes(base, counts, *args)
+        holder.append(task)
+        return task
 
     opt.zero_grad(set_to_none=True)
     training.seed_all(seed)
     # 仍走正式训练的重放、邻域掩码与独立噪声采样。暂时将附加项系数置零，分开取梯度。
-    with patch.object(direction.DirectionalUpdate, 'finish', observe):
-        _, metrics = training.train_update(
+    with patch.object(direction, 'DirectionalUpdate', capture):
+        training.train_update(
             model, scene, cache, dict(stage=1, phase='render'), 42, cameras, scales, settings, index,
             global_step=seed, direction_calibration={'weight': 0.})
-    cosine, candidates = branches(model.protection[0], opt, saved[0], limit)
+    task, = holder
+    grads = {k: p.grad for k, p in task.probes.items()}
+    cosines, candidates = branch_grid(model.protection[0], opt, grads, limit, ratios)
     opt.zero_grad(set_to_none=True)
     model.eval()
-    return dict(cosine=cosine, probe=metrics['directional']), candidates
+    return dict(cosine=cosines[direction.VIEWS], probe=task.metrics[direction.VIEWS],
+                cosines=cosines, probes=task.metrics), candidates
 
 
 def decode(model, scene, data, tiers, rng):
@@ -133,6 +197,32 @@ def decode(model, scene, data, tiers, rng):
     pred, _, wire = model.forward_cached(data[..., :59], data[..., 59:], q, 10., generator=rng)
     raw = training.to_raw(pred[q > 0], scene.geometry, model)
     return raw, q > 0, wire
+
+
+@torch.no_grad()
+def cache_packet(model, data, tiers):
+    """只复用所有候选相同的保护前码字、量程和几何。"""
+    device = next(model.parameters()).device
+    data, q = data.to(device), tiers.to(device)
+    if model.training or int(q.max()) != 1:
+        raise ValueError('仅允许缓存评估模式的 q1 码字')
+    side = delivered_positions(data[..., :3], q, model.cfg)
+    graph = neighborhood(model.neighbor, side, q > 0)
+    details = {}
+    _, scales = model.encode(data[..., 59:], q, 10., xyz=side, graph=graph, encoding_details=details)
+    return details['canonical'], scales, side, graph
+
+
+def decode_packet(model, scene, packet, tiers, rng):
+    canonical, scales, side, graph = packet
+    q = tiers.to(side.device)
+    z = model.protection[0](canonical)
+    received = model.transmit(z, 10., generator=rng)
+    wire = dict(canonical=canonical, transmitted=z, received=received)
+    y, _ = model.receive(received, scales, q, side, 10., graph=graph, wire_details=wire,
+                         wire_target=canonical, noise_variance=10**(-10./10)/2)
+    pred = model.semantic.decode(y, q > 0, side)
+    return training.to_raw(pred[q > 0], scene.geometry, model), q > 0, wire
 
 
 @torch.no_grad()
@@ -158,13 +248,13 @@ def sensitivity(model, scene, batches, cameras, seed):
 
 
 @torch.no_grad()
-def evaluate(model, scene, batches, cameras, weights, seed):
+def evaluate(model, scene, batches, cameras, weights, seed, *, decoder=decode):
     device = next(model.parameters()).device
     rng = torch.Generator(device=device).manual_seed(seed)
     points = []
     values = torch.zeros(3, dtype=torch.float64, device=device)
     for (d, q), g in zip(batches, weights, strict=True):
-        raw, active, wire = decode(model, scene, d, q, rng)
+        raw, active, wire = decoder(model, scene, d, q, rng)
         error = (wire['canonical_received']-wire['canonical'])[active].double()
         noise = (wire['received']-wire['transmitted'])[active].double()
         values[0] += (g*error).sum(-1).square().sum()
@@ -204,26 +294,32 @@ def check_scene(args, scene, cache, index, case, restored):
         raise ValueError('训练、投影和独立评估视角应互斥，并且仅取自训练相机')
     now = time.perf_counter()
     info, candidates = replay(model, opt, scene, cache, train, scales, settings, index, seed,
-                              plan['render_stability']['render_parameter_grad_limit'])
+                              plan['render_stability']['render_parameter_grad_limit'],
+                              args.supervision_views, args.ratios)
     info.update(case=case, step=meta['step'], scene=scene.name, seed=seed, cameras=names, trials=[])
-    print(scene.name, case, 'replay', round(time.perf_counter()-now, 2), 'cos', info['cosine'], flush=True)
+    print(scene.name, case, 'replay', round(time.perf_counter()-now, 2), 'cos', info['cosines'], flush=True)
     layout = training.layout_for(scene, 1, seed, layers=model.layer_config.layer_count)
     data, tiers, _ = training.group_q1_render(cache['batches'], layout, args.groups)
     batches = list(zip(data, tiers, strict=True))
     layer = model.protection[0]
     layer.load_state_dict(candidates[0][1])
     weights = sensitivity(model, scene, batches, probe, seed+10)
+    cached = [(cache_packet(model, data, q), q) for data, q in batches] if len(args.supervision_views) > 1 else None
     path = args.out/f'{scene.name}_{case}.json'
     for i in range(args.trials):
         rows = []
         for j, (candidate, state) in enumerate(candidates):
             layer.load_state_dict(state)
-            row = dict(candidate, **evaluate(model, scene, batches, test, weights, seed+20+i))
+            row = dict(candidate, **evaluate(model, scene, cached or batches, test, weights, seed+20+i,
+                                             decoder=decode_packet if cached else decode))
             if not j and not i:
                 # 完整重复一次零附加项，量出同条件下的数值波动。
                 info['repeat'] = evaluate(model, scene, batches, test, weights, seed+20+i)
+                if cached and any(row[k] != v for k, v in info['repeat'].items()):
+                    raise ValueError('缓存与完整收发路径的零附加项结果不一致')
             rows.append(row)
-            print(scene.name, case, i, row['ratio'], 'step%', round(100*row['relative_change'], 4),
+            print(scene.name, case, i, row['supervision_views'], row['ratio'],
+                  'step%', round(100*row['relative_change'], 4),
                   'proj%', round(100*(row['projected']/rows[0]['projected']-1), 6),
                   'source/photo', *(round(row[k]-rows[0][k], 8) for k in ('source_psnr', 'photo_psnr')),
                   'sec', round(time.perf_counter()-now, 1), flush=True)
@@ -247,10 +343,13 @@ def run(args):
             raise ValueError('需要相同输入和语义底座的 q1 方向保护渲染阶段存档')
     specs = [s for s in base['selected_scenes'] if s['role'] == 'train']
     protocol = dict(cases=[c[-1] for c in cases], seed=args.seed, scenes=[s['name'] for s in specs],
-                    ratios=list(RATIOS), trials=args.trials, groups=args.groups, snr=10,
+                    ratios=list(args.ratios), trials=args.trials, groups=args.groups, snr=10,
                     layout='uniform q1, XYZ16', train_views=base['settings']['views_per_step'],
                     probe_views=direction.VIEWS, evaluation_views=args.views,
                     samples='disjoint training views, independent AWGN, one Adam step per scene and arm')
+    if len(args.supervision_views) > 1:
+        protocol.update(supervision_views=list(args.supervision_views),
+                        training_noise='shared from original four-view probe, nested camera order and RGB signs')
     file = args.out/'plan.json'
     if file.exists() and json.loads(file.read_text()) != protocol:
         raise ValueError('回放配置与已有计划不一致')
@@ -297,8 +396,14 @@ if __name__ == '__main__':
     parser.add_argument('--groups', type=int, default=8)
     parser.add_argument('--trials', type=int, default=2)
     parser.add_argument('--views', type=int, default=12)
+    parser.add_argument('--supervision-views', type=int, nargs='+', default=[direction.VIEWS],
+                        help='嵌套的训练监督相机数，以原来的 4 视角为首项')
+    parser.add_argument('--ratios', type=float, nargs='+', default=RATIOS, help='梯度范数比，零为对照')
     parser.add_argument('--seed', type=int, default=73451)
     args = parser.parse_args()
     if min(args.groups, args.views, args.trials) < 1:
         parser.error('合批数、评估相机数和噪声次数应为正')
+    if (args.ratios[0] != 0. or any(not math.isfinite(r) or r <= 0. for r in args.ratios[1:])
+            or len(set(args.ratios)) != len(args.ratios)):
+        parser.error('梯度比例应由零对照和不重复的正数构成')
     run(args)

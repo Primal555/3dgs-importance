@@ -1,9 +1,13 @@
 import copy
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from gaussian_jscc import directional_gradient_audit as audit
+from gaussian_jscc.attribute_context_layout import masked_batch
 from gaussian_jscc.directional_gradient_audit import RATIOS, branches, cadence
+from test_directional_protection import content, pair, perturb, protected
 
 
 def fixture():
@@ -57,6 +61,59 @@ def test_reject_missing_supervision():
     layer, _, adam = fixture()
     with pytest.raises(ValueError, match='梯度异常'):
         branches(layer, adam, [torch.zeros_like(p) for p in layer.parameters()], 24.)
+
+
+def test_grid_shares_baseline_and_resets_adam():
+    layer, _, opt = fixture()
+    extra = {n: [torch.full_like(p, factor) for p in layer.parameters()]
+             for n, factor in [(4, -1.), (16, 1.), (32, -1.)]}
+    cosine, results = audit.branch_grid(layer, opt, extra, 24., [0., .5, .7, 1.])
+    assert len(results) == 10 and cosine[16] == pytest.approx(1.)
+    assert cosine[4] == pytest.approx(-1.)
+    for row, _ in results:
+        assert row['measured'] == pytest.approx(row['ratio'])
+    for (_, a), (_, b) in zip(results[1:4], results[7:], strict=True):
+        assert all(torch.equal(a[k], b[k]) for k in a)
+    assert all(int(s['step']) == 4 for s in opt.state.values())
+
+
+@torch.no_grad()
+def test_cached_decoding_matches_original_after_changing_protection(protected):
+    model, geom, f, layout = protected
+    scene = SimpleNamespace(geometry=geom)
+    q = layout.clamp_max(1)
+    data = masked_batch(model, f, q)
+    packet = audit.cache_packet(model, data, q)
+    perturb(model.protection[0])
+    x, active, wire = audit.decode(model, scene, data, q, torch.Generator().manual_seed(63))
+    y, keep, other = audit.decode_packet(model, scene, packet, q, torch.Generator().manual_seed(63))
+    assert torch.equal(active, keep) and torch.equal(x, y)
+    for key in ('canonical', 'transmitted', 'received', 'canonical_received'):
+        assert torch.equal(wire[key], other[key])
+
+
+def test_nested_probes_keep_original_four_view_noise(protected, monkeypatch):
+    model, _, _, _ = protected
+    cameras = list(range(32))
+    task = SimpleNamespace(backward_scene=lambda pts: 1.)
+    base = audit.direction.DirectionalUpdate
+    args = (task, model, 1, None, cameras, 10., 313, dict(weight=0.))
+    obj = audit.PairedProbes(base, [4, 16, 32], *args)
+    points = torch.ones(3, 59)
+
+    def fake_probes(pts, cams, scene, count, rng):
+        return torch.rand(len(cams), *pts.shape, generator=rng).sum(dim=0, keepdim=True)
+
+    monkeypatch.setattr(audit, 'pixel_probes', fake_probes)
+    monkeypatch.setattr(audit.direction, 'pixel_probes', fake_probes)
+    original = base(*args)
+    original.backward_scene(points)
+    obj.backward_scene(points)
+    assert torch.equal(obj.probes[4].probe, original.probe)
+    assert obj.probes[4].cameras == original.cameras
+    for n, probe in obj.probes.items():
+        assert probe.cameras == obj.probes[32].cameras[:n]
+        assert torch.equal(probe.rng.get_state(), original.rng.get_state())
 
 
 def test_replay_scene_stride_and_interleaved_awgn_schedule():
