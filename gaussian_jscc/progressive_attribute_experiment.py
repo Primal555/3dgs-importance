@@ -90,6 +90,8 @@ def parser():
                    help='在各段信道收发残差块内结合点特征、邻居与 SNR')
     p.add_argument('--spatial-variant', choices=('base', 'noise', 'split', 'own_skip', 'surface'), default='base',
                    help='noise 显式噪声估计，split 分开自身与邻居，own_skip 限制直连，surface 加入切平面偏置')
+    p.add_argument('--directional-protection', action='store_true',
+                   help='双分支收发器逐段等能量保护，在带噪渲染更新时抽取方向监督')
     p.add_argument('--surface-consistency', action='store_true',
                    help='只在训练时监督源高斯的切向覆盖和局部法向厚度')
     p.add_argument('--wire-recalibrate-from', metavar='Q1_CHECKPOINT',
@@ -168,6 +170,9 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if args.directional_protection and (args.spatial_variant != 'split' or not args.stable_context_render
+            or not args.render_finite_steps or not args.bootstrap_finite_steps):
+        raise ValueError('方向保护需要双分支内部交互、稳定渲染和两阶段有限符号轮换')
     if bool(args.render_contrast) != bool(args.contrast_reference):
         raise ValueError('渲染对比训练必须同时指定监督方式和冻结扰动参照')
     if args.render_contrast and (not args.three_tier_scratch or not args.spatial_content
@@ -278,6 +283,7 @@ def prepare(args):
                       repaired_prefix=args.repaired_prefix, separate_repairs=bool(args.separate_repairs_from),
                       spatial_prefix=bool(args.spatial_prefix_from), spatial_content=args.spatial_content,
                       message_mode=args.message_mode, spatial_variant=args.spatial_variant,
+                      directional_protection=args.directional_protection,
                       low_modulation=bool(args.low_modulation_from),
                       q2_sender_final_tiers=bool(args.q2_sender_layout_from),
                       cooperative_through=args.through_tier if args.cooperative_from else 0)
@@ -296,7 +302,7 @@ def prepare(args):
                                'separate_repairs_from', 'spatial_prefix_from', 'spatial_content',
                                'message_mode', 'spatial_variant', 'memory_fraction', 'noise_render_feedback',
                                'wire_recalibrate_from', 'low_modulation_from', 'surface_consistency',
-                               'render_contrast', 'contrast_reference')},
+                               'render_contrast', 'contrast_reference', 'directional_protection')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -440,6 +446,13 @@ def prepare(args):
             gradient_probe='weighted response and baseline auxiliary L2 norms at recovered latent; first batch on scene visits 1, 125, 250, ... per phase')
         for key in ('bootstrap_objective', 'objective'):
             plan[key] += ' + local_response_weight*local_response_loss'
+    if args.directional_protection:
+        from .directional_supervision import OBJECTIVE, WIRE_TARGET, protocol
+        count = len(args.train_scenes)
+        visits = context_visits(args.render_steps//count, args.render_finite_steps//count)
+        plan['directional_protection'] = protocol(visits, count)
+        plan['wire_repair']['auxiliary'] = WIRE_TARGET
+        plan['objective'] += OBJECTIVE
     if three:
         plan['semantic_slot']['accepted'] = [PRIVATE_ONLY]
         plan['bootstrap_validation_steps'] = sorted(
@@ -710,7 +723,8 @@ class RenderWireProbe:
 
 
 def train_update(model, scene, cache, phase, visit, cameras, scales, args, index, *, global_step=None,
-                 shape_weight=None, noiseless=False, mixed=False, feedback=False, contrast=None):
+                 shape_weight=None, noiseless=False, mixed=False, feedback=False, contrast=None,
+                 direction_calibration=None):
     if contrast is not None:
         from .render_contrast import update as add_contrast
         contrast_seed = 2**32 + args.seed + 1000003*global_step
@@ -771,7 +785,20 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         task = ShapeRenderTask(task, cache['shape_teacher'], shape_weight)
     contexts = None
     render_probe = RenderWireProbe(model, layer) if recalibrate and measure else None
-    if feedback:
+    if direction_calibration is not None:
+        from .directional_supervision import DirectionalUpdate
+        if noiseless or not args.directional_protection:
+            raise ValueError('方向监督需要保护网络和带噪渲染')
+        task = DirectionalUpdate(task, model, layer, scene, cameras, args.snr,
+                                 2**33 + args.seed + 1000003*global_step, direction_calibration)
+
+        def forward(data, q):
+            obs = model.forward_cached(data[..., :59], data[..., 59:59+model.cfg.latent_dim], q, args.snr)
+            result = batch_objective(model, scene, data, q, cameras, scales, args, reconstruction=obs, **options)
+            if torch.is_grad_enabled():
+                task.observe(result[0], q, obs[2])
+            return result
+    elif feedback:
         from .noise_render_feedback import NoiseRenderTask, paired_batch
         task = NoiseRenderTask(task)
         contexts = range(len(batches))
@@ -806,6 +833,9 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
     loss, metrics = full_scene_step(model, list(zip(batches, layouts)), scene.geometry, args.snr,
         'none' if noiseless else 'awgn', task, attr_weight=1., mode='replay', profile=True,
         **render_geometry_batches(model.semantic, scene, forward, contexts))
+    if direction_calibration is not None:
+        metrics['directional'] = task.finish()
+        loss = loss + metrics['directional']['weighted_loss']
     if contrast is not None:
         probe['render_contrast'] = add_contrast(model, contrast, scene, cameras, args.render_contrast,
                                                 contrast_seed, layouts=layouts)
@@ -1254,6 +1284,11 @@ def run(args, max_updates, semantic, source, plan):
         visits = (context_visits(phase['uniform_awgn_steps']//len(train_scenes),
                                  phase['uniform_finite_steps']//len(train_scenes)) if args.attribute_context else None)
         feedback_visits = set()
+        direction_visits = set()
+        if args.directional_protection and phase['phase'] == 'render':
+            from .directional_supervision import selected_visits
+            direction_visits = selected_visits(visits)
+            direction_cal = progress.setdefault('direction_calibration', {}).setdefault(str(phase['stage']), {})
         contrast_visits = set()
         if contrast is not None:
             if phase['phase'] == 'render':
@@ -1345,6 +1380,7 @@ def run(args, max_updates, semantic, source, plan):
                 loss, metrics = train_update(model, scene, caches[scene.name], task, visit, cameras, scales,
                                              args, index, global_step=progress['step']+1, shape_weight=shape_weight,
                                              noiseless=noiseless, mixed=mixed, feedback=visit in feedback_visits,
+                                             direction_calibration=direction_cal if visit in direction_visits else None,
                                              contrast=contrast if visit in contrast_visits else None)
                 if not torch.isfinite(loss):
                     raise RuntimeError(f'nonfinite training loss at layer {tier}')
@@ -1361,6 +1397,15 @@ def run(args, max_updates, semantic, source, plan):
             if noiseless and power is not None:
                 for param in power.parameters():
                     param.grad = None
+            if args.directional_protection:
+                protection = model.protection[phase['stage']-1]
+                if noiseless:
+                    # 即使解析梯度为零，Adam 动量也可能改变保护参数。
+                    for param in protection.parameters():
+                        param.grad = None
+                elif step in (1, 2) or step % 250 == 0:
+                    metrics['protection_grad_norm'] = float(torch.stack([
+                        p.grad.square().sum() for p in protection.parameters() if p.grad is not None]).sum().sqrt())
             limit = (plan['render_stability']['render_parameter_grad_limit']
                      if args.stable_context_render and phase['phase'] == 'render' else float('inf'))
             norm = torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad],

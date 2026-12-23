@@ -41,6 +41,19 @@ def matched_semantic_backbones(base, new):
 def channel_pair(baseline, trial, records, device):
     base, new = load(baseline), load(trial)
     a, b = base['plan'], new['plan']
+    if b['channel'].get('directional_protection'):
+        from .directional_supervision import OBJECTIVE, WIRE_TARGET
+        if (a['channel'].get('spatial_variant') != 'split' or 'directional_protection' in a['channel']
+                or not b.get('directional_protection') or b['channel'] != dict(a['channel'], directional_protection=True)
+                or not _same_q1_inputs(a, b) or b['settings']['snr'] != 10.
+                or b['schedule'] != a['schedule'][:2] or b['trained_rates'] != [0, 8]
+                or b['wire_repair'] != dict(a['wire_repair'], auxiliary=WIRE_TARGET)
+                or b['objective'] != a['objective'] + OBJECTIVE
+                or any(a.get(k) != b.get(k) for k in ('spatial_content', 'attribute_context', 'local_response',
+                                                       'render_stability', 'bootstrap_objective'))):
+            raise ValueError('方向保护需要同一语义底座、数据、训练轮换和双分支 q1 末步对照')
+        return {key: restore_context(saved, records, device, through=1)
+                for key, saved in [('baseline', base), ('spatial', new)]}
     options = [dict(spatial_prefix=True), dict(spatial_content=True)]
     options.extend(dict(message_mode=m) for m in MESSAGE_WIDTHS if m not in ('scalar12', TIER_HEADS))
     grouped = b['channel'].get('message_mode') == TIER_HEADS
@@ -129,6 +142,8 @@ def run(args):
     variant = 'spatial_prefix' if cfg.spatial_prefix else 'spatial_content'
     if cfg.spatial_variant != 'base':
         variant = 'spatial_' + cfg.spatial_variant
+    if cfg.directional_protection:
+        variant = 'directional_q1'
     if cfg.message_mode != 'scalar12':
         variant = 'attribute_messages_' + cfg.message_mode
     if models['spatial'].cfg.context_attention:
@@ -146,7 +161,8 @@ def run(args):
     plan = dict(version=variant+'_paired_v1',
                 geometry=geometry, batch=args.batch,
                 attributes={k: v.identity() for k, v in models.items()}, trials=3, snr_db=10.,
-                layouts=['q1', 'q2', 'q3', 'b80'], test_views={k: v['test_view_names'] for k, v in records.items()},
+                layouts=['q1'] if cfg.directional_protection else ['q1', 'q2', 'q3', 'b80'],
+                test_views={k: v['test_view_names'] for k, v in records.items()},
                 finite_attribute='clean attribute symbols with the same received JSCC coordinates and gains',
                 cost='actual complex channel uses in each transmission, public tier order and block lengths')
     if feedback:

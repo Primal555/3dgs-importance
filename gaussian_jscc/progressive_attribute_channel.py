@@ -12,6 +12,7 @@ from .attribute_neighborhood import (MESSAGE_WIDTHS, AttributeContextLayer, neig
                                      spatial_increment)
 from .channel_spatial import ChannelSpatialDenoiser
 from .codec import channel
+from .directional_protection import DirectionalProtection
 from .matched_symbol_power import SymbolPower
 from .modular_config import ModularCodecConfig
 from .position_delivery import delivered_positions
@@ -57,9 +58,13 @@ class LayerConfig:
     message_mode: str = 'scalar12'
     spatial_variant: str = 'base'
     low_modulation: bool = False
+    directional_protection: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
+        if type(self.directional_protection) is not bool or (self.directional_protection and (
+                self.spatial_variant != 'split' or self.symbol_power != 'none' or self.q2_proxy_samples)):
+            raise ValueError('方向保护使用双分支收发器和无噪声前缀预测')
         if type(self.low_modulation) is not bool or (self.low_modulation and (
                 not self.spatial_content or self.message_mode != 'scalar12' or self.spatial_variant != 'base')):
             raise ValueError('跨档调制需要原版内部空间交互和分属性消息')
@@ -141,6 +146,8 @@ class LayerConfig:
             del config['spatial_variant']
         if not self.low_modulation:
             del config['low_modulation']
+        if not self.directional_protection:
+            del config['directional_protection']
         if not self.attribute_context:
             del config['attribute_context']
         if not self.q2_sender_final_tiers:
@@ -271,6 +278,10 @@ class LayeredAttributeCodec(nn.Module):
                     for j in range(2, c.cooperative_through+1):
                         self.attribute_context[j-1].cooperation = CooperativeIncrement(
                             j, self.prefix_widths[j-1], self.prefix_widths[j])
+        self.protection = None
+        if c.directional_protection:
+            with torch.random.fork_rng(devices=[]):
+                self.protection = nn.ModuleList(DirectionalProtection(w) for w in self.segment_widths)
         self.active_stage = None
         self.train_semantic = False
 
@@ -376,7 +387,8 @@ class LayeredAttributeCodec(nn.Module):
             total.add_(self.advance(1, signal + sample, scales, previous, active, snr))
         return total / samples
 
-    def encode(self, y, q, snr, *, first_block=0, q2_proxy=None, xyz=None, q2_adjust=None, graph=None):
+    def encode(self, y, q, snr, *, first_block=0, q2_proxy=None, xyz=None, q2_adjust=None, graph=None,
+               encoding_details=None):
         """Encode a fixed delivery plan; each layer uses its actual donors.
 
         Progressive reception caps this plan at a layer boundary. It preserves
@@ -462,9 +474,21 @@ class LayeredAttributeCodec(nn.Module):
                             observations = (clean, clean, torch.stack(scales, 1))
                         proxy = received_context(self.attribute_context, states, q.clamp_max(j), graph, 0.,
                                                  observations=observations)
+        # 发送端在保护前的坐标系中模拟无噪声前缀。每个增量独立变换，零槽仍为零。
+        if self.protection is not None:
+            if encoding_details is not None:
+                encoding_details['canonical'] = torch.cat(segments, -1)
+            segments = [layer(z) for layer, z in zip(self.protection, segments)]
         signal = torch.cat(segments, -1)
         gains = torch.stack(scales, 1)
         return signal, gains
+
+    def undo_protection(self, signal):
+        if self.protection is None or not signal.shape[-1]:
+            return signal
+        count = self.prefix_widths.index(signal.shape[-1])
+        parts = signal.split(self.segment_widths[:count], dim=-1)
+        return torch.cat([layer.inverse(z) for layer, z in zip(self.protection, parts)], -1)
 
     def receive(self, received, scales, q, xyz, snr, *, neighbor=True, noise_variance=None, wire_target=None,
                 wire_details=None, context_mode='full', context_focus=None, prefix_trace=None, graph=None):
@@ -481,6 +505,10 @@ class LayeredAttributeCodec(nn.Module):
         if not torch.isfinite(received[available]).all():
             raise ValueError('nonfinite received symbol')
         signal = received.masked_fill(~available, 0)
+        if self.protection is not None:
+            signal = self.undo_protection(signal)
+            if wire_details is not None:
+                wire_details['canonical_received'] = signal
         if self.symbol_power is not None:
             if noise_variance is None:
                 noise_variance = 10**(-snr/10)/2
@@ -531,7 +559,8 @@ class LayeredAttributeCodec(nn.Module):
                      and wire_details is not None and not self.training and not torch.is_grad_enabled() else None)
             previous = received_context(self.attribute_context, states, q, graph, math.sqrt(variance),
                                         mode=context_mode, focus=context_focus, prefix_trace=prefix_trace,
-                                        observations=(signal, received, scales), parts=parts)
+                                        observations=(signal, observed if self.protection is not None else received,
+                                                      scales), parts=parts)
         if neighbor and self.q1_receiver is not None:
             # Select by original block so batching a uniform and a mixed block cannot change either.
             ids = (q.amax(1) == 1).nonzero(as_tuple=True)[0]
@@ -585,7 +614,9 @@ class LayeredAttributeCodec(nn.Module):
                 graph.planes = surface_batch.get('planes')
                 if graph.planes is None:
                     graph.planes = surface_batch['planes'] = fit_planes(graph)
-        z, scales = self.encode(y, q, condition, first_block=first_block, q2_proxy=q2_proxy, xyz=side, **shared)
+        details = {}
+        z, scales = self.encode(y, q, condition, first_block=first_block, q2_proxy=q2_proxy, xyz=side,
+                                encoding_details=details, **shared)
         if channel_noise is None:
             received = self.transmit(z, snr, noiseless=noiseless, generator=generator)
         else:
@@ -594,11 +625,10 @@ class LayeredAttributeCodec(nn.Module):
                 raise ValueError('paired noise must cover the original block and transmitted prefix')
             received = z + channel_noise[..., :z.shape[-1]]
         receiver_options = {}
-        details = {}
         if surface_batch is not None:
             details.update(surface_graph=graph, surface_xyz=side.detach()*self.neighbor.scene_span)
         if self.wire_repair is not None:
-            receiver_options.update(wire_target=z, wire_details=details)
+            receiver_options.update(wire_target=details.get('canonical', z), wire_details=details)
             details['transmitted'] = z
         if self.symbol_power is not None or self.wire_repair is not None or self.attribute_context is not None:
             receiver_options['noise_variance'] = 0. if noiseless else 10**(-snr/10)/2
@@ -631,6 +661,8 @@ def configure_stage(model, stage, lr, *, train_semantic=False):
             modules += (model.symbol_power[stage-1],)
     if model.wire_repair is not None and stage != neighbor_stage:
         modules += (model.wire_repair.layers if stage == 'joint' else model.wire_repair.layers[stage-1],)
+    if model.protection is not None and stage != neighbor_stage:
+        modules += (model.protection if stage == 'joint' else model.protection[stage-1],)
     if model.attribute_context is not None and stage != neighbor_stage:
         modules += (model.attribute_context if stage == 'joint' else model.attribute_context[stage-1],)
     for module in modules:

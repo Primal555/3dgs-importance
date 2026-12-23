@@ -87,7 +87,8 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
                 tier = int(q.max())
                 lo, hi = model.prefix_widths[tier-1:tier+1] if tier else (0, 0)
                 active_segment = q == tier
-                diff = (wire['restored'][..., lo:hi]-wire['transmitted'][..., lo:hi])[active_segment]
+                target = wire.get('canonical', wire['transmitted'])
+                diff = (wire['restored'][..., lo:hi]-target[..., lo:hi])[active_segment]
                 wire_sse += float(diff.square().sum())
                 wire_count += diff.numel()
             if record_symbols:

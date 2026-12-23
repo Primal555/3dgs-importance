@@ -67,6 +67,7 @@ def apply_factors(attr, factors):
 class BlockReplay:
     """缓存同一批收包的 KNN、逐段修正和前缀状态。变更的段及后续段重新解码。"""
     def __init__(self, attr, z, scales, q, xyz, sigma):
+        z = attr.undo_protection(z)
         self.attr, self.z, self.scales, self.q, self.xyz = attr, z, scales, q, xyz
         self.sigma = sigma
         self.graph = graph = neighborhood(attr.neighbor, xyz, q > 0)

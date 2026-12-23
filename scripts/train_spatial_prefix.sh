@@ -51,6 +51,13 @@ case "${3:-prefix}" in
             title='继承原版内部交互 q1，q2 低档邻居调制本点增强量'
         fi
         ;;
+    directional)
+        split=$(realpath "${4:?需要双分支组的 channel 目录}")
+        test -s "$split/checkpoints/layer_01.pt"
+        variant=(--spatial-content --spatial-variant split --xyz-compression delta_zlib
+                 --directional-protection --through-tier 1)
+        title='双分支 q1 从头训练，逐点等能量保护与在线渲染方向监督'
+        ;;
     noise|split)
         variant=(--spatial-content --spatial-variant "$3" --xyz-compression delta_zlib)
         if [[ $3 == noise ]]; then
@@ -112,10 +119,12 @@ PY
         variant=(--xyz-compression delta_zlib)
         title='冻结新语义主干，从 q1 重训基线三档信道'
         ;;
-    *) echo "实验选项应为 prefix、content、contrast_tx、contrast_rx、contrast_tx_multi、own_skip、low_modulation、surface、surface_loss、noise、split、wire、feedback、wide、vector、tier_heads 或 semantic" >&2; exit 2 ;;
+    *) echo "实验选项应为 prefix、content、contrast_tx、contrast_rx、contrast_tx_multi、own_skip、low_modulation、surface、surface_loss、noise、split、directional、wire、feedback、wide、vector、tier_heads 或 semantic" >&2; exit 2 ;;
 esac
 baseline="$base/final.pt"
-if (( reconstruction )); then
+if [[ ${3:-} == directional ]]; then
+    baseline="$split/checkpoints/layer_01.pt"
+elif (( reconstruction )); then
     baseline="$content/checkpoints/layer_02.pt"
 elif [[ ${3:-} == wire || ${3:-} == contrast_* ]]; then
     baseline="$content/checkpoints/final.pt"

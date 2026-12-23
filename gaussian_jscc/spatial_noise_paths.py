@@ -93,6 +93,7 @@ class Receiver:
     def attention_weights(self, clean, tier=1):
         if not 1 <= tier <= self.last:
             raise ValueError('指定的增量段未收到')
+        clean = self.attr.undo_protection(clean)
         states = []
         for i in range(1, tier):
             states.append(self.advance(i, clean, states))
@@ -109,6 +110,7 @@ class Receiver:
         return scores.masked_fill(~valid, torch.finfo(scores.dtype).min).softmax(-1)*valid
 
     def wire(self, z):
+        z = self.attr.undo_protection(z)
         return self.attr.wire_repair(self.attr, z, self.scales, self.q, self.xyz, self.sigma,
                                      None, None, graph=self.graph)
 
