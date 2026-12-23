@@ -124,32 +124,73 @@ def branch_grid(layer, optimizer, gradients, limit, ratios):
     return cosines, results
 
 
+def mean_probe(parts):
+    """同一批点和噪声下，先求组损失的算术平均。比例校准留给 branch_grid。"""
+    if any(p.offset != parts[0].offset or len(p.cameras) != direction.VIEWS for p in parts):
+        raise ValueError('分组监督的高斯行数或每组视角数不一致')
+    merged = copy.copy(parts[0])
+    merged.cameras = [camera for p in parts for camera in p.cameras]
+    merged.grad = [torch.stack(gs).mean(0) for gs in zip(*(p.grad for p in parts), strict=True)]
+    merged.sums = torch.stack([p.sums for p in parts]).mean(0)
+    return merged
+
+
 class PairedProbes:
     """共享一次主损失与分块重放，用嵌套的训练相机集合比较方向监督。"""
 
-    def __init__(self, base, counts, task, model, tier, scene, cameras, snr, seed, calibration):
+    def __init__(self, base, counts, task, model, tier, scene, cameras, snr, seed, calibration,
+                 *, compare_groups=False):
         if (counts[0] != direction.VIEWS or list(counts) != sorted(set(counts))
                 or counts[-1] > len(cameras) or calibration.get('weight') != 0.):
             raise ValueError('应从原始监督视角数开始递增，并单独保留主梯度')
         self.task = task
         self.probes = {}
-        self.times = {}
+        self.parts = []
+        self.noise_seed = seed + 2**40 + 1000033
         order = torch.randperm(len(cameras), generator=torch.Generator().manual_seed(seed)).tolist()
         for count in counts:
             probe = base(task, model, tier, scene, cameras, snr, seed, calibration)
             probe.cameras = [cameras[i] for i in order[:count]]
             self.probes[count] = probe
+        if compare_groups:
+            if len(counts) < 2 or any(n % direction.VIEWS for n in counts):
+                raise ValueError('分组对照需要至少一个大于四且能按四等分的视角数')
+            self.parts.append(self.probes[direction.VIEWS])
+            for start in range(direction.VIEWS, counts[-1], direction.VIEWS):
+                probe = base(task, model, tier, scene, cameras, snr, seed, calibration)
+                probe.cameras = [cameras[i] for i in order[start:start+direction.VIEWS]]
+                self.parts.append(probe)
+        self.active = [*self.probes.values(), *self.parts[1:]]
+        self.times = {}
+        self.events = {p: [] for p in self.active}
 
     def backward_scene(self, points):
         loss = self.task.backward_scene(points)
         if points.is_cuda:
             torch.cuda.synchronize(points.device)
-        for count, probe in self.probes.items():
+
+        def project(probe):
             start = time.perf_counter()
             probe.probe = pixel_probes(points, probe.cameras, probe.scene, 1, probe.rng)[0]
             if points.is_cuda:
                 torch.cuda.synchronize(points.device)
-            self.times[count] = time.perf_counter()-start
+            self.times[probe] = time.perf_counter()-start
+
+        for probe in self.probes.values():
+            project(probe)
+        if self.parts:
+            # 分组时延续上一组的像素符号序列，在每个对照视角上使用完全相同的符号。
+            for previous, current in zip(self.parts, self.parts[1:]):
+                current.rng.set_state(previous.rng.get_state())
+                project(current)
+            for n, probe in self.probes.items():
+                last = self.parts[n//direction.VIEWS-1]
+                if not torch.equal(last.rng.get_state(), probe.rng.get_state()):
+                    raise ValueError('分组和合并投影的随机序列不匹配')
+            # 监督噪声独立于所有 RGB 投影，所有分组和候选共享同一份噪声。
+            for probe in self.active:
+                probe.rng.manual_seed(self.noise_seed)
+            return loss
         # 像素投影消耗的随机数随视角数改变。沿用旧四视角投影后的状态，
         # 保证所有视角数在每个原批次上都使用与历史回放相同的独立 AWGN。
         state = self.probes[direction.VIEWS].rng.get_state()
@@ -158,20 +199,47 @@ class PairedProbes:
         return loss
 
     def observe(self, *args, **kwargs):
-        for probe in self.probes.values():
+        for probe in self.active:
+            timed = bool(self.parts) and probe.probe.is_cuda
+            if timed:
+                start = torch.cuda.Event(enable_timing=True)
+                stop = torch.cuda.Event(enable_timing=True)
+                start.record()
             probe.observe(*args, **kwargs)
+            if timed:
+                stop.record()
+                self.events[probe].append((start, stop))
 
     def finish(self):
-        self.metrics = {k: dict(p.finish(), projection_seconds=self.times[k]) for k, p in self.probes.items()}
+        self.metrics = {k: dict(p.finish(), projection_seconds=self.times[p]) for k, p in self.probes.items()}
+        if self.parts:
+            # finish 已经读取了 GPU 上的归约量，可直接汇总每批反传用时。
+            seconds = {p: sum(a.elapsed_time(b) for a, b in events)/1000 for p, events in self.events.items()}
+            for n, pooled in list(self.probes.items()):
+                self.metrics[n]['direction_backward_seconds'] = seconds[pooled]
+                parts = self.parts[:n//direction.VIEWS]
+                if len(parts) == 1:
+                    continue
+                if any(not torch.equal(p.rng.get_state(), pooled.rng.get_state()) for p in parts):
+                    raise ValueError('方向监督噪声序列不匹配')
+                grouped = mean_probe(parts)
+                key = f'grouped_{n}'
+                self.probes[key] = grouped
+                a, b = flatten(pooled.grad).double(), flatten(grouped.grad).double()
+                self.metrics[key] = dict(grouped.finish(), groups=len(parts),
+                    projection_seconds=sum(self.times[p] for p in parts),
+                    direction_backward_seconds=sum(seconds[p] for p in parts),
+                    pooled_gradient_cosine=float((a @ b)/(a.norm()*b.norm())))
         return self.metrics[direction.VIEWS]
 
 
-def replay(model, opt, scene, cache, cameras, scales, settings, index, seed, limit, counts, ratios):
+def replay(model, opt, scene, cache, cameras, scales, settings, index, seed, limit, counts, ratios,
+           *, compare_groups=False):
     base = direction.DirectionalUpdate
     holder = []
 
     def capture(*args):
-        task = PairedProbes(base, counts, *args)
+        task = PairedProbes(base, counts, *args, compare_groups=compare_groups)
         holder.append(task)
         return task
 
@@ -185,6 +253,14 @@ def replay(model, opt, scene, cache, cameras, scales, settings, index, seed, lim
     task, = holder
     grads = {k: p.grad for k, p in task.probes.items()}
     cosines, candidates = branch_grid(model.protection[0], opt, grads, limit, ratios)
+    if compare_groups:
+        for row, _ in candidates:
+            key = row['supervision_views']
+            if key:
+                row['supervision_views'] = len(task.probes[key].cameras)
+                row['view_groups'] = task.metrics[key].get('groups', 1)
+            else:
+                row['view_groups'] = 0
     opt.zero_grad(set_to_none=True)
     model.eval()
     return dict(cosine=cosines[direction.VIEWS], probe=task.metrics[direction.VIEWS],
@@ -295,7 +371,7 @@ def check_scene(args, scene, cache, index, case, restored):
     now = time.perf_counter()
     info, candidates = replay(model, opt, scene, cache, train, scales, settings, index, seed,
                               plan['render_stability']['render_parameter_grad_limit'],
-                              args.supervision_views, args.ratios)
+                              args.supervision_views, args.ratios, compare_groups=args.compare_groups)
     info.update(case=case, step=meta['step'], scene=scene.name, seed=seed, cameras=names, trials=[])
     print(scene.name, case, 'replay', round(time.perf_counter()-now, 2), 'cos', info['cosines'], flush=True)
     layout = training.layout_for(scene, 1, seed, layers=model.layer_config.layer_count)
@@ -319,6 +395,7 @@ def check_scene(args, scene, cache, index, case, restored):
                     raise ValueError('缓存与完整收发路径的零附加项结果不一致')
             rows.append(row)
             print(scene.name, case, i, row['supervision_views'], row['ratio'],
+                  *([f"groups={row['view_groups']}"] if args.compare_groups else []),
                   'step%', round(100*row['relative_change'], 4),
                   'proj%', round(100*(row['projected']/rows[0]['projected']-1), 6),
                   'source/photo', *(round(row[k]-rows[0][k], 8) for k in ('source_psnr', 'photo_psnr')),
@@ -350,6 +427,10 @@ def run(args):
     if len(args.supervision_views) > 1:
         protocol.update(supervision_views=list(args.supervision_views),
                         training_noise='shared from original four-view probe, nested camera order and RGB signs')
+    if args.compare_groups:
+        protocol.update(view_group_size=direction.VIEWS,
+                        comparison='one pooled projection vs mean of group losses before gradient calibration',
+                        training_noise='dedicated AWGN generator, shared across probes, disjoint from RGB signs')
     file = args.out/'plan.json'
     if file.exists() and json.loads(file.read_text()) != protocol:
         raise ValueError('回放配置与已有计划不一致')
@@ -399,6 +480,8 @@ if __name__ == '__main__':
     parser.add_argument('--supervision-views', type=int, nargs='+', default=[direction.VIEWS],
                         help='嵌套的训练监督相机数，以原来的 4 视角为首项')
     parser.add_argument('--ratios', type=float, nargs='+', default=RATIOS, help='梯度范数比，零为对照')
+    parser.add_argument('--compare-groups', action='store_true',
+                        help='额外按每四个训练视角计算方向损失，并在校准梯度前平均')
     parser.add_argument('--seed', type=int, default=73451)
     args = parser.parse_args()
     if min(args.groups, args.views, args.trials) < 1:

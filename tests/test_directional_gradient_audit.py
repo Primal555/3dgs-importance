@@ -1,4 +1,5 @@
 import copy
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +8,7 @@ import torch
 from gaussian_jscc import directional_gradient_audit as audit
 from gaussian_jscc.attribute_context_layout import masked_batch
 from gaussian_jscc.directional_gradient_audit import RATIOS, branches, cadence
+from gaussian_jscc.progressive_attribute_channel import configure_stage
 from test_directional_protection import content, pair, perturb, protected
 
 
@@ -114,6 +116,49 @@ def test_nested_probes_keep_original_four_view_noise(protected, monkeypatch):
     for n, probe in obj.probes.items():
         assert probe.cameras == obj.probes[32].cameras[:n]
         assert torch.equal(probe.rng.get_state(), original.rng.get_state())
+
+
+def test_grouped_view_losses_match_mean_before_calibration(protected, monkeypatch):
+    model, _, f, layout = protected
+    opt = configure_stage(model, 1, 1.e-4)
+    model.eval()
+    q = layout.clamp_max(1)
+    data = masked_batch(model, f, q)
+    pred, _, wire = model.forward_cached(f, data[..., 59:], q, 10.)
+    raw = pred[q > 0]
+    cameras = [SimpleNamespace(image_name=i) for i in range(32)]
+    task = SimpleNamespace(backward_scene=lambda points: 1.)
+    obj = audit.PairedProbes(audit.direction.DirectionalUpdate, [4, 16, 32], task, model, 1,
+                             None, cameras, 10., 313, dict(weight=0.), compare_groups=True)
+
+    def signs(points, views, scene, count, rng):
+        samples = [torch.randn(points.shape, generator=rng)*(camera.image_name+1) for camera in views]
+        return torch.stack(samples).sum(0, keepdim=True)/math.sqrt(len(samples))
+
+    monkeypatch.setattr(audit, 'pixel_probes', signs)
+    obj.backward_scene(raw.detach())
+    noise = obj.parts[0].rng.get_state()
+    assert not torch.equal(noise, torch.Generator().manual_seed(313).get_state())
+    assert all(torch.equal(p.rng.get_state(), noise) for p in obj.active)
+    obj.observe(raw, q, wire)
+    raw.square().mean().backward()
+    main = audit.flatten(p.grad for p in model.protection[0].parameters())
+    obj.finish()
+    assert torch.equal(main, audit.flatten(p.grad for p in model.protection[0].parameters()))
+    for n in (16, 32):
+        parts = obj.parts[:n//4]
+        key = f'grouped_{n}'
+        grouped = obj.probes[key]
+        assert grouped.cameras == obj.probes[n].cameras
+        expected = sum(p.probe for p in parts)/math.sqrt(len(parts))
+        torch.testing.assert_close(obj.probes[n].probe, expected, atol=1e-5, rtol=1e-5)
+        assert obj.metrics[key]['loss'] == pytest.approx(sum(float(p.sums[0]) for p in parts)/len(parts)/len(raw))
+        torch.testing.assert_close(audit.flatten(grouped.grad),
+                                   sum(audit.flatten(p.grad) for p in parts)/len(parts))
+    _, grid = audit.branch_grid(model.protection[0], opt, {k: p.grad for k, p in obj.probes.items()},
+                                float('inf'), [0., 1.])
+    assert len(grid) == 6
+    assert all(row['measured'] == pytest.approx(1., abs=1.e-6) for row, _ in grid[1:])
 
 
 def test_replay_scene_stride_and_interleaved_awgn_schedule():
