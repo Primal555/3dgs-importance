@@ -103,13 +103,19 @@ def run(args):
     plan = dict(**shared, version='split_protection_v1', checkpoints=hashes, chunk=args.chunk,
                 cost=old['cost'], scope=old['scope'], task=args.task, archive=digest(args.archive/'plan.json'))
     names = list(specs[0].views)
-    if args.task in ('power', 'scan'):
+    if args.task in ('power', 'scan', 'spectrum'):
         from .spatial_protection import SCAN_PERCENT, calibration, power_check
         plan.update(calibration(scene, specs))
         names += plan['pilot_views']
-        if args.task == 'scan':
+        if args.task in ('scan', 'spectrum'):
             if args.power_reference is None or read(args.power_reference/'plan.json') != dict(plan, task='power'):
-                raise ValueError('扫描需要同一版收发器、布局、校准与验证配置的功率检查存档')
+                raise ValueError('需要同一版收发器、布局、校准与验证配置的功率检查存档')
+        if args.task == 'spectrum':
+            from .codeword_sensitivity import check, protocol
+            for key in ('ranking', 'protection', 'matched', 'direct'):
+                plan.pop(key)
+            plan.update(protocol(plan, digest(args.power_reference/'q1.json')))
+        if args.task == 'scan':
             plan.update(version='split_power_scan_v1', target_percent=list(SCAN_PERCENT),
                         ranking='source MSE noise derivative per energy, same top eighth for all targets',
                         protection='matched scaling, no recipient cap, donors retain >=75% per block',
@@ -119,7 +125,7 @@ def run(args):
     lookup, ref = scene.views(selected=names)
     views = [(lookup[k], ref.get(lookup[k], args.device), photo(lookup[k], args.device)) for k in specs[0].views]
     results = {}
-    for tier in (1, 2):
+    for tier in ((1,) if args.task == 'spectrum' else (1, 2)):
         old_state, state = [load(p/f'layer_{tier:02d}.pt') for p in (args.original, args.spatial)]
         a, b = old_state['plan'], state['plan']
         if (b['channel'] != dict(a['channel'], spatial_variant='split') or not _same_q1_inputs(a, b)
@@ -128,7 +134,7 @@ def run(args):
         attr = restore_context(state, records, args.device, through=tier)
         if args.task == 'propagation':
             original = restore_context(old_state, records, args.device, through=tier)
-        for mixed in (False, True):
+        for mixed in ((False,) if args.task == 'spectrum' else (False, True)):
             layout = f'q{tier}' + ('_mixed' if mixed else '')
             q = validation_layout(scene, tier, mixed, base['settings']['seed'],
                                   blocks_per_batch=record['blocks_per_batch'])
@@ -159,15 +165,19 @@ def run(args):
                             raise ValueError('两版选点数不同')
                 else:
                     reference = None
-                    if args.task == 'scan':
+                    if args.task in ('scan', 'spectrum'):
                         reference = read(args.power_reference/f'{layout}.json')
                         if (any(reference[k] != v for k, v in meta.items())
                                 or reference['references'] != ['source', 'photo']
                                 or reference['noise_power'] != float(rx.power)):
                             raise ValueError('扫描的档位、传输成本、渲染参照或噪声功率与历史结果不同')
-                    pilots = [(lookup[k], ref.get(lookup[k], args.device)) for k in plan['pilot_views']]
-                    row = power_check(attr, tx, first, rx, scene, specs, views, args.chunk, plan, pilots,
-                                      reference=reference)
+                    if args.task == 'spectrum':
+                        row = check(attr, tx, rx, scene, views, args.chunk, plan,
+                                    [lookup[k] for k in plan['pilot_views']], reference, args.out)
+                    else:
+                        pilots = [(lookup[k], ref.get(lookup[k], args.device)) for k in plan['pilot_views']]
+                        row = power_check(attr, tx, first, rx, scene, specs, views, args.chunk, plan, pilots,
+                                          reference=reference)
                 write(path, dict(**meta, **row, noise_power=float(rx.power)))
                 del tx, first, rx
             else:
@@ -189,7 +199,7 @@ if __name__ == '__main__':
     for key in ('attribute', 'snapshot', 'gain-checkpoint', 'center-run', 'spatial', 'original', 'archive'):
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--scene', choices=NAMES, required=True)
-    parser.add_argument('--task', choices=('propagation', 'power', 'scan'), required=True)
+    parser.add_argument('--task', choices=('propagation', 'power', 'scan', 'spectrum'), required=True)
     parser.add_argument('--power-reference', type=Path, help='同场景原 3%% 功率验证的目录')
     parser.add_argument('--batch', type=int, default=96)
     parser.add_argument('--chunk', type=int, default=24)
