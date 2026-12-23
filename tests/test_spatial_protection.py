@@ -9,7 +9,7 @@ from gaussian_jscc.data import to_raw
 from gaussian_jscc.position_delivery import delivered_positions
 from gaussian_jscc.progressive_attribute_channel import LayeredAttributeCodec
 from gaussian_jscc.spatial_noise_paths import Receiver
-from gaussian_jscc.spatial_protection import allocate, calibration, observation
+from gaussian_jscc.spatial_protection import allocate, calibration, observation, scan_factors
 from test_spatial_content import activate, content
 from test_wire_prefix_repair import forward, pair
 
@@ -50,6 +50,37 @@ def test_physical_awgn_and_intact_q1():
     # 单位缩放走原样拷贝的快捷分支。
     expected = -2*(matched[..., 16:]*eps[..., 16:]/gain[:, None]).sum((0, 2))
     torch.testing.assert_close(grad[gain != 1], expected[gain != 1])
+
+
+def test_scan_uses_one_ranking_and_moves_requested_energy_per_block():
+    # 第一块中的首点仅占 1% 能量，旧版的接收上限会提前截断两档。
+    clean = torch.tensor([[1., 0.], [3., 0.], [9., 3.], [0., 0.], [2., 1.], [1., 2.]])
+    value = torch.tensor([2., 1., 4., 10., -1., 2.])
+    gains, audit = scan_factors(clean, [4, 2], value)
+    assert audit['points'] == 2 and audit['eligible'] == 5
+    assert set(gains) == {'render_5_matched', 'render_12_matched'}
+    for pct in (5, 12):
+        key = f'render_{pct}_matched'
+        g = gains[key]
+        assert (g > 1).tolist() == [True, False, False, False, False, True]
+        assert g[3] == 1
+        assert audit[key]['actual_percent'] == pytest.approx(pct, abs=1.e-5)
+        assert audit[key]['over_double_blocks'] == 1
+        assert audit[key]['limited_blocks'] == 0
+        for sl in (slice(4), slice(4, 6)):
+            before = clean[sl].square().sum(1)
+            after = (g[sl, None]*clean[sl]).square().sum(1)
+            torch.testing.assert_close(before.sum(), after.sum())
+            torch.testing.assert_close((after-before).clamp_min(0).sum(), before.sum()*pct/100)
+
+
+def test_scan_respects_donor_floor_and_leaves_singletons_untouched():
+    clean = torch.tensor([[3.], [1.], [2.], [0.]])
+    gains, audit = scan_factors(clean, [2, 1, 1], torch.tensor([10., 0., 1., 1.]))
+    for key, g in gains.items():
+        torch.testing.assert_close(g.square(), torch.tensor([1+0.25/9, .75, 1., 1.]))
+        assert audit[key]['limited_blocks'] == 2
+        assert audit[key]['actual_percent'] == pytest.approx(100*.25/14, abs=1.e-5)
 
 
 @pytest.mark.parametrize('tier', [1, 2])

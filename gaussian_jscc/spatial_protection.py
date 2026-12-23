@@ -3,7 +3,7 @@ import numpy as np
 import torch
 
 from .data import Geometry, to_raw
-from .online_geometry_scene import decoded_scene, receiver_batches
+from .online_geometry_scene import BLOCK, decoded_scene, receiver_batches
 from .online_geometry_training import render
 from .semantic_attribute_codec import reuse_decoder_geometry
 from .spatial_noise_paths import Receiver, pack, raw
@@ -23,17 +23,21 @@ def calibration(scene, specs):
                 direct='frozen receiver sees modified code plus same AWGN without any power factors')
 
 
+def top_eighth(live, score):
+    k = (live.sum(1, keepdim=True)+7)//8
+    order = score.masked_fill(~live, -torch.inf).argsort(1, descending=True)
+    return torch.zeros_like(live).scatter_(1, order, torch.arange(live.size(1), device=live.device)[None] < k)
+
+
 def allocate(energy, eligible, scores):
     """所有排序每块转移相同的能量。零功率点、无供受配对的块维持原状。"""
     live = eligible & (energy > 0)
     e = energy.double().masked_fill(~live, 0)
     total = e.sum(1, keepdim=True)
-    k = (live.sum(1, keepdim=True)+7)//8
     selected, budgets = {}, {}
     move = .03*total
     for key, score in scores.items():
-        order = score.masked_fill(~live, -torch.inf).argsort(1, descending=True)
-        mask = torch.zeros_like(live).scatter_(1, order, torch.arange(e.size(1), device=e.device)[None] < k)
+        mask = top_eighth(live, score)
         high, low = (e*mask).sum(1, keepdim=True), (e*~mask).sum(1, keepdim=True)
         move = torch.minimum(move, torch.minimum(high, .25*low))
         selected[key] = mask
@@ -44,6 +48,50 @@ def allocate(energy, eligible, scores):
         ratio = torch.where(selected[key], up, -down).masked_fill(~live, 0)
         gains[key] = (1 + ratio).sqrt().to(energy.dtype)
     return gains, selected, move
+
+
+SCAN_PERCENT = (5, 12)
+
+
+def scan_factors(clean, counts, value):
+    """共用一次排序。各块独立转移指定比例，供能点保留至少 75% 的原功率。"""
+    slots = torch.arange(BLOCK, device=clean.device)
+    live = slots[None] < torch.as_tensor(counts, device=clean.device)[:, None]
+    energy = clean.square().sum(1)
+    score = pack((value/energy.clamp_min(1.e-12))[:, None], live).squeeze(-1)
+    # 选点沿用原版的 float32 计算，实际 I/Q 能量用双精度核算。
+    e = pack(clean.double().square().sum(1, keepdim=True), live).squeeze(-1)
+    valid = e > 0
+    mask = top_eighth(valid, score)
+    high = (e*mask).sum(1, keepdim=True)
+    low = (e*~mask).sum(1, keepdim=True)
+    total = high+low
+    if not torch.isfinite(value).all() or not torch.isfinite(total).all() or not total.sum() > 0:
+        raise ValueError('校准分数或发送能量异常')
+    grants = {}
+    audit = dict(points=int(mask.sum()), eligible=int(valid.sum()), blocks=int((total > 0).sum()))
+    for pct in SCAN_PERCENT:
+        name = f'render_{pct}_matched'
+        requested = total*(pct/100)
+        # 旧版 2 倍限制会让低能量接收组提前饱和。记录超限情况，检查实际转移量。
+        move = torch.minimum(requested, .25*low).masked_fill(high == 0, 0)
+        up = move/high.clamp_min(1.e-30)
+        down = move/low.clamp_min(1.e-30)
+        ratio = torch.where(mask, up, -down).masked_fill(~valid, 0)
+        g = (1 + ratio).sqrt().to(clean.dtype)[live]
+        after = pack((g[:, None]*clean).double().square().sum(1, keepdim=True), live).squeeze(-1)
+        difference = after-e
+        received = (difference*mask).sum(1, keepdim=True)
+        error = torch.maximum(difference.sum(1, keepdim=True).abs(), (received-move).abs())
+        peak = (error/total.clamp_min(1.e-30)).max()
+        if not torch.isfinite(peak) or peak > 1.e-6:
+            raise ValueError('逐块总能量或保护点能量增量与计划不符')
+        grants[name] = g
+        audit[name] = dict(target_percent=pct, actual_percent=float(100*received.sum()/total.sum()),
+                           peak_relative_error=float(peak), limited_blocks=int((move < requested).sum()),
+                           over_double_blocks=int((move > high).sum()), max_power_ratio=float(1+up.max()),
+                           min_power_ratio=float(1-down.max()))
+    return grants, audit
 
 
 def observation(observed, clean, gain, start, *, matched):
@@ -133,18 +181,26 @@ def render_errors(points, scene, views):
 
 
 @torch.no_grad()
-def power_check(attr, tx, first, rx, scene, specs, views, chunk, plan, pilots):
+def power_check(attr, tx, first, rx, scene, specs, views, chunk, plan, pilots, *, reference=None):
     geom = Geometry(rx.frame[:3], rx.frame[3:], 16)
     attr.set_scene_geometry(geom)
     start = attr.prefix_widths[int(first.tiers.max())-1]
     value = marginal(attr, tx, first, rx, geom, scene, plan, pilots, chunk, start)
-    gains, audit = factors(attr, tx, first, rx, chunk, plan, value, start)
+    errors = {}
+    if reference is None:
+        gains, audit = factors(attr, tx, first, rx, chunk, plan, value, start)
+        modes = [('natural', None, False)]
+        modes.extend((key + suffix, gain, matched) for suffix, matched in [('_matched', True), ('_direct', False)]
+                     for key, gain in gains.items())
+    else:
+        gains, audit = scan_factors(tx.clean.received[:, start:], first.counts, value)
+        if any(audit[k] != reference['audit'][k] for k in ('points', 'eligible')):
+            raise ValueError('受保护点数或有效点数与历史布局不同')
+        modes = [(key, g, True) for key, g in gains.items()]
+        errors = {k: reference['mse_view_trial_reference'][k] for k in ('natural', 'render_matched')}
     print(scene.name, 'allocation', audit, flush=True)
     observed = torch.stack([first.received]+[tx.draw(attr, s.draw).received for s in specs[1:]])
     trials = len(specs)
-    modes = [('natural', None, False)]
-    modes.extend((key + suffix, gain, matched) for suffix, matched in [('_matched', True), ('_direct', False)]
-                 for key, gain in gains.items())
     samples = {k: torch.empty(trials, len(value), scene.raw.size(-1), device='cpu') for k, _, _ in modes}
     for rows, _, live, _, scales, q, xyz in receiver_batches(first, rx, chunk, rx.unit):
         r = Receiver(attr, q, xyz, scales, float(rx.power), trials)
@@ -157,10 +213,13 @@ def power_check(attr, tx, first, rx, scene, specs, views, chunk, plan, pilots):
                 f = r.trace(z)['semantic']
                 samples[key][:, rows].copy_(raw(attr, geom, f, live, trials))
     del observed
-    errors, delta, psnr = {}, {}, {}
     for key, _, _ in modes:
-        e = render_errors(samples.pop(key).to(first.tiers.device), scene, views)
-        errors[key] = e.tolist()
+        errors[key] = render_errors(samples.pop(key).to(first.tiers.device), scene, views).tolist()
+    delta, psnr = {}, {}
+    for key, data in errors.items():
+        e = torch.tensor(data, dtype=torch.float64)
+        if e.shape != (len(views), trials, 2) or not torch.isfinite(e).all() or (e < 0).any():
+            raise ValueError('配对验证的视角、试次或 MSE 异常')
         dB = -10*e.clamp_min(1.e-12).log10()
         psnr[key] = dB.mean((0, 1)).tolist()
         if key == 'natural':
