@@ -73,9 +73,10 @@ class Receiver:
     def __init__(self, attr, q, xyz, scales, power, trials):
         check_endpoint(attr)
         cfg = attr.layer_config
-        if (not cfg.spatial_content or cfg.spatial_variant not in ('base', 'own_skip', 'surface') or cfg.message_mode != 'scalar12'
+        if (not cfg.spatial_content or cfg.spatial_variant not in ('base', 'own_skip', 'surface', 'split')
+                or cfg.message_mode != 'scalar12'
                 or cfg.spatial_prefix or scales.size(1) not in (1, 2)):
-            raise ValueError('需要内部空间交互基线或直连、跨档重构的 q1 或 q2 存档')
+            raise ValueError('需要支持逐层回放的内部空间交互 q1 或 q2 存档')
         self.attr, self.trials = attr, trials
         self.sigma = math.sqrt(power*.5)
         self.q = q.repeat(trials, 1)
@@ -84,22 +85,27 @@ class Receiver:
         self.graph = neighborhood(attr.neighbor, self.xyz, self.q > 0)
         self.last = scales.size(1)
 
-    def attention_mass(self, clean):
-        """以干净属性码字固定选点，按 q1 首次内部交互的实际注意力列和选高关注点。"""
-        weights = self.attention_weights(clean)
+    def attention_mass(self, clean, tier=1):
+        """以干净码字固定选点，统计指定档第一次内部交互的注意力列和。"""
+        weights = self.attention_weights(clean, tier)
         return weights.new_zeros(self.q.shape).scatter_add_(1, self.graph.ids.flatten(1), weights.flatten(1))
 
-    def attention_weights(self, clean):
-        module = self.attr.decoders[0].exchange[0]
+    def attention_weights(self, clean, tier=1):
+        if not 1 <= tier <= self.last:
+            raise ValueError('指定的增量段未收到')
+        states = []
+        for i in range(1, tier):
+            states.append(self.advance(i, clean, states))
+        module = self.attr.decoders[tier-1].exchange[0]
         parts = {}
         with ExitStack() as stack:
             for name in ('query', 'key'):
                 watch(stack, getattr(module, name), parts, name)
-            self.advance(1, clean, [])
+            self.advance(tier, clean, states)
         query = parts['query']
         scores = (query[:, :, None]*gather(parts['key'], self.graph.ids)).sum(-1)/math.sqrt(query.size(-1))
         scores = scores + module.geometry_bias(self.graph)
-        valid = self.graph.valid & (self.q > 0)[..., None]
+        valid = self.graph.valid & (self.q >= tier)[..., None]
         return scores.masked_fill(~valid, torch.finfo(scores.dtype).min).softmax(-1)*valid
 
     def wire(self, z):
