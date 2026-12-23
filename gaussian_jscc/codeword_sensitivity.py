@@ -147,7 +147,7 @@ def scores(errors):
 
 
 @torch.no_grad()
-def check(attr, tx, rx, scene, views, chunk, plan, pilots, reference, out):
+def fit_directions(attr, tx, rx, scene, chunk, plan, pilots):
     clean = tx.clean.received
     if clean.shape != (len(tx.ids), WIDTH) or attr.training or any(p.requires_grad for p in attr.parameters()):
         raise ValueError('需要冻结的全 q1 双分支模型')
@@ -159,8 +159,15 @@ def check(attr, tx, rx, scene, views, chunk, plan, pilots, reference, out):
     visible = fit.diagonal(dim1=-2, dim2=-1).sum(-1) > 0
     frames['local'][~visible] = frames['random'][~visible]
     training = spectrum(fit, frames)
-    del fit
     print(scene.name, 'fit local', training['local']['weighted'], flush=True)
+    return frames, training, visible
+
+
+@torch.no_grad()
+def check(attr, tx, rx, scene, views, chunk, plan, pilots, reference, out):
+    clean = tx.clean.received
+    seed = plan['selection_seed']
+    frames, training, visible = fit_directions(attr, tx, rx, scene, chunk, plan, pilots)
     val = estimate(attr, tx, rx, scene, [cam for cam, _, _ in views], plan['attribute_draws'],
                    plan['validation_probes_per_draw'], chunk, seed+3, 'validation')
     validation = spectrum(val, frames)
