@@ -63,7 +63,8 @@ def cadence(plan):
                     distinct_views={k: len(v) for k, v in used.items()})
 
     return dict(awgn=len(noisy), pool={s: len(v) for s, v in names.items()},
-                original=summary(settings['stride_per_scene'], True),
+                original=(summary(settings['stride_global_awgn'], False) if 'stride_global_awgn' in settings
+                          else summary(settings['stride_per_scene'], True)),
                 global_stride={str(n): summary(n, False) for n in (8, 4, 2, 1)})
 
 

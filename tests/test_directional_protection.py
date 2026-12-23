@@ -239,6 +239,62 @@ def test_q1_render_grouping_preserves_noise_masks_replay_and_gradients(protected
         torch.testing.assert_close(actual, ref, rtol=2.e-5, atol=2.e-6)
 
 
+def test_dynamic_direction_remeasures_each_update():
+    calibration = dict(target_ratio=1.)
+    weights = []
+    for magnitude in (1., 1.e-3, 10.):
+        task = object.__new__(supervision.DirectionalUpdate)
+        p = torch.nn.Parameter(torch.zeros(2))
+        p.grad = torch.tensor([3., 4.])*magnitude
+        main = p.grad.clone()
+        task.params, task.grad = [p], [torch.tensor([4., -3.])]
+        task.calibration, task.offset = calibration, 2
+        task.probe, task.sums, task.cameras = torch.ones(2), torch.ones(7), []
+        stats = task.finish()
+        assert stats['gradient_ratio'] == pytest.approx(1.)
+        assert stats['gradient_cosine'] == pytest.approx(0., abs=1.e-6)
+        assert torch.allclose((p.grad-main).norm(), main.norm())
+        weights.append(stats['weight'])
+    assert weights == pytest.approx([2., .002, 20.])
+    assert calibration == dict(target_ratio=1.)
+
+
+def test_dynamic_direction_global_schedule_and_bootstrap():
+    opts = ('--out unused --dry-run --three-tier-scratch --attribute-context --wire-repair '
+            '--stable-context-render --train-scenes truck playroom bonsai --bootstrap-steps 12000 '
+            '--bootstrap-finite-steps 2400 --render-steps 750 --render-finite-steps 150 '
+            '--spatial-content --spatial-variant split --directional-protection --through-tier 1').split()
+    def make(extra):
+        plan = entry.prepare(entry.parser().parse_args(opts+extra))[-1]
+        plan['selected_scenes'] = [dict(role='train') for _ in range(3)]
+        return plan
+    old = make([])
+    dynamic = ['--dynamic-direction-from', 'bootstrap.pt', '--q1-render-groups', '8']
+    plan = make(dynamic)
+    config = plan['directional_protection']
+    assert config['uniform_updates'] == 375 and config['mixed_updates'] == 93
+    assert config['views_per_probe'] == 4 and config['gradient_ratio'] == 1.
+    assert config['stride_global_awgn'] == 2 and 'stride_per_scene' not in config
+    visits = entry.context_visits(250, 50)
+    selected = supervision.selected_steps(visits, 3, dynamic=True)
+    noisy = [i+1 for i in range(1122) if not visits[i//3][0]]
+    assert sorted(selected) == noisy[::2]
+    assert [sum((k-1)%3 == j for k in selected) for j in range(3)] == [156]*3
+    progress = dict(phase_index=0, step=14400, phase_step=14400)
+    parent = dict(plan=old, family=old['version'], optimizer={}, progress=progress)
+    entry.check_direction_bootstrap(parent, plan)
+    entry.check_direction_bootstrap(dict(parent, progress=dict(progress, step=18000, phase_step=18000)), plan)
+    with pytest.raises(ValueError):
+        make(dynamic+['--block-directional-power'])
+    with pytest.raises(ValueError):
+        entry.check_direction_bootstrap(dict(parent, progress=dict(phase_index=1, step=18001, phase_step=1)), plan)
+    with pytest.raises(ValueError):
+        entry.check_direction_bootstrap(dict(parent, plan=make(['--snr', '5'])), plan)
+    with pytest.raises(ValueError):
+        entry.resume_plan(old, plan)
+    assert entry.resume_plan(plan, plan) == plan
+
+
 def test_directional_schedule_and_comparison(monkeypatch):
     cli = ('--out unused --dry-run --three-tier-scratch --attribute-context --wire-repair '
            '--stable-context-render --train-scenes truck playroom bonsai --bootstrap-steps 12000 '
@@ -257,6 +313,8 @@ def test_directional_schedule_and_comparison(monkeypatch):
     sched = p['directional_protection']
     assert sched['uniform_updates'] + sched['mixed_updates'] == 117 and sched['mixed_updates'] > 0
     assert paired.channel_pair(base, new, {}, 'cpu') == dict(baseline=1, spatial=1)
+    adaptive = make(['--directional-protection', '--through-tier', '1', '--dynamic-direction-from', 'bootstrap.pt'])
+    assert paired.channel_pair(base, adaptive, {}, 'cpu') == dict(baseline=1, spatial=1)
     with pytest.raises(ValueError):
         make(['--block-directional-power'])
     block = make(['--directional-protection', '--block-directional-power', '--through-tier', '1',

@@ -92,6 +92,8 @@ def parser():
                    help='noise 显式噪声估计，split 分开自身与邻居，own_skip 限制直连，surface 加入切平面偏置')
     p.add_argument('--directional-protection', action='store_true',
                    help='双分支收发器逐段等能量保护，在带噪渲染更新时抽取方向监督')
+    p.add_argument('--dynamic-direction-from', metavar='Q1_BOOTSTRAP',
+                   help='继承逐点等能量 q1 预训练存档，每两次带噪渲染动态校准一次方向梯度')
     p.add_argument('--block-directional-power', action='store_true',
                    help='可逆方向保护在同一原始块、同一增量段内跨高斯调配能量')
     p.add_argument('--q1-render-groups', type=int, default=1,
@@ -179,6 +181,9 @@ def validate_settings(args):
         raise ValueError('渲染合批需要单独训练方向保护 q1，且合批数必须为正')
     if args.block_directional_power and not args.directional_protection:
         raise ValueError('块内调配需要 --directional-protection')
+    if args.dynamic_direction_from and (not args.directional_protection or args.block_directional_power
+            or args.through_tier != 1 or args.views_per_step < 4):
+        raise ValueError('动态方向监督需要逐点等能量 q1 和至少四个训练视角')
     if args.directional_protection and (args.spatial_variant != 'split' or not args.stable_context_render
             or not args.render_finite_steps or not args.bootstrap_finite_steps):
         raise ValueError('方向保护需要双分支内部交互、稳定渲染和两阶段有限符号轮换')
@@ -313,7 +318,7 @@ def prepare(args):
                                'message_mode', 'spatial_variant', 'memory_fraction', 'noise_render_feedback',
                                'wire_recalibrate_from', 'low_modulation_from', 'surface_consistency',
                                'render_contrast', 'contrast_reference', 'directional_protection', 'block_directional_power',
-                               'q1_render_groups')},
+                               'q1_render_groups', 'dynamic_direction_from')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -461,7 +466,11 @@ def prepare(args):
         from .directional_supervision import OBJECTIVE, WIRE_TARGET, protocol
         count = len(args.train_scenes)
         visits = context_visits(args.render_steps//count, args.render_finite_steps//count)
-        plan['directional_protection'] = protocol(visits, count, block_power=args.block_directional_power)
+        plan['directional_protection'] = protocol(visits, count, block_power=args.block_directional_power,
+                                                  dynamic=bool(args.dynamic_direction_from))
+        if args.dynamic_direction_from:
+            plan['initialization'] = dict(direction_bootstrap=str(Path(args.dynamic_direction_from).resolve()),
+                                          parent=plan['initialization'])
         if args.q1_render_groups > 1:
             plan['q1_render_groups'] = args.q1_render_groups
         plan['wire_repair']['auxiliary'] = WIRE_TARGET
@@ -532,7 +541,7 @@ def prepare(args):
     old_plan = out/'plan.json'
     fork = (args.q2_sender_layout_from or args.cooperative_from or args.repaired_prefix_from
             or args.separate_repairs_from or args.spatial_prefix_from or args.wire_recalibrate_from
-            or args.low_modulation_from)
+            or args.low_modulation_from or args.dynamic_direction_from)
     source_plan = Path(fork).resolve().parent.parent/'plan.json' if fork else None
     if (args.resume and old_plan.is_file()) or source_plan is not None:
         inherited_plan = old_plan if args.resume else source_plan
@@ -1164,6 +1173,23 @@ def resume_plan(archived, requested):
     return archived
 
 
+def check_direction_bootstrap(saved, plan):
+    """预训练的模型、优化器、随机数和视角轮换都沿用原组，只有渲染监督改变。"""
+    from .directional_supervision import protocol
+    expected = dict(plan, initialization=plan['initialization']['parent'])
+    bootstrap, render = plan['schedule']
+    scenes = len([s for s in plan['selected_scenes'] if s['role'] == 'train'])
+    visits = context_visits(render['uniform_awgn_steps']//scenes, render['uniform_finite_steps']//scenes)
+    expected['directional_protection'] = protocol(visits, scenes)
+    resume_plan(saved['plan'], expected)
+    progress = saved['progress']
+    if (saved['family'] != plan['version'] or saved['optimizer'] is None
+            or bootstrap['phase'] != 'bootstrap' or bootstrap['stage'] != 1 or progress['phase_index'] != 0
+            or not 0 < progress['step'] == progress['phase_step'] <= bootstrap['steps']
+            or 'direction_calibration' in progress):
+        raise ValueError('动态方向监督必须从保留优化器的 q1 预训练存档开始')
+
+
 def run(args, max_updates, semantic, source, plan):
     out = Path(args.out).resolve()
     if out.exists() and not args.resume:
@@ -1216,6 +1242,12 @@ def run(args, max_updates, semantic, source, plan):
         if log.exists():
             lines = [line for line in log.read_text().splitlines() if json.loads(line)['step'] <= progress['step']]
             log.write_text(''.join(line+'\n' for line in lines), encoding='utf8')
+    elif args.dynamic_direction_from:
+        saved = torch.load(plan['initialization']['direction_bootstrap'], map_location='cpu', weights_only=True)
+        check_direction_bootstrap(saved, plan)
+        model.load_state_dict(saved['state'])
+        progress = saved['progress']
+        json_write(out/'wire_calibration.json', progress['wire_calibration'])
     elif args.cooperative_from:
         saved = fork_cooperation(model, args.cooperative_from, plan)
         progress = saved['progress']
@@ -1344,11 +1376,14 @@ def run(args, max_updates, semantic, source, plan):
         visits = (context_visits(phase['uniform_awgn_steps']//len(train_scenes),
                                  phase['uniform_finite_steps']//len(train_scenes)) if args.attribute_context else None)
         feedback_visits = set()
-        direction_visits = set()
+        direction_steps = set()
         if args.directional_protection and phase['phase'] == 'render':
-            from .directional_supervision import selected_visits
-            direction_visits = selected_visits(visits)
-            direction_cal = progress.setdefault('direction_calibration', {}).setdefault(str(phase['stage']), {})
+            from .directional_supervision import selected_steps
+            direction_steps = selected_steps(visits, len(train_scenes), dynamic=bool(args.dynamic_direction_from))
+            if args.dynamic_direction_from:
+                direction_cal = dict(target_ratio=plan['directional_protection']['gradient_ratio'])
+            else:
+                direction_cal = progress.setdefault('direction_calibration', {}).setdefault(str(phase['stage']), {})
         contrast_visits = set()
         if contrast is not None:
             if phase['phase'] == 'render':
@@ -1413,6 +1448,8 @@ def run(args, max_updates, semantic, source, plan):
                 check_mixed = args.attribute_context and (step == phase['steps'] or early_layout)
                 validation(f'{label}_bootstrap_{step:05d}', current+(['mixed'] if check_mixed else []),
                            phase['stage'] if check_mixed else None)
+                if args.dynamic_direction_from and step == phase['steps']:
+                    checkpoint(label+'_bootstrap')
 
         due_validation(progress['phase_step'])
         for step in range(progress['phase_step']+1, phase['steps']+1):
@@ -1440,7 +1477,7 @@ def run(args, max_updates, semantic, source, plan):
                 loss, metrics = train_update(model, scene, caches[scene.name], task, visit, cameras, scales,
                                              args, index, global_step=progress['step']+1, shape_weight=shape_weight,
                                              noiseless=noiseless, mixed=mixed, feedback=visit in feedback_visits,
-                                             direction_calibration=direction_cal if visit in direction_visits else None,
+                                             direction_calibration=direction_cal if step in direction_steps else None,
                                              contrast=contrast if visit in contrast_visits else None)
                 if not torch.isfinite(loss):
                     raise RuntimeError(f'nonfinite training loss at layer {tier}')

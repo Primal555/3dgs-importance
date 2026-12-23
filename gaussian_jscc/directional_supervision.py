@@ -11,6 +11,8 @@ from .directional_protection import LOG_LIMIT, ROUNDS
 STRIDE = 8
 VIEWS = 4
 RATIO = .2
+GLOBAL_AWGN_STRIDE = 2
+DYNAMIC_RATIO = 1.
 OBJECTIVE = ' + calibrated directional error on selected AWGN render updates'
 WIRE_TARGET = 'detached normalized increment before protection, repair after inverse'
 
@@ -20,9 +22,22 @@ def selected_visits(visits):
     return set(noisy[::STRIDE])
 
 
-def protocol(visits, scenes, *, block_power=False):
-    selected = selected_visits(visits)
-    mixed = sum(visits[i-1][1] for i in selected)
+def selected_steps(visits, scenes, *, dynamic=False):
+    """按完整渲染轮换确定从 1 开始的步号，断点续训保持原来的奇偶顺序。"""
+    if dynamic:
+        noisy = [i*scenes+j+1 for i, (finite, _) in enumerate(visits) if not finite
+                 for j in range(scenes)]
+        return set(noisy[::GLOBAL_AWGN_STRIDE])
+    return {(i-1)*scenes+j+1 for i in selected_visits(visits) for j in range(scenes)}
+
+
+def protocol(visits, scenes, *, block_power=False, dynamic=False):
+    selected = selected_steps(visits, scenes, dynamic=dynamic)
+    mixed = sum(visits[(step-1)//scenes][1] for step in selected)
+    schedule = (dict(stride_global_awgn=GLOBAL_AWGN_STRIDE, gradient_ratio=DYNAMIC_RATIO,
+                     calibration='per selected update on protection parameters before gradient clipping')
+                if dynamic else dict(stride_per_scene=STRIDE, gradient_ratio=RATIO,
+                                     calibration='first selected render update per tier, fixed across scenes and resume'))
     return dict(version='directional_block_coupling_v1' if block_power else 'directional_coupling_v1',
                 rounds=ROUNDS, log_limit=LOG_LIMIT, hidden=[32, 32],
                 energy=('per original block and increment, each coupling preserves both half energies'
@@ -30,9 +45,7 @@ def protocol(visits, scenes, *, block_power=False):
                 receiver='tied inverse on received increment before wire repair, no extra symbols',
                 teacher='training RGB random projection through full decoder to pre-repair input',
                 noise='independent AWGN for directional error, detached clean code and teacher',
-                stride_per_scene=STRIDE, views_per_probe=VIEWS, gradient_ratio=RATIO,
-                uniform_updates=(len(selected)-mixed)*scenes, mixed_updates=mixed*scenes,
-                calibration='first selected render update per tier, fixed across scenes and resume')
+                views_per_probe=VIEWS, uniform_updates=len(selected)-mixed, mixed_updates=mixed, **schedule)
 
 
 class DirectionalUpdate:
@@ -109,20 +122,34 @@ class DirectionalUpdate:
         unit, plain, ideal, radial, trace, noise, error = self.sums.tolist()
         if not all(math.isfinite(x) for x in (unit, plain, ideal, radial, trace, noise, error)):
             raise FloatingPointError('非有限方向监督')
-        def norm(grads):
-            return float(torch.cat([g.flatten() for g in grads]).double().norm())
+        def vector(grads):
+            return torch.cat([g.flatten() for g in grads]).double()
 
-        main_norm = norm(p.grad for p in self.params if p.grad is not None)
-        unit_norm = norm(self.grad)/self.offset
+        main = vector(p.grad for p in self.params)
+        auxiliary = vector(self.grad)
+        main_norm = float(main.norm())
+        unit_norm = float(auxiliary.norm())/self.offset
         if not (main_norm > 0 and unit_norm > 0 and math.isfinite(main_norm+unit_norm)):
             raise FloatingPointError('保护参数的梯度无法校准')
-        if 'weight' not in self.calibration:
-            self.calibration.update(weight=RATIO*main_norm/unit_norm, main_norm=main_norm, unit_norm=unit_norm)
-        weight = self.calibration['weight']
+        target = self.calibration.get('target_ratio')
+        if target is not None:
+            weight = target*main_norm/unit_norm
+        else:
+            if 'weight' not in self.calibration:
+                self.calibration.update(weight=RATIO*main_norm/unit_norm, main_norm=main_norm, unit_norm=unit_norm)
+            weight = self.calibration['weight']
         for p, grad in zip(self.params, self.grad):
             p.grad.add_(grad, alpha=weight/self.offset)
+        ratio = weight*unit_norm/main_norm
+        diagnostics = {}
+        if target is not None:
+            # 直接测量写入 .grad 的增量，避免只记录由公式推导的目标值。
+            delta = vector(p.grad for p in self.params) - main
+            ratio, cosine = torch.stack((delta.norm()/main_norm,
+                                         torch.nn.functional.cosine_similarity(main, delta, dim=0, eps=1e-30))).tolist()
+            diagnostics = dict(target_ratio=target, gradient_cosine=cosine)
         return dict(weight=weight, loss=unit/self.offset, weighted_loss=weight*unit/self.offset,
-                    main_norm=main_norm, unit_norm=unit_norm, gradient_ratio=weight*unit_norm/main_norm,
+                    main_norm=main_norm, unit_norm=unit_norm, gradient_ratio=ratio, **diagnostics,
                     projected_noise_ratio=unit/plain if plain else None,
                     ideal_condition_ratio=ideal/plain if plain else None,
                     radial_sensitivity_share=radial/trace if trace else None,
