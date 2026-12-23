@@ -1,0 +1,304 @@
+"""q1 方向监督单步回放。保留存档与 Adam 历史，只在内存构造候选更新。"""
+import argparse
+import copy
+import hashlib
+import json
+import random
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+import torch
+
+from . import directional_supervision as direction
+from .attribute_context_layout import context_visits
+from .codeword_sensitivity import pixel_probes
+from .progressive_attribute_snr_check import endpoint_scene
+from .refinement_views import RefinementViewCycle
+from .rendering import render
+from .stable_raster import stable_rasterization
+from .wire_gradient_audit import flatten, restore, training
+
+
+RATIOS = (0., .05, .1, .2, .5)
+
+
+def cadence(plan):
+    """复现 q1 相机轮换。只模拟抽样，有限符号无噪声照常推进相机序列。"""
+    seed = plan['settings']['seed']
+    settings = plan['directional_protection']
+    names = {s['name']: plan['scene_records'][s['name']]['train_view_names']
+             for s in plan['selected_scenes'] if s['role'] == 'train'}
+    count = len(names)
+    phase_index = next(i for i, p in enumerate(plan['schedule']) if p['stage'] == 1 and p['phase'] == 'render')
+    step = sum(p['steps'] for p in plan['schedule'][:phase_index])
+    phase = plan['schedule'][phase_index]
+    visits = context_visits(phase['uniform_awgn_steps']//count, phase['uniform_finite_steps']//count)
+    cycles = {s: RefinementViewCycle(views, seed, s, phase_index) for s, views in names.items()}
+    if len(visits)*count != phase['steps']:
+        raise ValueError('q1 轮换与存档步数不符')
+    noisy = []
+    for finite, mixed in visits:
+        for scene, cycle in cycles.items():
+            step += 1
+            cameras = cycle.next(plan['settings']['views_per_step'])
+            if not finite:
+                rng = torch.Generator().manual_seed(2**33 + seed + 1000003*step)
+                order = torch.randperm(len(cameras), generator=rng)[:settings['views_per_probe']]
+                noisy.append((scene, [cameras[i] for i in order.tolist()], mixed))
+
+    def summary(stride, per_scene):
+        used = {s: set() for s in names}
+        hits, retained = [], 0
+        for i, (scene, cameras, mixed) in enumerate(noisy):
+            if (i//count if per_scene else i) % stride == 0:
+                hits.append(i)
+                retained += int(mixed)
+                used[scene].update(cameras)
+        gaps = [b-a-1 for a, b in zip(hits, [*hits[1:], len(noisy)])]
+        return dict(updates=len(hits), retention=retained, longest_gap=max(gaps),
+                    distinct_views={k: len(v) for k, v in used.items()})
+
+    return dict(awgn=len(noisy), pool={s: len(v) for s, v in names.items()},
+                original=summary(settings['stride_per_scene'], True),
+                global_stride={str(n): summary(n, False) for n in (8, 4, 2, 1)})
+
+
+@torch.no_grad()
+def branches(layer, optimizer, extra, limit, ratios=RATIOS):
+    """每个候选都从同一组参数、主梯度和 Adam 矩出发。返回只差保护层的模型。"""
+    trainable = [p for group in optimizer.param_groups for p in group['params']]
+    protected = list(layer.parameters())
+    ids = {id(p) for p in protected}
+    if not ids.issubset(map(id, trainable)) or ratios[0] != 0:
+        raise ValueError('需要包含保护层的优化器和零附加梯度对照')
+    main = flatten(p.grad for p in protected).double()
+    aux = flatten(extra).double()
+    a, b = main.norm(), aux.norm()
+    if not (a > 0 and b > 0 and torch.isfinite(a+b)):
+        raise ValueError('方向或主梯度异常')
+    before = flatten(protected).double()
+    initial = [p.clone() for p in trainable]
+    grads = [p.grad.clone() if p.grad is not None else None for p in trainable]
+    history = copy.deepcopy(optimizer.state_dict())
+    others = [p for p in trainable if id(p) not in ids]
+    results = []
+    for ratio in ratios:
+        for p, value, g in zip(trainable, initial, grads, strict=True):
+            p.copy_(value)
+            p.grad = None if g is None else g.clone()
+        optimizer.load_state_dict(copy.deepcopy(history))
+        for p, g in zip(protected, extra, strict=True):
+            p.grad.add_(g, alpha=float(ratio*a/b))
+        achieved = (flatten(p.grad for p in protected).double()-main).norm()/a
+        norm = torch.nn.utils.clip_grad_norm_(trainable, limit, error_if_nonfinite=True)
+        optimizer.step()
+        delta = flatten(protected).double()-before
+        if not ratio:
+            ref, other_values = delta, [p.clone() for p in others]
+        elif any(not torch.equal(p, v) for p, v in zip(others, other_values, strict=True)):
+            raise ValueError('全局裁剪或优化器改变了保护层以外的参数，无法单独归因')
+        row = dict(ratio=ratio, measured=float(achieved), grad_norm=float(norm),
+                   update_norm=float(delta.norm()), relative_change=float((delta-ref).norm()/ref.norm()),
+                   main_linear=float(delta @ main), direction_linear=float(delta @ aux))
+        results.append((row, copy.deepcopy(layer.state_dict())))
+    return float((main @ aux)/(a*b)), results
+
+
+def replay(model, opt, scene, cache, cameras, scales, settings, index, seed, limit):
+    saved = []
+    finish = direction.DirectionalUpdate.finish
+
+    def observe(task):
+        values = finish(task)
+        saved.append(task.grad)
+        return values
+
+    opt.zero_grad(set_to_none=True)
+    training.seed_all(seed)
+    # 仍走正式训练的重放、邻域掩码与独立噪声采样。暂时将附加项系数置零，分开取梯度。
+    with patch.object(direction.DirectionalUpdate, 'finish', observe):
+        _, metrics = training.train_update(
+            model, scene, cache, dict(stage=1, phase='render'), 42, cameras, scales, settings, index,
+            global_step=seed, direction_calibration={'weight': 0.})
+    cosine, candidates = branches(model.protection[0], opt, saved[0], limit)
+    opt.zero_grad(set_to_none=True)
+    model.eval()
+    return dict(cosine=cosine, probe=metrics['directional']), candidates
+
+
+def decode(model, scene, data, tiers, rng):
+    device = next(model.parameters()).device
+    data, q = data.to(device), tiers.to(device)
+    pred, _, wire = model.forward_cached(data[..., :59], data[..., 59:], q, 10., generator=rng)
+    raw = training.to_raw(pred[q > 0], scene.geometry, model)
+    return raw, q > 0, wire
+
+
+@torch.no_grad()
+def sensitivity(model, scene, batches, cameras, seed):
+    """以主损失更新后的同一解码器为基准，固定独立视角、探针和噪声下的局部导数。"""
+    device = next(model.parameters()).device
+    rng = torch.Generator(device=device).manual_seed(seed)
+    points = torch.cat([decode(model, scene, d, q, rng)[0] for d, q in batches])
+    probe = pixel_probes(points, cameras, scene, 1, rng)[0]
+    del points
+    rng.manual_seed(seed)
+    start, weights = 0, []
+    for d, q in batches:
+        with torch.enable_grad():
+            raw, active, wire = decode(model, scene, d, q, rng)
+            g, = torch.autograd.grad(raw, wire['canonical_received'], probe[start:start+len(raw)])
+        start += len(raw)
+        weights.append(g[active].detach())
+        del raw, wire, g
+    if start != len(probe):
+        raise ValueError('方向投影行数不一致')
+    return weights
+
+
+@torch.no_grad()
+def evaluate(model, scene, batches, cameras, weights, seed):
+    device = next(model.parameters()).device
+    rng = torch.Generator(device=device).manual_seed(seed)
+    points = []
+    values = torch.zeros(3, dtype=torch.float64, device=device)
+    for (d, q), g in zip(batches, weights, strict=True):
+        raw, active, wire = decode(model, scene, d, q, rng)
+        error = (wire['canonical_received']-wire['canonical'])[active].double()
+        noise = (wire['received']-wire['transmitted'])[active].double()
+        values[0] += (g*error).sum(-1).square().sum()
+        values[1] += (g*noise).sum(-1).square().sum()
+        values[2] += error.square().sum()
+        points.append(raw)
+    points = torch.cat(points)
+    views = []
+    for camera in cameras:
+        rgb = render(points, camera, scene.degree, scene.white_background).double()
+        row = {}
+        for label, target in [('source', scene.reference.get(camera, device)),
+                              ('photo', camera.original_image[:3].to(device))]:
+            mse = (rgb-target).square().mean()
+            row[label+'_mse'] = float(mse)
+            row[label+'_psnr'] = float(-10*mse.log10())
+        views.append(row)
+    projected, plain, energy = values.tolist()
+    return dict(seed=seed, projected=projected, plain=plain, energy=energy,
+                **{k: sum(v[k] for v in views)/len(views) for k in views[0]}, views=views)
+
+
+def check_scene(args, scene, cache, index, case, restored):
+    model, opt, plan, scales, meta = restored
+    seed = args.seed+10007*index
+    settings = argparse.Namespace(**plan['settings'], grouped_attribute_supervision=False,
+                                  local_response_weight=plan['local_response']['weight'],
+                                  stable_context_render=True, directional_protection=True,
+                                  block_directional_power=model.protection[0].block_power,
+                                  q1_render_groups=args.groups)
+    n = settings.views_per_step
+    order = random.Random(seed).sample(scene.cameras, n+direction.VIEWS+args.views)
+    train, probe, test = order[:n], order[n:n+direction.VIEWS], order[n+direction.VIEWS:]
+    names = [str(c.image_name) for c in order]
+    excluded = set(scene.record['validation_view_names']) | set(scene.record['test_view_names'])
+    if len(set(names)) != len(names) or excluded.intersection(names):
+        raise ValueError('训练、投影和独立评估视角应互斥，并且仅取自训练相机')
+    now = time.perf_counter()
+    info, candidates = replay(model, opt, scene, cache, train, scales, settings, index, seed,
+                              plan['render_stability']['render_parameter_grad_limit'])
+    info.update(case=case, step=meta['step'], scene=scene.name, seed=seed, cameras=names, trials=[])
+    print(scene.name, case, 'replay', round(time.perf_counter()-now, 2), 'cos', info['cosine'], flush=True)
+    layout = training.layout_for(scene, 1, seed, layers=model.layer_config.layer_count)
+    data, tiers, _ = training.group_q1_render(cache['batches'], layout, args.groups)
+    batches = list(zip(data, tiers, strict=True))
+    layer = model.protection[0]
+    layer.load_state_dict(candidates[0][1])
+    weights = sensitivity(model, scene, batches, probe, seed+10)
+    path = args.out/f'{scene.name}_{case}.json'
+    for i in range(args.trials):
+        rows = []
+        for j, (candidate, state) in enumerate(candidates):
+            layer.load_state_dict(state)
+            row = dict(candidate, **evaluate(model, scene, batches, test, weights, seed+20+i))
+            if not j and not i:
+                # 完整重复一次零附加项，量出同条件下的数值波动。
+                info['repeat'] = evaluate(model, scene, batches, test, weights, seed+20+i)
+            rows.append(row)
+            print(scene.name, case, i, row['ratio'], 'step%', round(100*row['relative_change'], 4),
+                  'proj%', round(100*(row['projected']/rows[0]['projected']-1), 6),
+                  'source/photo', *(round(row[k]-rows[0][k], 8) for k in ('source_psnr', 'photo_psnr')),
+                  'sec', round(time.perf_counter()-now, 1), flush=True)
+        info['trials'].append(rows)
+        training.json_write(path, info)
+    return path.name
+
+
+def run(args):
+    device = torch.device('cuda', 0)
+    torch.cuda.set_per_process_memory_fraction(.90)
+    torch.set_num_threads(4)
+    if any(args.out.resolve().is_relative_to(p.resolve().parent.parent) for p in args.checkpoint):
+        raise ValueError('回放目录应与训练目录分开')
+    args.out.mkdir(exist_ok=True, parents=True)
+    cases = [restore(p, device) for p in args.checkpoint]
+    base = cases[0][2]
+    for model, _, plan, scales, meta in cases:
+        if (meta['tier'] != 1 or model.protection is None or 'directional_protection' not in plan
+                or not training._same_q1_inputs(base, plan) or scales != cases[0][3]):
+            raise ValueError('需要相同输入和语义底座的 q1 方向保护渲染阶段存档')
+    specs = [s for s in base['selected_scenes'] if s['role'] == 'train']
+    protocol = dict(cases=[c[-1] for c in cases], seed=args.seed, scenes=[s['name'] for s in specs],
+                    ratios=list(RATIOS), trials=args.trials, groups=args.groups, snr=10,
+                    layout='uniform q1, XYZ16', train_views=base['settings']['views_per_step'],
+                    probe_views=direction.VIEWS, evaluation_views=args.views,
+                    samples='disjoint training views, independent AWGN, one Adam step per scene and arm')
+    file = args.out/'plan.json'
+    if file.exists() and json.loads(file.read_text()) != protocol:
+        raise ValueError('回放配置与已有计划不一致')
+    training.json_write(file, protocol)
+    host = training.ChannelHost(args.out, device=device, memory_fraction=.90)
+    completed = []
+    with stable_rasterization(base['render_stability']['bin_budget_bytes']):
+        for index, spec in enumerate(specs):
+            scene = None
+            for case, path in enumerate(args.checkpoint):
+                old = args.out/f"{spec['name']}_{case}.json"
+                if old.exists() and len(json.loads(old.read_text())['trials']) == args.trials:
+                    completed.append(old.name)
+                    continue
+                host.check_gpu(index)
+                model = cases[0][0]
+                if scene is None:
+                    print('Loading', spec['name'], flush=True)
+                    scene = endpoint_scene(spec, base, model, args.out, stream_images=True)
+                    if host.directory:
+                        scene.reference.max_cache_bytes = host.reference_limit
+                    cache = host.cached_scene(model, scene, base['semantic_slot'], True,
+                                              lambda: training.cache_scene(model, scene, local_response=True))
+                current = restore(path, device)
+                if current[-1]['sha256'] != cases[case][-1]['sha256']:
+                    raise ValueError('输入存档在回放期间发生改变')
+                completed.append(check_scene(args, scene, cache, index, case, current))
+                del current
+            if scene is not None:
+                host.release([scene])
+                del scene, cache
+    for p, case in zip(args.checkpoint, cases, strict=True):
+        if hashlib.sha256(p.read_bytes()).hexdigest() != case[-1]['sha256']:
+            raise ValueError('存档变化')
+    training.json_write(args.out/'complete.json', dict(files=completed, peak=torch.cuda.max_memory_allocated(),
+                                                       cadence=cadence(base)))
+    print('Complete', completed, flush=True)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--checkpoint', type=Path, nargs='+', required=True)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--groups', type=int, default=8)
+    parser.add_argument('--trials', type=int, default=2)
+    parser.add_argument('--views', type=int, default=12)
+    parser.add_argument('--seed', type=int, default=73451)
+    args = parser.parse_args()
+    if min(args.groups, args.views, args.trials) < 1:
+        parser.error('合批数、评估相机数和噪声次数应为正')
+    run(args)
