@@ -1152,13 +1152,26 @@ def main(args, max_updates=None):
     return run(args, max_updates, semantic, source, plan)
 
 
+def resume_plan(archived, requested):
+    """q1 整场合批数只控制并行度，存档身份仍沿用起始计划。"""
+    comparable = dict(requested)
+    if requested.get('directional_protection') and requested.get('trained_rates') == [0, 8]:
+        comparable.pop('q1_render_groups', None)
+        if 'q1_render_groups' in archived:
+            comparable['q1_render_groups'] = archived['q1_render_groups']
+    if comparable != archived:
+        raise ValueError('resume requires the same semantic checkpoint and experiment settings')
+    return archived
+
+
 def run(args, max_updates, semantic, source, plan):
     out = Path(args.out).resolve()
     if out.exists() and not args.resume:
         raise FileExistsError('use a new OUT or --resume')
-    if args.resume and (not (out/'plan.json').exists() or
-            json.loads((out/'plan.json').read_text(encoding='utf8')) != plan):
-        raise ValueError('resume requires the same semantic checkpoint and experiment settings')
+    if args.resume:
+        if not (out/'plan.json').exists():
+            raise ValueError('resume requires the same semantic checkpoint and experiment settings')
+        plan = resume_plan(json.loads((out/'plan.json').read_text(encoding='utf8')), plan)
     if args.resume and (out/'complete.json').exists():
         write_review(out); return json.loads((out/'complete.json').read_text(encoding='utf8'))
     if not Path(args.digital_python).is_file():
@@ -1262,6 +1275,10 @@ def run(args, max_updates, semantic, source, plan):
     print(f'Checking {check_layers} prefixes and received-file decoding on {device}', flush=True)
     execution_check = verify_execution(model, train_scenes[0], caches[train_scenes[0].name]['batches'],
                                        args, out, max_layer=check_layers)
+    if args.directional_protection and args.through_tier == 1:
+        execution_check.update(q1_render_groups=args.q1_render_groups, memory_fraction=args.memory_fraction,
+                               resumed_at=progress['step'])
+        print(f"q1 起始步 {progress['step']}，整场渲染每次合并 {args.q1_render_groups} 批", flush=True)
     if paired_power:
         execution_check['initial_channel_sha256'] = initial_channel_sha256
     json_write(out/'execution_check.json', execution_check)

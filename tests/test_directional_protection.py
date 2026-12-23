@@ -267,6 +267,16 @@ def test_directional_schedule_and_comparison(monkeypatch):
     for k in ('schedule', 'settings', 'wire_repair', 'bootstrap_objective', 'objective', 'total_updates'):
         assert other[k] == p[k]
     assert paired.channel_pair(base, block, {}, 'cpu') == dict(baseline=1, spatial=1)
+    for archived in (p, other):
+        faster = dict(archived, q1_render_groups=8)
+        assert entry.resume_plan(archived, faster) == archived
+        assert faster['q1_render_groups'] == 8
+        with pytest.raises(ValueError):
+            entry.resume_plan(archived, dict(faster, settings=dict(faster['settings'], snr=5.)))
+    with pytest.raises(ValueError):
+        entry.resume_plan(p, other)
+    with pytest.raises(ValueError):
+        entry.resume_plan(base['plan'], dict(base['plan'], q1_render_groups=8))
     other['directional_protection'] = sched
     with pytest.raises(ValueError):
         paired.channel_pair(base, block, {}, 'cpu')
