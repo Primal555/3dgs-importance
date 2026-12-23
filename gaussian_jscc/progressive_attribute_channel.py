@@ -59,9 +59,13 @@ class LayerConfig:
     spatial_variant: str = 'base'
     low_modulation: bool = False
     directional_protection: bool = False
+    block_directional_power: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
+        if type(self.block_directional_power) is not bool or (self.block_directional_power
+                                                            and not self.directional_protection):
+            raise ValueError('块内跨点功率调配需要启用可逆方向保护')
         if type(self.directional_protection) is not bool or (self.directional_protection and (
                 self.spatial_variant != 'split' or self.symbol_power != 'none' or self.q2_proxy_samples)):
             raise ValueError('方向保护使用双分支收发器和无噪声前缀预测')
@@ -148,6 +152,8 @@ class LayerConfig:
             del config['low_modulation']
         if not self.directional_protection:
             del config['directional_protection']
+        if not self.block_directional_power:
+            del config['block_directional_power']
         if not self.attribute_context:
             del config['attribute_context']
         if not self.q2_sender_final_tiers:
@@ -281,7 +287,8 @@ class LayeredAttributeCodec(nn.Module):
         self.protection = None
         if c.directional_protection:
             with torch.random.fork_rng(devices=[]):
-                self.protection = nn.ModuleList(DirectionalProtection(w) for w in self.segment_widths)
+                self.protection = nn.ModuleList(DirectionalProtection(w, block_power=c.block_directional_power)
+                                                for w in self.segment_widths)
         self.active_stage = None
         self.train_semantic = False
 
@@ -601,12 +608,13 @@ class LayeredAttributeCodec(nn.Module):
 
     def forward_cached(self, features, y, q, snr, *, noiseless=False, generator=None, neighbor=True,
                        condition_snr=None, first_block=0, q2_proxy=None, channel_noise=None,
-                       surface_batch=None):
+                       surface_batch=None, q1_chunks=None):
         condition = snr if condition_snr is None else condition_snr
         side = delivered_positions(features[..., :3], q, self.cfg)
         # 这里同一批次收发共享 XYZ16。独立收包（含坐标 JSCC）始终从实际收到的坐标重建图。
         shared = {}
-        if self.layer_config.message_mode == MODE or self.layer_config.spatial_variant == 'surface' or surface_batch is not None:
+        if (self.layer_config.message_mode == MODE or self.layer_config.spatial_variant == 'surface'
+                or surface_batch is not None or q1_chunks is not None):
             graph = neighborhood(self.neighbor, side, q > 0)
             shared['graph'] = graph
             if surface_batch is not None:
@@ -617,7 +625,19 @@ class LayeredAttributeCodec(nn.Module):
         details = {}
         z, scales = self.encode(y, q, condition, first_block=first_block, q2_proxy=q2_proxy, xyz=side,
                                 encoding_details=details, **shared)
-        if channel_noise is None:
+        if q1_chunks is not None and not noiseless:
+            if (self.active_stage != 1 or self.wire_repair is None or not self.wire_repair.training
+                    or self.wire_repair.mode != 'full' or z.size(-1) != self.prefix_widths[1]
+                    or generator is not None or channel_noise is not None):
+                raise ValueError('按原批次重放噪声和修复掩码需要 q1 独立训练')
+            # 合批只改变并行粒度。每个原批次依次抽 AWGN、邻居截断和跳过修复的掩码。
+            parts, masks = [], []
+            for part, layout in zip(z.split(q1_chunks), q.split(q1_chunks)):
+                parts.append(self.transmit(part, snr))
+                masks.append(self.wire_repair.training_masks(self, layout, 1, part.size(-1)))
+            received = torch.cat(parts)
+            details['q1_replay_masks'] = tuple(torch.cat(group) for group in zip(*masks))
+        elif channel_noise is None:
             received = self.transmit(z, snr, noiseless=noiseless, generator=generator)
         else:
             if (noiseless or generator is not None or channel_noise.shape[:-1] != q.shape

@@ -92,6 +92,10 @@ def parser():
                    help='noise 显式噪声估计，split 分开自身与邻居，own_skip 限制直连，surface 加入切平面偏置')
     p.add_argument('--directional-protection', action='store_true',
                    help='双分支收发器逐段等能量保护，在带噪渲染更新时抽取方向监督')
+    p.add_argument('--block-directional-power', action='store_true',
+                   help='可逆方向保护在同一原始块、同一增量段内跨高斯调配能量')
+    p.add_argument('--q1-render-groups', type=int, default=1,
+                   help='一次并行处理的原始批次数，仅用于方向保护 q1 整场渲染')
     p.add_argument('--surface-consistency', action='store_true',
                    help='只在训练时监督源高斯的切向覆盖和局部法向厚度')
     p.add_argument('--wire-recalibrate-from', metavar='Q1_CHECKPOINT',
@@ -170,6 +174,11 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if args.q1_render_groups < 1 or (args.q1_render_groups > 1 and (
+            not args.directional_protection or args.through_tier != 1)):
+        raise ValueError('渲染合批需要单独训练方向保护 q1，且合批数必须为正')
+    if args.block_directional_power and not args.directional_protection:
+        raise ValueError('块内调配需要 --directional-protection')
     if args.directional_protection and (args.spatial_variant != 'split' or not args.stable_context_render
             or not args.render_finite_steps or not args.bootstrap_finite_steps):
         raise ValueError('方向保护需要双分支内部交互、稳定渲染和两阶段有限符号轮换')
@@ -284,6 +293,7 @@ def prepare(args):
                       spatial_prefix=bool(args.spatial_prefix_from), spatial_content=args.spatial_content,
                       message_mode=args.message_mode, spatial_variant=args.spatial_variant,
                       directional_protection=args.directional_protection,
+                      block_directional_power=args.block_directional_power,
                       low_modulation=bool(args.low_modulation_from),
                       q2_sender_final_tiers=bool(args.q2_sender_layout_from),
                       cooperative_through=args.through_tier if args.cooperative_from else 0)
@@ -302,7 +312,8 @@ def prepare(args):
                                'separate_repairs_from', 'spatial_prefix_from', 'spatial_content',
                                'message_mode', 'spatial_variant', 'memory_fraction', 'noise_render_feedback',
                                'wire_recalibrate_from', 'low_modulation_from', 'surface_consistency',
-                               'render_contrast', 'contrast_reference', 'directional_protection')},
+                               'render_contrast', 'contrast_reference', 'directional_protection', 'block_directional_power',
+                               'q1_render_groups')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -450,7 +461,9 @@ def prepare(args):
         from .directional_supervision import OBJECTIVE, WIRE_TARGET, protocol
         count = len(args.train_scenes)
         visits = context_visits(args.render_steps//count, args.render_finite_steps//count)
-        plan['directional_protection'] = protocol(visits, count)
+        plan['directional_protection'] = protocol(visits, count, block_power=args.block_directional_power)
+        if args.q1_render_groups > 1:
+            plan['q1_render_groups'] = args.q1_render_groups
         plan['wire_repair']['auxiliary'] = WIRE_TARGET
         plan['objective'] += OBJECTIVE
     if three:
@@ -640,6 +653,13 @@ def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tie
     attrs, terms = attribute_objective(pred[active], f[active], scene.geometry, model, directions, scales)
     auxiliary = args.latent_weight*latent+args.attribute_weight*attrs
     terms = dict(terms, latent=latent, attributes=attrs, transmitted_power=wire['transmitted_power'])
+    if getattr(args, 'block_directional_power', False) and gradient_probe is not None and (
+            'block_transfer_fraction' not in gradient_probe and torch.is_grad_enabled()):
+        from .directional_protection import block_transfer
+        lo, hi = model.prefix_widths[model.active_stage-1:model.active_stage+1]
+        total, moved, error = block_transfer(wire['canonical'][..., lo:hi], wire['transmitted'][..., lo:hi])
+        gradient_probe.update(block_transfer_fraction=float(moved.sum()/total.sum().clamp_min(1.e-30)),
+                              block_energy_peak_relative_error=float(error.max()))
     if getattr(args, 'local_response_weight', 0.):
         target = data[..., latent_end:][active]
         response = clean_response_loss(model, scene, pred[active], target, response_centers, response_seed)
@@ -722,6 +742,23 @@ class RenderWireProbe:
                     wire_render_cosine=float(torch.dot(wire, render))/(w*image) if w and image else None)
 
 
+def group_q1_render(batches, layouts, groups):
+    """只拼接完整的块。记录各原批次的块数，保留最后一个短批及原始噪声顺序。"""
+    data, tiers, chunks = [], [], []
+    start = 0
+    while start < len(batches):
+        end = start+1
+        while (end < min(start+groups, len(batches))
+               and batches[end].shape[1:] == batches[start].shape[1:]):
+            end += 1
+        part = batches[start:end]
+        data.append(torch.cat(part) if len(part) > 1 else part[0])
+        tiers.append(torch.cat(layouts[start:end]) if len(part) > 1 else layouts[start])
+        chunks.append(tuple(map(len, part)))
+        start = end
+    return data, tiers, chunks
+
+
 def train_update(model, scene, cache, phase, visit, cameras, scales, args, index, *, global_step=None,
                  shape_weight=None, noiseless=False, mixed=False, feedback=False, contrast=None,
                  direction_calibration=None):
@@ -773,17 +810,21 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
     batches = cache['training_batches']
     if mixed:
         layouts = scene_layout(scene, layer, layout_seed)
-        batches = [masked_batch(model, data, q, local_response=bool(args.local_response_weight))
-                   for data, q in zip(batches, layouts)]
         counts = sum(torch.bincount(q[ids >= 0], minlength=4) for q, ids in zip(layouts, scene.group_ids))
         probe['tier_counts'] = counts.tolist()
     else:
         layouts = layout_for(scene, layout, layout_seed, layers=model.layer_config.layer_count)
+    contexts = None
+    groups = getattr(args, 'q1_render_groups', 1)
+    if groups > 1:
+        batches, layouts, contexts = group_q1_render(batches, layouts, groups)
+    if mixed:
+        batches = [masked_batch(model, data, q, local_response=bool(args.local_response_weight))
+                   for data, q in zip(batches, layouts)]
     objective = PerceptualImageObjective('mse_ssim', args.ssim_weight, device)
     task = PerceptualMultiViewRenderTask(cameras, scene.reference, scene.degree, scene.white_background, objective)
     if shape_weight is not None:
         task = ShapeRenderTask(task, cache['shape_teacher'], shape_weight)
-    contexts = None
     render_probe = RenderWireProbe(model, layer) if recalibrate and measure else None
     if direction_calibration is not None:
         from .directional_supervision import DirectionalUpdate
@@ -792,11 +833,13 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         task = DirectionalUpdate(task, model, layer, scene, cameras, args.snr,
                                  2**33 + args.seed + 1000003*global_step, direction_calibration)
 
-        def forward(data, q):
-            obs = model.forward_cached(data[..., :59], data[..., 59:59+model.cfg.latent_dim], q, args.snr)
+    if direction_calibration is not None or groups > 1:
+        def forward(data, q, chunks=None):
+            obs = model.forward_cached(data[..., :59], data[..., 59:59+model.cfg.latent_dim], q, args.snr,
+                                       noiseless=noiseless, q1_chunks=chunks)
             result = batch_objective(model, scene, data, q, cameras, scales, args, reconstruction=obs, **options)
-            if torch.is_grad_enabled():
-                task.observe(result[0], q, obs[2])
+            if direction_calibration is not None and torch.is_grad_enabled():
+                task.observe(result[0], q, obs[2], q1_chunks=chunks)
             return result
     elif feedback:
         from .noise_render_feedback import NoiseRenderTask, paired_batch
@@ -832,7 +875,7 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         start_splits = window_splits.get()
     loss, metrics = full_scene_step(model, list(zip(batches, layouts)), scene.geometry, args.snr,
         'none' if noiseless else 'awgn', task, attr_weight=1., mode='replay', profile=True,
-        **render_geometry_batches(model.semantic, scene, forward, contexts))
+        **render_geometry_batches(model.semantic, scene, forward, contexts, batch_count=len(batches)))
     if direction_calibration is not None:
         metrics['directional'] = task.finish()
         loss = loss + metrics['directional']['weighted_loss']

@@ -95,6 +95,14 @@ class ProgressiveWireRepair(nn.Module):
         self.repaired_prefix = repaired_prefix
         self.disabled_tiers = ()
 
+    @staticmethod
+    def training_masks(codec, q, tier, width):
+        censored = torch.rand(q.shape, device=q.device) < .2
+        cap = torch.randint(tier, q.shape, device=q.device)
+        donor = codec.symbol_mask(torch.where(censored, q.minimum(cap), q), width)
+        skip = torch.rand(q.shape, device=q.device) < .1
+        return donor, skip
+
     def forward(self, codec, received, scales, q, xyz, sigma, target, details, *, increments=None, graph=None):
         if self.training and self.disabled_tiers:
             raise ValueError('仅允许在评估时关闭指定段的码字修复')
@@ -122,10 +130,10 @@ class ProgressiveWireRepair(nn.Module):
             selected = codec.active_stage
             training_head = self.training and (tier in selected if isinstance(selected, tuple) else tier == selected)
             if training_head:
-                censored = torch.rand(q.shape, device=q.device) < .2
-                cap = torch.randint(tier, q.shape, device=q.device)
-                donor_mask = codec.symbol_mask(torch.where(censored, q.minimum(cap), q), head.end)
-                skip = torch.rand(q.shape, device=q.device) < .1
+                if tier == 1 and details is not None and 'q1_replay_masks' in details:
+                    donor_mask, skip = details.pop('q1_replay_masks')
+                else:
+                    donor_mask, skip = self.training_masks(codec, q, tier, head.end)
             log_scales = scales[:, :tier].log2()
             correction = None
             if self.repaired_prefix and head.start:

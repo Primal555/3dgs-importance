@@ -51,6 +51,7 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
     spatial_sse = None
     band_sums = None
     symbol_sum, symbol_products, symbol_points = 0., 0., 0
+    transfer = {}
     rates = torch.as_tensor(model.layer_config.rates, device=device)
     for data, q, first_block, proxy in sender_batches(cached, layouts, q2_proxies):
         data, q = data.to(device), q.to(device)
@@ -95,6 +96,13 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
                 z = wire['received'][active].double()
                 if z.numel() != 2*n:
                     raise ValueError('symbol statistics require a uniform finite noiseless prefix')
+                if model.layer_config.block_directional_power:
+                    from .directional_protection import block_transfer
+                    for j, (lo, hi) in enumerate(zip(model.prefix_widths, model.prefix_widths[1:]), 1):
+                        if hi > z.shape[-1]:
+                            break
+                        stats = block_transfer(wire['canonical'][..., lo:hi], wire['transmitted'][..., lo:hi])
+                        transfer.setdefault(j, []).append(torch.stack(stats, -1))
                 symbol_sum = symbol_sum + z.sum(dim=0)
                 symbol_products = symbol_products + z.T @ z
                 symbol_points += len(z)
@@ -124,6 +132,13 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
             centered_power_by_symbol=covariance.diag().clamp_min(0).reshape(-1, 2).sum(1).tolist(),
             real_covariance_eigenvalues=spectrum.tolist(),
             real_covariance_effective_rank=float((-(positive*positive.log()).sum()).exp()) if positive.numel() else 0.)
+        if transfer:
+            diagnostics['block_power'] = {}
+            for j, batches in transfer.items():
+                total, moved, drift = torch.cat(batches).unbind(-1)
+                diagnostics['block_power'][f'q{j}'] = dict(
+                    transfer_fraction=float(moved.sum()/total.sum().clamp_min(1.e-30)),
+                    peak_relative_error=float(drift.max()))
     return torch.cat(rows), diagnostics
 
 

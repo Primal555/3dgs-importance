@@ -20,11 +20,13 @@ def selected_visits(visits):
     return set(noisy[::STRIDE])
 
 
-def protocol(visits, scenes):
+def protocol(visits, scenes, *, block_power=False):
     selected = selected_visits(visits)
     mixed = sum(visits[i-1][1] for i in selected)
-    return dict(version='directional_coupling_v1', rounds=ROUNDS, log_limit=LOG_LIMIT,
-                hidden=[32, 32], energy='per active Gaussian and increment after block RMS',
+    return dict(version='directional_block_coupling_v1' if block_power else 'directional_coupling_v1',
+                rounds=ROUNDS, log_limit=LOG_LIMIT, hidden=[32, 32],
+                energy=('per original block and increment, each coupling preserves both half energies'
+                        if block_power else 'per active Gaussian and increment after block RMS'),
                 receiver='tied inverse on received increment before wire repair, no extra symbols',
                 teacher='training RGB random projection through full decoder to pre-repair input',
                 noise='independent AWGN for directional error, detached clean code and teacher',
@@ -55,7 +57,7 @@ class DirectionalUpdate:
         self.probe = pixel_probes(points, self.cameras, self.scene, 1, self.rng)[0]
         return loss
 
-    def observe(self, raw, q, wire):
+    def observe(self, raw, q, wire, *, q1_chunks=None):
         # 只在 full_scene_step 的有梯度重放中调用。偏移按所有保留点推进。
         v = self.probe[self.offset:self.offset+len(raw)]
         self.offset += len(raw)
@@ -65,12 +67,27 @@ class DirectionalUpdate:
         g, = torch.autograd.grad(raw, observed, v, retain_graph=True)
         live = q >= self.tier
         g = g[..., self.lo:self.hi][live].detach()
-        z = wire['canonical'][..., self.lo:self.hi][live].detach()
+        segment = wire['canonical'][..., self.lo:self.hi].detach()
+        z = segment if self.layer.block_power else segment[live]
         # 主路径的 AWGN 用于求 J。独立抽取 n，避免用同一噪声选择和评估敏感方向。
-        sent = self.layer(z)
-        n = channel(torch.zeros_like(z), self.snr, 'awgn', self.rng)
-        received = sent + n
-        error = self.layer.inverse(received) - z
+        # 两组按相同行序抽噪声。块内调配时正逆变换都保留原始块，空槽保持为零。
+        if q1_chunks is None:
+            n = channel(torch.zeros_like(g), self.snr, 'awgn', self.rng)
+        else:
+            # 各原批次的删点数可能不同，独立方向探针也按原来的形状消耗随机数。
+            n = torch.cat([channel(torch.zeros_like(part[keep]), self.snr, 'awgn', self.rng)
+                           for part, keep in zip(segment.split(q1_chunks), live.split(q1_chunks))])
+        if self.layer.block_power:
+            noise = torch.zeros_like(z)
+            noise[live] = n
+        else:
+            noise = n
+        received = self.layer(z) + noise
+
+        def active(t):
+            return t[live] if self.layer.block_power else t
+
+        error = active(self.layer.inverse(received) - z)
 
         def projection(diff):
             return (diff*g).sum(-1).square().sum()
@@ -81,8 +98,8 @@ class DirectionalUpdate:
             for dest, grad in zip(self.grad, grads):
                 dest.add_(grad)
             # 理想条件只参与诊断。主接收端和损失始终使用实际带噪观测。
-            ideal = self.layer.ideal_conditions(z, received) - z
-            radial = torch.nn.functional.normalize(z, dim=-1)
+            ideal = active(self.layer.ideal_conditions(z, received) - z)
+            radial = torch.nn.functional.normalize(active(z), dim=-1)
             self.sums.add_(torch.stack((loss, projection(n), projection(ideal), projection(radial),
                                         g.square().sum(), n.square().sum(), error.square().sum())).double())
 

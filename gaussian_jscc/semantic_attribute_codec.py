@@ -72,13 +72,14 @@ def reuse_decoder_geometry(model):
         _render_geometry.reset(token)
 
 
-def render_geometry_batches(model, scene, forward, batch_contexts=None):
+def render_geometry_batches(model, scene, forward, batch_contexts=None, *, batch_count=None):
     """Bind immutable Morton-batch geometry during both replay passes and clean-photo updates."""
     if model.arm != PRIVATE_ONLY:
         return dict(batch_forward=forward, batch_contexts=batch_contexts)
+    count = len(scene.groups) if batch_count is None else batch_count
     caches = getattr(scene, '_semantic_render_geometry', None)
-    if caches is None or caches[0]() is not model or len(caches[1]) != len(scene.groups):
-        caches = (ref(model), [(_SharedGeometry(host=True), _SharedGeometry(host=True)) for _ in scene.groups])
+    if caches is None or caches[0]() is not model or len(caches[1]) != count:
+        caches = (ref(model), [(_SharedGeometry(host=True), _SharedGeometry(host=True)) for _ in range(count)])
         scene._semantic_render_geometry = caches
 
     def cached_forward(features, q, index):
@@ -91,7 +92,7 @@ def render_geometry_batches(model, scene, forward, batch_contexts=None):
         finally:
             _render_geometry.reset(token)
 
-    return dict(batch_forward=cached_forward, batch_contexts=range(len(scene.groups)))
+    return dict(batch_forward=cached_forward, batch_contexts=range(count))
 
 
 def latent_slices(width, split, *, arm=None):

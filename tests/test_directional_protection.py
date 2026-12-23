@@ -9,7 +9,7 @@ from gaussian_jscc import progressive_attribute_experiment as entry
 from gaussian_jscc import spatial_prefix_evaluation as paired
 from gaussian_jscc.attribute_context_layout import masked_batch
 from gaussian_jscc.context_wire_calibration import BlockReplay
-from gaussian_jscc.directional_protection import DirectionalProtection
+from gaussian_jscc.directional_protection import DirectionalProtection, block_transfer, redistribute
 from gaussian_jscc.position_delivery import delivered_positions
 from gaussian_jscc.progressive_attribute_channel import LayeredAttributeCodec, configure_stage, frozen_digest
 from gaussian_jscc.progressive_attribute_evaluation import decode_cached
@@ -48,16 +48,62 @@ def test_energy_inverse_and_tied_parameters(width):
     assert all(p.grad.isfinite().all() and p.grad.norm() > 0 for p in m.parameters())
 
 
-@pytest.fixture
-def protected(content):
+def test_block_power_moves_energy_across_points_only_inside_each_block():
+    # 两个点共用十个能量单位。将功率比从 1:9 改成 4:9。
+    x = torch.tensor([[[1., 0.], [0., 3.], [0., 0.]], [[0., 0.], [2., 0.], [0., 0.]]])
+    log_scale = torch.tensor([[2., 1., 1.], [1., 1.5, 1.]]).log().unsqueeze(-1)
+    assert torch.equal(redistribute(x, log_scale), x)
+    z = redistribute(x, log_scale, block_power=True)
+    total, moved, drift = block_transfer(x, z)
+    torch.testing.assert_close(total, torch.tensor([10., 4.], dtype=torch.float64))
+    torch.testing.assert_close(moved, torch.tensor([40./13-1, 0.], dtype=torch.float64))
+    assert drift.max() < 1.e-6
+    torch.testing.assert_close(redistribute(z, -log_scale, block_power=True), x)
+
+
+@pytest.mark.parametrize('width', [16, 32, 48])
+def test_block_isolation_inverse_and_permutation(width):
+    torch.manual_seed(99)
+    m = DirectionalProtection(width, block_power=True)
+    x = torch.randn(4, 256, width)
+    x[0] = 0.
+    x[1, 1:] = 0.
+    x[2, ::3] = 0.
+    assert torch.equal(x, m(x))
+    perturb(m)
+    with pytest.raises(ValueError):
+        m(x.flatten(0, 1))
+    z = m(x)
+    total, moved, drift = block_transfer(x, z)
+    assert drift.max() < 1.e-6
+    assert moved[1] < 1.e-6 and (moved[2:] > .001*total[2:]).all()
+    assert not z[x == 0].any()
+    torch.testing.assert_close(m.inverse(z), x, rtol=2.e-6, atol=2.e-6)
+    torch.testing.assert_close(m.ideal_conditions(x, z), x, rtol=2.e-6, atol=2.e-6)
+    torch.testing.assert_close(m(x[2:3]), z[2:3])
+    order = torch.randperm(256)
+    torch.testing.assert_close(m(x[:, order]), z[:, order])
+    rx = z + .22*torch.randn_like(z).masked_fill(x == 0, 0.)
+    y = m.inverse(rx)
+    torch.testing.assert_close(m.inverse(rx[2:3]), y[2:3])
+    torch.testing.assert_close(m.inverse(rx[:, order]), y[:, order])
+    (y-x).square().mean().backward()
+    assert all(p.grad.isfinite().all() and p.grad.norm() > 0 for p in m.parameters())
+
+
+@pytest.fixture(params=[False, True], ids=['point', 'block'])
+def protected(content, request):
     _, geom, f, q = content
     base = variant(content, 'split')
     expected_rng = torch.get_rng_state()
     torch.manual_seed(42)
-    model = LayeredAttributeCodec(base.semantic, replace(base.layer_config, directional_protection=True))
+    cfg = replace(base.layer_config, directional_protection=True, block_directional_power=request.param)
+    model = LayeredAttributeCodec(base.semantic, cfg)
     model.eval().set_scene_geometry(geom)
     assert torch.equal(torch.get_rng_state(), expected_rng)
     assert 'directional_protection' not in base.layer_config.to_dict()
+    assert ('block_directional_power' in cfg.to_dict()) == request.param
+    assert type(cfg)(**cfg.to_dict()) == cfg
     assert model.identity() != base.identity()
     assert torch.equal(forward(model, f, q)[1], forward(base, f, q)[1])
     activate(model)
@@ -82,6 +128,8 @@ def test_packet_prefix_and_replay(protected, tmp_path):
         assert torch.equal(scales[:, :k], gains)
     rx = model.transmit(z, 10.).masked_fill(~model.symbol_mask(q, z.size(-1)), 0.)
     y, _ = model.receive(rx, scales, q, xyz, 10., noise_variance=.05)
+    dirty = rx.masked_fill(~model.symbol_mask(q, z.size(-1)), float('nan'))
+    torch.testing.assert_close(model.receive(dirty, scales, q, xyz, 10.)[0], y)
     replay = BlockReplay(model, rx, scales, q, xyz, .05**.5)
     torch.testing.assert_close(replay.decode(2, (1., 1.)), model.semantic.decode(y, q > 0, xyz))
     scene = SimpleNamespace(groups=[f], group_ids=[torch.arange(q.numel()).view_as(q)], geometry=geom,
@@ -92,6 +140,13 @@ def test_packet_prefix_and_replay(protected, tmp_path):
         assert size['payload_complex_symbols'] == int(torch.tensor([0, 8, 24, 48])[q].sum())
         expected, _ = decode_cached(model, scene, [data], [q], 10., 42, noiseless=clean)
         torch.testing.assert_close(receive_packet(model, folder), expected)
+    q1 = q.clamp_max(1)
+    _, stats = decode_cached(model, scene, [data], [q1], 10., 42, noiseless=True, record_symbols=True)
+    if model.layer_config.block_directional_power:
+        assert 0 < stats['block_power']['q1']['transfer_fraction'] < 1
+        assert stats['block_power']['q1']['peak_relative_error'] < 1.e-6
+    else:
+        assert 'block_power' not in stats
 
 
 def test_directional_replay_and_calibration(protected, monkeypatch):
@@ -136,6 +191,54 @@ def test_directional_replay_and_calibration(protected, monkeypatch):
         assert frozen == frozen_digest(model)
 
 
+@pytest.mark.parametrize('finite', [False, True])
+def test_q1_render_grouping_preserves_noise_masks_replay_and_gradients(protected, monkeypatch, finite):
+    model, geom, f, layout = protected
+    q = layout.clamp_max(1)
+    data = masked_batch(model, f, q)
+    pieces, labels = [data, data[:1], data], [q, q[:1], q]
+    opt = configure_stage(model, 1, 1.e-4)
+    model.train()
+    monkeypatch.setattr(supervision, 'pixel_probes', lambda p, c, s, n, g:
+                        torch.randn(n, *p.shape, generator=g))
+
+    class Render:
+        def backward_scene(self, points):
+            self.points = points.detach()
+            loss = points.square().mean()
+            loss.backward()
+            return loss.detach()
+
+    def run(groups):
+        torch.manual_seed(719)
+        opt.zero_grad(set_to_none=True)
+        batches, tiers, chunks = entry.group_q1_render(pieces, labels, groups)
+        render = Render()
+        task = (render if finite else supervision.DirectionalUpdate(
+            render, model, 1, None, [SimpleNamespace(image_name=i) for i in range(5)], 10., 447, {}))
+
+        def forward_group(d, t, sizes):
+            pred, y, wire = model.forward_cached(d[..., :59], d[..., 59:], t, 10., noiseless=finite,
+                                                 q1_chunks=sizes if groups > 1 else None)
+            rows = pred[t > 0]
+            if not finite and torch.is_grad_enabled():
+                task.observe(rows, t, wire, q1_chunks=sizes if groups > 1 else None)
+            return rows, y[t > 0].square().mean()+wire.get('wire_loss', 0.), {}
+
+        loss, _ = full_scene_step(model, list(zip(batches, tiers)), geom, 10., 'none' if finite else 'awgn',
+                                  task, batch_forward=forward_group, batch_contexts=chunks)
+        if not finite:
+            stats = task.finish()
+            loss = loss + stats['weighted_loss']
+        grads = torch.cat([p.grad.flatten() for p in model.parameters() if p.grad is not None])
+        return torch.get_rng_state(), render.points, loss, grads
+
+    a, b = run(1), run(2)
+    assert torch.equal(a[0], b[0])
+    for ref, actual in zip(a[1:], b[1:]):
+        torch.testing.assert_close(actual, ref, rtol=2.e-5, atol=2.e-6)
+
+
 def test_directional_schedule_and_comparison(monkeypatch):
     cli = ('--out unused --dry-run --three-tier-scratch --attribute-context --wire-repair '
            '--stable-context-render --train-scenes truck playroom bonsai --bootstrap-steps 12000 '
@@ -154,6 +257,19 @@ def test_directional_schedule_and_comparison(monkeypatch):
     sched = p['directional_protection']
     assert sched['uniform_updates'] + sched['mixed_updates'] == 117 and sched['mixed_updates'] > 0
     assert paired.channel_pair(base, new, {}, 'cpu') == dict(baseline=1, spatial=1)
+    with pytest.raises(ValueError):
+        make(['--block-directional-power'])
+    block = make(['--directional-protection', '--block-directional-power', '--through-tier', '1',
+                  '--q1-render-groups', '2'])
+    other = block['plan']
+    assert other['q1_render_groups'] == 2 and 'q1_render_groups' not in p
+    assert other['channel'] == dict(p['channel'], block_directional_power=True)
+    for k in ('schedule', 'settings', 'wire_repair', 'bootstrap_objective', 'objective', 'total_updates'):
+        assert other[k] == p[k]
+    assert paired.channel_pair(base, block, {}, 'cpu') == dict(baseline=1, spatial=1)
+    other['directional_protection'] = sched
+    with pytest.raises(ValueError):
+        paired.channel_pair(base, block, {}, 'cpu')
     base['plan']['settings']['snr'] = 5.
     with pytest.raises(ValueError):
         paired.channel_pair(base, new, {}, 'cpu')

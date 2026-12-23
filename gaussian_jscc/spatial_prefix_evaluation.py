@@ -43,8 +43,13 @@ def channel_pair(baseline, trial, records, device):
     a, b = base['plan'], new['plan']
     if b['channel'].get('directional_protection'):
         from .directional_supervision import OBJECTIVE, WIRE_TARGET
+        expected = dict(a['channel'], directional_protection=True)
+        version = 'directional_coupling_v1'
+        if b['channel'].get('block_directional_power'):
+            expected['block_directional_power'] = True
+            version = 'directional_block_coupling_v1'
         if (a['channel'].get('spatial_variant') != 'split' or 'directional_protection' in a['channel']
-                or not b.get('directional_protection') or b['channel'] != dict(a['channel'], directional_protection=True)
+                or b.get('directional_protection', {}).get('version') != version or b['channel'] != expected
                 or not _same_q1_inputs(a, b) or b['settings']['snr'] != 10.
                 or b['schedule'] != a['schedule'][:2] or b['trained_rates'] != [0, 8]
                 or b['wire_repair'] != dict(a['wire_repair'], auxiliary=WIRE_TARGET)
@@ -143,7 +148,7 @@ def run(args):
     if cfg.spatial_variant != 'base':
         variant = 'spatial_' + cfg.spatial_variant
     if cfg.directional_protection:
-        variant = 'directional_q1'
+        variant = 'directional_block_q1' if cfg.block_directional_power else 'directional_q1'
     if cfg.message_mode != 'scalar12':
         variant = 'attribute_messages_' + cfg.message_mode
     if models['spatial'].cfg.context_attention:
