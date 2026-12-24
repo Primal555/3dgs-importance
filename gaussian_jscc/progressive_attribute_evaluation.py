@@ -16,7 +16,7 @@ from .data import to_raw
 from .digital_side_delivery import transmit_sides
 from .modular_experiment import json_write
 from .position_delivery import delivered_positions
-from .progressive_attribute_channel import sender_batches
+from .progressive_attribute_channel import evaluation_batches
 from .progressive_attribute_packet import export_packet, packet_metadata, receive_packet
 from .progressive_attribute_supervision import assess_attributes, summarize_attribute_recovery
 from .render_objective import image_metrics
@@ -53,7 +53,7 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
     symbol_sum, symbol_products, symbol_points = 0., 0., 0
     transfer = {}
     rates = torch.as_tensor(model.layer_config.rates, device=device)
-    for data, q, first_block, proxy in sender_batches(cached, layouts, q2_proxies):
+    for data, q, first_block, proxy, chunks in evaluation_batches(model, cached, layouts, q2_proxies):
         data, q = data.to(device), q.to(device)
         f, y, active = data[..., :59], data[..., 59:], q > 0
         if clean:
@@ -62,7 +62,7 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
         else:
             pred, yh, wire = model.forward_cached(f, y, q, snr, noiseless=noiseless,
                                                   generator=generator, neighbor=neighbor, condition_snr=condition_snr,
-                                                  first_block=first_block, q2_proxy=proxy)
+                                                  first_block=first_block, q2_proxy=proxy, eval_chunks=chunks)
             n = int(rates[q].sum())
             energy += float(wire['transmitted_power'])*n; symbols += n
             if 'tier_messages' in wire:

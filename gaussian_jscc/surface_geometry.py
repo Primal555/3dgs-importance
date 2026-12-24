@@ -93,7 +93,7 @@ def _shape(raw, center, donor, tangent, normal, distance, weight):
     return cover, patch
 
 
-def surface_errors(pred, target, graph, active, xyz):
+def surface_errors(pred, target, graph, active, xyz, *, chunks=None):
     """仅比较同一批有效点上的形状。xyz 为收包位置，使用和高斯半径相同的世界单位。"""
     with torch.no_grad():
         h, t, other_h, alignment, own, peer, _ = surface_features(graph).unbind(-1)
@@ -109,6 +109,14 @@ def surface_errors(pred, target, graph, active, xyz):
         ref_cover, ref_patch = _shape(target, *args)
     cover, patch = _shape(pred, *args)
     mass = weight.sum()
+    if chunks:
+        # 各原批的参考面置信度总和不同，先在批内归一化，再按保留点数汇总。
+        stats = torch.stack((((cover-ref_cover).abs()*weight).sum((1, 2)),
+                             ((patch-ref_patch).abs()*weight.sum(-1)).sum(1),
+                             weight.sum((1, 2)), active.sum(1)), -1)
+        coverage, thickness, norm, kept = torch.stack([b.sum(0) for b in stats.split(chunks)]).unbind(1)
+        coeff = kept / kept.sum() / norm.clamp_min(1e-8)
+        return (coverage*coeff).sum(), (thickness*coeff).sum(), mass
     coverage = ((cover-ref_cover).abs()*weight).sum() / mass.clamp_min(1e-8)
     thickness = ((patch-ref_patch).abs()*weight.sum(-1)).sum() / mass.clamp_min(1e-8)
     return coverage, thickness, mass

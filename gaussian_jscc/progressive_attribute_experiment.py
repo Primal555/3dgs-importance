@@ -26,7 +26,7 @@ from .perceptual_metrics import LPIPSEvaluator
 from .perceptual_objective import PerceptualImageObjective, PerceptualMultiViewRenderTask
 from .position_delivery import MORTON_XYZ, delivered_positions
 from .progressive_attribute_channel import (EIGHT_FAMILY, EIGHT_RATES, THREE_RATES, LayerConfig,
-    LayeredAttributeCodec, load_semantic_slot, configure_stage, frozen_digest, state_digest)
+    LayeredAttributeCodec, load_semantic_slot, configure_stage, frozen_digest, spatial_batches, state_digest)
 from .progressive_attribute_evaluation import assess, decode_cached, layout_for
 from .progressive_attribute_supervision import EQUAL_WEIGHTS, FIELDS, WEIGHTS, fit_color_scales, grouped_objective
 from .progressive_shape_supervision import ShapeRenderTask, ShapeTeacher
@@ -98,6 +98,10 @@ def parser():
                    help='可逆方向保护在同一原始块、同一增量段内跨高斯调配能量')
     p.add_argument('--q1-render-groups', type=int, default=1,
                    help='一次并行处理的原始批次数，仅用于方向保护 q1 整场渲染')
+    p.add_argument('--spatial-render-groups', type=int, default=1,
+                   help='空间交互和局部几何监督的整场合批数，保持原始块、采样顺序和损失权重')
+    p.add_argument('--spatial-eval-groups', type=int, default=1,
+                   help='空间交互模型验证和测试的合批数，分帧仍按原始批次')
     p.add_argument('--surface-consistency', action='store_true',
                    help='只在训练时监督源高斯的切向覆盖和局部法向厚度')
     p.add_argument('--wire-recalibrate-from', metavar='Q1_CHECKPOINT',
@@ -176,6 +180,14 @@ def schedule(args, layers):
 
 
 def validate_settings(args):
+    if min(args.spatial_render_groups, args.spatial_eval_groups) < 1 or (
+            max(args.spatial_render_groups, args.spatial_eval_groups) > 1 and (
+            not args.spatial_content or args.spatial_variant not in ('base', 'split')
+            or args.message_mode != 'scalar12' or not args.three_tier_scratch
+            or args.noise_render_feedback or args.wire_recalibrate_from or args.render_contrast
+            or args.low_modulation_from or args.directional_protection or args.grouped_attribute_supervision
+            or args.neighbor_steps)):
+        raise ValueError('空间合批需要逐档训练的内部空间交互、双分支或局部几何监督组')
     if args.q1_render_groups < 1 or (args.q1_render_groups > 1 and (
             not args.directional_protection or args.through_tier != 1)):
         raise ValueError('渲染合批需要单独训练方向保护 q1，且合批数必须为正')
@@ -318,7 +330,8 @@ def prepare(args):
                                'message_mode', 'spatial_variant', 'memory_fraction', 'noise_render_feedback',
                                'wire_recalibrate_from', 'low_modulation_from', 'surface_consistency',
                                'render_contrast', 'contrast_reference', 'directional_protection', 'block_directional_power',
-                               'q1_render_groups', 'dynamic_direction_from')},
+                               'q1_render_groups', 'spatial_render_groups', 'spatial_eval_groups',
+                               'dynamic_direction_from')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -634,7 +647,7 @@ def clean_response_loss(model, scene, pred, target, centers, seed):
 
 def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tier=None,
                     response_centers=None, response_seed=None, gradient_probe=None, shape_coverage=None,
-                    noiseless=False, reconstruction=None, surface_batch=None):
+                    noiseless=False, reconstruction=None, surface_batch=None, render_chunks=None):
     from .semantic_attribute_codec import attribute_objective
     latent_end = 59 + model.cfg.latent_dim
     f, y, active = data[..., :59], data[..., 59:latent_end], q > 0
@@ -697,7 +710,8 @@ def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tie
     if surface:
         from .surface_geometry import surface_errors
         target = to_raw(f[active].detach(), scene.geometry, model)
-        coverage, thickness, mass = surface_errors(raw, target, wire['surface_graph'], active, wire['surface_xyz'])
+        coverage, thickness, mass = surface_errors(raw, target, wire['surface_graph'], active,
+                                                   wire['surface_xyz'], chunks=render_chunks)
         unit = coverage + thickness
         weight = model.surface_weight
         if (gradient_probe is not None and 'surface_unit_norm' not in gradient_probe
@@ -751,21 +765,13 @@ class RenderWireProbe:
                     wire_render_cosine=float(torch.dot(wire, render))/(w*image) if w and image else None)
 
 
-def group_q1_render(batches, layouts, groups):
+def group_render_batches(batches, layouts, groups):
     """只拼接完整的块。记录各原批次的块数，保留最后一个短批及原始噪声顺序。"""
-    data, tiers, chunks = [], [], []
-    start = 0
-    while start < len(batches):
-        end = start+1
-        while (end < min(start+groups, len(batches))
-               and batches[end].shape[1:] == batches[start].shape[1:]):
-            end += 1
-        part = batches[start:end]
-        data.append(torch.cat(part) if len(part) > 1 else part[0])
-        tiers.append(torch.cat(layouts[start:end]) if len(part) > 1 else layouts[start])
-        chunks.append(tuple(map(len, part)))
-        start = end
-    return data, tiers, chunks
+    data, tiers, chunks = zip(*spatial_batches(batches, layouts, groups))
+    return list(data), list(tiers), list(chunks)
+
+
+group_q1_render = group_render_batches
 
 
 def train_update(model, scene, cache, phase, visit, cameras, scales, args, index, *, global_step=None,
@@ -824,9 +830,9 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
     else:
         layouts = layout_for(scene, layout, layout_seed, layers=model.layer_config.layer_count)
     contexts = None
-    groups = getattr(args, 'q1_render_groups', 1)
+    groups = max(getattr(args, 'q1_render_groups', 1), getattr(args, 'spatial_render_groups', 1))
     if groups > 1:
-        batches, layouts, contexts = group_q1_render(batches, layouts, groups)
+        batches, layouts, contexts = group_render_batches(batches, layouts, groups)
     if mixed:
         batches = [masked_batch(model, data, q, local_response=bool(args.local_response_weight))
                    for data, q in zip(batches, layouts)]
@@ -843,10 +849,19 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
                                  2**33 + args.seed + 1000003*global_step, direction_calibration)
 
     if direction_calibration is not None or groups > 1:
-        def forward(data, q, chunks=None):
+        if getattr(args, 'surface_consistency', False):
+            if mixed:
+                planes = [{} for _ in batches]
+            else:
+                planes = cache.setdefault(('surface_planes', groups), [{} for _ in batches])
+            contexts = list(zip(contexts, planes))
+
+        def forward(data, q, context=None):
+            chunks, surface_batch = context if getattr(args, 'surface_consistency', False) else (context, None)
             obs = model.forward_cached(data[..., :59], data[..., 59:59+model.cfg.latent_dim], q, args.snr,
-                                       noiseless=noiseless, q1_chunks=chunks)
-            result = batch_objective(model, scene, data, q, cameras, scales, args, reconstruction=obs, **options)
+                                       noiseless=noiseless, render_chunks=chunks, surface_batch=surface_batch)
+            result = batch_objective(model, scene, data, q, cameras, scales, args, reconstruction=obs,
+                                     render_chunks=chunks, **options)
             if direction_calibration is not None and torch.is_grad_enabled():
                 task.observe(result[0], q, obs[2], q1_chunks=chunks)
             return result
@@ -1208,6 +1223,7 @@ def run(args, max_updates, semantic, source, plan):
         print(f'PyTorch CUDA memory fraction: {args.memory_fraction}', flush=True)
     torch.set_num_threads(args.cpu_threads); seed_all(args.seed)
     model = LayeredAttributeCodec(semantic, LayerConfig(**plan['channel']))
+    model.spatial_eval_groups = args.spatial_eval_groups
     if model.symbol_power is not None:
         initial_channel_sha256 = state_digest({
             k: v for k, v in model.state_dict().items() if k.startswith(('encoders.', 'decoders.'))
@@ -1311,6 +1327,11 @@ def run(args, max_updates, semantic, source, plan):
         execution_check.update(q1_render_groups=args.q1_render_groups, memory_fraction=args.memory_fraction,
                                resumed_at=progress['step'])
         print(f"q1 起始步 {progress['step']}，整场渲染每次合并 {args.q1_render_groups} 批", flush=True)
+    if max(args.spatial_render_groups, args.spatial_eval_groups) > 1:
+        execution_check.update(spatial_render_groups=args.spatial_render_groups, spatial_eval_groups=args.spatial_eval_groups,
+                               memory_fraction=args.memory_fraction, resumed_at=progress['step'])
+        print(f"起始步 {progress['step']}，整场渲染合并 {args.spatial_render_groups} 批，"
+              f"验证合并 {args.spatial_eval_groups} 批", flush=True)
     if paired_power:
         execution_check['initial_channel_sha256'] = initial_channel_sha256
     json_write(out/'execution_check.json', execution_check)

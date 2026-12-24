@@ -12,7 +12,7 @@ from comparison_baselines.side_information_accounting import side_information_co
 from .codec import unpack
 from .data import Geometry, to_raw
 from .position_delivery import MORTON_XYZ, delivered_positions, encode_positions, decode_positions
-from .progressive_attribute_channel import sender_batches
+from .progressive_attribute_channel import evaluation_batches
 from .successive_delivery_packet import batch_layout, pad_rows
 from .transport import encode_metadata, decode_metadata
 
@@ -92,7 +92,9 @@ def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=Fa
             np.save(out/'geometry_received.npy', geometry_delivery.received, allow_pickle=False)
     generator = torch.Generator(device=device).manual_seed(seed)
     frames, payload = [], []
-    for group, (data, q, first_block, proxy) in enumerate(sender_batches(cached, layouts, q2_proxies)):
+    grouped = evaluation_batches(model, cached, layouts, q2_proxies,
+                                 separate=geometry_delivery is not None or refine_symbols is not None)
+    for group, (data, q, first_block, proxy, chunks) in enumerate(grouped):
         data, q = data.to(device), q.to(device)
         use_xyz = model.matcher is not None or model.layer_config.attribute_context
         side = delivered_positions(data[..., :3], q, model.cfg) if use_xyz else None
@@ -104,10 +106,14 @@ def export_packet(model, scene, cached, layouts, snr, seed, out, *, noiseless=Fa
         z, gains = model.encode(data[..., 59:], q, condition, first_block=first_block, q2_proxy=proxy, xyz=side)
         if refine_symbols is not None:
             z = refine_symbols(data, q, z, gains, condition, first_block)
-        r = model.transmit(z, snr, noiseless=noiseless, generator=generator)
+        r = model.transmit(z, snr, noiseless=noiseless, generator=generator, chunks=chunks)
         mask = model.symbol_mask(q, r.shape[-1])
         payload.append(r[mask].reshape(-1, 2).cpu())
-        frames.append(scale_frame(gains, q, magic=magic))
+        if chunks is None:
+            frames.append(scale_frame(gains, q, magic=magic))
+        else:
+            # 仅合并网络前向。每个原批次仍写入自己的尺度帧。
+            frames.extend(scale_frame(g, t, magic=magic) for g, t in zip(gains.split(chunks), q.split(chunks)))
     symbols = torch.cat(payload)
     np.save(out/'received.npy', symbols.numpy(), allow_pickle=False)
     (out/'scales.bin').write_bytes(b''.join(frames))
@@ -170,6 +176,18 @@ def receive_packet(model, packet, *, filter_received=None, context_mode='full', 
     scales = (packet/'scales.bin').read_bytes()
     magic = f'SCE{cfg.layer_count}'.encode('ascii')
     rows = []; offset = symbol_offset = scale_offset = 0
+    groups = getattr(model, 'spatial_eval_groups', 1) if filter_received is None and centers is side else 1
+    pending = []
+
+    def decode():
+        signal, gains, tiers, xyz = pending[0] if len(pending) == 1 else map(torch.cat, zip(*pending))
+        y, _ = model.receive(signal, gains, tiers, xyz, h['snr_db'], **receiver_options)
+        pred = model.semantic.decode(y, tiers > 0, xyz)
+        if centers is not side:
+            pred = torch.cat((pad_rows(centers[offset:offset+n], lengths), pred[..., 3:]), -1)
+        rows.append(to_raw(pred[tiers > 0], geometry, model).cpu())
+        pending.clear()
+
     for lengths in batch_layout(len(q), model.cfg.block_size, h['blocks_per_batch']):
         n = sum(lengths)
         tiers = pad_rows(q[offset:offset+n], lengths).to(device)
@@ -182,12 +200,14 @@ def receive_packet(model, packet, *, filter_received=None, context_mode='full', 
         signal = signal[..., :model.prefix_widths[int(tiers.max())]]
         if filter_received is not None:
             signal = filter_received(signal, tiers)
-        y, _ = model.receive(signal, gains, tiers, xyz, h['snr_db'], **receiver_options)
-        pred = model.semantic.decode(y, tiers > 0, xyz)
-        if centers is not side:
-            pred = torch.cat((pad_rows(centers[offset:offset+n], lengths), pred[..., 3:]), -1)
-        rows.append(to_raw(pred[tiers > 0], geometry, model).cpu())
+        if pending and signal.shape[1:] != pending[0][0].shape[1:]:
+            decode()
+        pending.append((signal, gains, tiers, xyz))
+        if len(pending) == groups:
+            decode()
         offset += n; symbol_offset += count; scale_offset += length
+    if pending:
+        decode()
     if symbol_offset != total or scale_offset != len(scales):
         raise ValueError('trailing or missing packet bytes')
     return torch.cat(rows)

@@ -195,6 +195,36 @@ def sender_batches(batches, layouts, q2_proxies=None):
         first_block += len(q)
 
 
+def spatial_batches(batches, layouts, groups):
+    """合并同宽、同最高档的连续批次，块边界及末批长度保留。"""
+    if len(batches) != len(layouts) or groups < 1:
+        raise ValueError('整场批次数与档位布局不匹配')
+    start = 0
+    while start < len(batches):
+        end = start+1
+        while (end < min(start+groups, len(batches))
+               and batches[end].shape[1:] == batches[start].shape[1:]
+               and layouts[end].max() == layouts[start].max()):
+            end += 1
+        part = batches[start:end]
+        data = torch.cat(part) if len(part) > 1 else part[0]
+        tiers = torch.cat(layouts[start:end]) if len(part) > 1 else layouts[start]
+        yield data, tiers, tuple(map(len, part))
+        start = end
+
+
+def evaluation_batches(model, cached, layouts, proxies=None, *, separate=False):
+    groups = getattr(model, 'spatial_eval_groups', 1)
+    if groups == 1 or proxies is not None or separate:
+        for data, q, first, proxy in sender_batches(cached, layouts, proxies):
+            yield data, q, first, proxy, None
+        return
+    first = 0
+    for data, q, chunks in spatial_batches(cached, layouts, groups):
+        yield data, q, first, None, chunks
+        first += len(q)
+
+
 def state_digest(state):
     result = hashlib.sha256()
     for name, value in sorted(state.items()):
@@ -598,23 +628,31 @@ class LayeredAttributeCodec(nn.Module):
         return torch.arange(width, device=q.device) < lengths[..., None]
 
     @staticmethod
-    def transmit(z, snr, *, noiseless=False, generator=None):
+    def transmit(z, snr, *, noiseless=False, generator=None, chunks=None):
         # Keep all prefixes and both rate tables paired to the same noise slots.
         if noiseless:
             return z
+        if chunks is not None:
+            # CUDA 随机序列与发起抽样的形状有关，仍按每个原批次抽取完整噪声。
+            return torch.cat([LayeredAttributeCodec.transmit(part, snr, generator=generator)
+                              for part in z.split(chunks)])
         noise = channel(z.new_zeros(*z.shape[:-1], EIGHT_RATES[-1], 2), snr,
                         'awgn', generator).flatten(-2)
         return z + noise[..., :z.shape[-1]]
 
     def forward_cached(self, features, y, q, snr, *, noiseless=False, generator=None, neighbor=True,
                        condition_snr=None, first_block=0, q2_proxy=None, channel_noise=None,
-                       surface_batch=None, q1_chunks=None):
+                       surface_batch=None, q1_chunks=None, render_chunks=None, eval_chunks=None):
+        if q1_chunks is not None:
+            if render_chunks is not None or self.active_stage != 1:
+                raise ValueError('q1 合批仅用于第一档')
+            render_chunks = q1_chunks
         condition = snr if condition_snr is None else condition_snr
         side = delivered_positions(features[..., :3], q, self.cfg)
         # 这里同一批次收发共享 XYZ16。独立收包（含坐标 JSCC）始终从实际收到的坐标重建图。
         shared = {}
         if (self.layer_config.message_mode == MODE or self.layer_config.spatial_variant == 'surface'
-                or surface_batch is not None or q1_chunks is not None):
+                or surface_batch is not None or render_chunks is not None):
             graph = neighborhood(self.neighbor, side, q > 0)
             shared['graph'] = graph
             if surface_batch is not None:
@@ -625,20 +663,22 @@ class LayeredAttributeCodec(nn.Module):
         details = {}
         z, scales = self.encode(y, q, condition, first_block=first_block, q2_proxy=q2_proxy, xyz=side,
                                 encoding_details=details, **shared)
-        if q1_chunks is not None and not noiseless:
-            if (self.active_stage != 1 or self.wire_repair is None or not self.wire_repair.training
-                    or self.wire_repair.mode != 'full' or z.size(-1) != self.prefix_widths[1]
+        if render_chunks is not None and not noiseless:
+            tier = self.active_stage
+            if (tier not in (1, 2, 3) or self.wire_repair is None or not self.wire_repair.training
+                    or self.wire_repair.mode != 'full' or z.size(-1) != self.prefix_widths[tier]
                     or generator is not None or channel_noise is not None):
-                raise ValueError('按原批次重放噪声和修复掩码需要 q1 独立训练')
+                raise ValueError('按原批次重放噪声和修复掩码需要逐档训练')
             # 合批只改变并行粒度。每个原批次依次抽 AWGN、邻居截断和跳过修复的掩码。
             parts, masks = [], []
-            for part, layout in zip(z.split(q1_chunks), q.split(q1_chunks)):
+            for part, layout in zip(z.split(render_chunks), q.split(render_chunks)):
                 parts.append(self.transmit(part, snr))
-                masks.append(self.wire_repair.training_masks(self, layout, 1, part.size(-1)))
+                masks.append(self.wire_repair.training_masks(self, layout, tier, part.size(-1)))
             received = torch.cat(parts)
-            details['q1_replay_masks'] = tuple(torch.cat(group) for group in zip(*masks))
+            details['replay_masks'] = tuple(torch.cat(group) for group in zip(*masks))
+            details['render_chunks'] = render_chunks
         elif channel_noise is None:
-            received = self.transmit(z, snr, noiseless=noiseless, generator=generator)
+            received = self.transmit(z, snr, noiseless=noiseless, generator=generator, chunks=eval_chunks)
         else:
             if (noiseless or generator is not None or channel_noise.shape[:-1] != q.shape
                     or channel_noise.shape[-1] < z.shape[-1]):
@@ -655,7 +695,14 @@ class LayeredAttributeCodec(nn.Module):
         yh, core = self.receive(received, scales, q, side, condition, neighbor=neighbor, **receiver_options, **shared)
         pred = self.semantic.decode(yh, q > 0, side)
         mask = self.symbol_mask(q, z.shape[-1])
-        power = z.square().masked_fill(~mask, 0).sum() / (mask.sum()/2).clamp_min(1)
+        energy = z.square().masked_fill(~mask, 0)
+        if render_chunks is not None and self.active_stage > 1:
+            # 与未合批的整场记录一致，先按复符号数求功率，再按原批保留点数加权。
+            stats = torch.stack((energy.sum((1, 2)), mask.sum((1, 2)) / 2, (q > 0).sum(1)), -1)
+            total, symbols, kept = torch.stack([b.sum(0) for b in stats.split(render_chunks)]).unbind(1)
+            power = (total / symbols.clamp_min(1) * kept).sum() / kept.sum()
+        else:
+            power = energy.sum() / (mask.sum()/2).clamp_min(1)
         return pred, yh, dict(core=core, scales=scales, received=received, transmitted_power=power, **details)
 
 

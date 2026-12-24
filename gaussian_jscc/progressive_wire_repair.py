@@ -130,8 +130,8 @@ class ProgressiveWireRepair(nn.Module):
             selected = codec.active_stage
             training_head = self.training and (tier in selected if isinstance(selected, tuple) else tier == selected)
             if training_head:
-                if tier == 1 and details is not None and 'q1_replay_masks' in details:
-                    donor_mask, skip = details.pop('q1_replay_masks')
+                if details is not None and 'replay_masks' in details:
+                    donor_mask, skip = details.pop('replay_masks')
                 else:
                     donor_mask, skip = self.training_masks(codec, q, tier, head.end)
             log_scales = scales[:, :tier].log2()
@@ -151,7 +151,15 @@ class ProgressiveWireRepair(nn.Module):
                                    donor_mask, skip, self.mode, None if correction is None else correction.detach())
                               if torch.is_grad_enabled() else output)
                 clean = target[..., head.start:head.end].detach()
-                loss = (aux_output[active]-clean[active]).square().mean()
+                chunks = details.get('render_chunks')
+                if chunks and tier > 1:
+                    # 原批内按当前档点取均值，整场再按保留点数加权。混档时两者不同。
+                    per_block = (aux_output-clean).square().mean(-1).masked_fill(~active, 0).sum(1)
+                    totals = torch.stack((per_block, active.sum(1), (q > 0).sum(1)), -1)
+                    error, donors, kept = torch.stack([b.sum(0) for b in totals.split(chunks)]).unbind(1)
+                    loss = (error / donors.clamp_min(1) * kept).sum() / kept.sum()
+                else:
+                    loss = (aux_output[active]-clean[active]).square().mean()
                 details.setdefault('wire_losses', {})[tier] = loss
                 if not isinstance(selected, tuple):
                     details['wire_loss'] = loss

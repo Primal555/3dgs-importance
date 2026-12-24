@@ -158,6 +158,12 @@ paired=(
     --center-run "$store/context_center_tail_gpu2_20261216_Yhyseu/run"
     --baseline "$baseline" --trial "$out/channel/checkpoints/final.pt"
 )
+if [[ -n ${SPATIAL_RENDER_GROUPS:-} ]]; then
+    channel+=(--spatial-render-groups "$SPATIAL_RENDER_GROUPS")
+fi
+if [[ -n ${SPATIAL_EVAL_GROUPS:-} ]]; then
+    channel+=(--spatial-eval-groups "$SPATIAL_EVAL_GROUPS")
+fi
 evaluator=gaussian_jscc.spatial_prefix_evaluation
 if (( reconstruction )); then
     evaluator=gaussian_jscc.spatial_reconstruction_evaluation
