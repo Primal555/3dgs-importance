@@ -90,6 +90,8 @@ def parser():
                    help='在各段信道收发残差块内结合点特征、邻居与 SNR')
     p.add_argument('--spatial-variant', choices=('base', 'noise', 'split', 'own_skip', 'surface'), default='base',
                    help='noise 显式噪声估计，split 分开自身与邻居，own_skip 限制直连，surface 加入切平面偏置')
+    p.add_argument('--sensitive-subspace', action='store_true',
+                   help='双分支 q1 从预训练起按高斯预测保护方向，逐次校准方向头和编码器')
     p.add_argument('--directional-protection', action='store_true',
                    help='双分支收发器逐段等能量保护，在带噪渲染更新时抽取方向监督')
     p.add_argument('--dynamic-direction-from', metavar='Q1_BOOTSTRAP',
@@ -185,7 +187,8 @@ def validate_settings(args):
             not args.spatial_content or args.spatial_variant not in ('base', 'split')
             or args.message_mode != 'scalar12' or not args.three_tier_scratch
             or args.noise_render_feedback or args.wire_recalibrate_from or args.render_contrast
-            or args.low_modulation_from or args.directional_protection or args.grouped_attribute_supervision
+            or args.low_modulation_from or (args.directional_protection and not args.sensitive_subspace)
+            or args.grouped_attribute_supervision
             or args.neighbor_steps)):
         raise ValueError('空间合批需要逐档训练的内部空间交互、双分支或局部几何监督组')
     if args.q1_render_groups < 1 or (args.q1_render_groups > 1 and (
@@ -193,6 +196,10 @@ def validate_settings(args):
         raise ValueError('渲染合批需要单独训练方向保护 q1，且合批数必须为正')
     if args.block_directional_power and not args.directional_protection:
         raise ValueError('块内调配需要 --directional-protection')
+    if args.sensitive_subspace and (not args.directional_protection or args.block_directional_power
+            or args.dynamic_direction_from or args.through_tier != 1 or args.views_per_step < 4
+            or not args.local_response_weight or args.spatial_render_groups != 1):
+        raise ValueError('逐点方向学习需要从头训练等能量 q1、局部响应和四个训练视角，合批用 q1-render-groups')
     if args.dynamic_direction_from and (not args.directional_protection or args.block_directional_power
             or args.through_tier != 1 or args.views_per_step < 4):
         raise ValueError('动态方向监督需要逐点等能量 q1 和至少四个训练视角')
@@ -310,6 +317,7 @@ def prepare(args):
                       spatial_prefix=bool(args.spatial_prefix_from), spatial_content=args.spatial_content,
                       message_mode=args.message_mode, spatial_variant=args.spatial_variant,
                       directional_protection=args.directional_protection,
+                      sensitive_subspace=args.sensitive_subspace,
                       block_directional_power=args.block_directional_power,
                       low_modulation=bool(args.low_modulation_from),
                       q2_sender_final_tiers=bool(args.q2_sender_layout_from),
@@ -331,7 +339,7 @@ def prepare(args):
                                'wire_recalibrate_from', 'low_modulation_from', 'surface_consistency',
                                'render_contrast', 'contrast_reference', 'directional_protection', 'block_directional_power',
                                'q1_render_groups', 'spatial_render_groups', 'spatial_eval_groups',
-                               'dynamic_direction_from')},
+                               'dynamic_direction_from', 'sensitive_subspace')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -479,15 +487,21 @@ def prepare(args):
         from .directional_supervision import OBJECTIVE, WIRE_TARGET, protocol
         count = len(args.train_scenes)
         visits = context_visits(args.render_steps//count, args.render_finite_steps//count)
-        plan['directional_protection'] = protocol(visits, count, block_power=args.block_directional_power,
-                                                  dynamic=bool(args.dynamic_direction_from))
+        if args.sensitive_subspace:
+            from . import subspace_training
+            plan['directional_protection'] = subspace_training.protocol(phases, count)
+            plan['bootstrap_objective'] += subspace_training.OBJECTIVE
+            plan['objective'] += subspace_training.OBJECTIVE
+        else:
+            plan['directional_protection'] = protocol(visits, count, block_power=args.block_directional_power,
+                                                      dynamic=bool(args.dynamic_direction_from))
+            plan['objective'] += OBJECTIVE
         if args.dynamic_direction_from:
             plan['initialization'] = dict(direction_bootstrap=str(Path(args.dynamic_direction_from).resolve()),
                                           parent=plan['initialization'])
         if args.q1_render_groups > 1:
             plan['q1_render_groups'] = args.q1_render_groups
         plan['wire_repair']['auxiliary'] = WIRE_TARGET
-        plan['objective'] += OBJECTIVE
     if three:
         plan['semantic_slot']['accepted'] = [PRIVATE_ONLY]
         plan['bootstrap_validation_steps'] = sorted(
@@ -803,8 +817,10 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         if (args.message_mode == tier_messages.MODE or recalibrate) and measure:
             probe['measure_wire_ratio'] = True
             options['gradient_probe'] = probe
+        directional = direction_calibration is not None and getattr(args, 'sensitive_subspace', False)
         sample = sample_blocks(cache['blocks'], scene.record['blocks_per_batch'], visit,
-                               args.seed+index*1009+layer*100003, with_indices=shape_weight is not None or contrast is not None)
+                               args.seed+index*1009+layer*100003,
+                               with_indices=shape_weight is not None or contrast is not None or directional)
         data, active = sample[:2]
         if shape_weight is not None:
             options['shape_coverage'] = (cache['shape_teacher'], sample[2], shape_weight)
@@ -814,9 +830,23 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
             q = sample_layout(data, active, layer, scene.geometry.span, generator)
             data = masked_batch(model, data, q, local_response=bool(args.local_response_weight))
             probe['tier_counts'] = torch.bincount(q[active], minlength=4).tolist()
-        _, loss, terms = batch_objective(model, scene, data.to(device), q.to(device), cameras, scales, args,
-                                        **options)
+        if directional:
+            from .subspace_training import SubspaceUpdate
+            if noiseless:
+                raise ValueError('方向监督仅用于带噪更新')
+            seed = 2**33 + args.seed + 1000003*global_step
+            target = cache['attribute_probes'].sample(sample[2], q > 0, seed)
+            update = SubspaceUpdate(model, args.snr, seed, sample=target)
+            data, q = data.to(device), q.to(device)
+            obs = model.forward_cached(data[..., :59], data[..., 59:59+model.cfg.latent_dim], q, args.snr)
+            options['reconstruction'] = obs
+        raw, loss, terms = batch_objective(model, scene, data.to(device), q.to(device), cameras, scales, args,
+                                          **options)
+        if directional:
+            update.observe(raw, q, obs[2])
         loss.backward()
+        if directional:
+            probe['directional'] = update.finish()
         if contrast is not None:
             probe['render_contrast'] = add_contrast(model, contrast, scene, cameras, args.render_contrast,
                                                     contrast_seed, sample=(data, q, sample[2]))
@@ -845,8 +875,12 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         from .directional_supervision import DirectionalUpdate
         if noiseless or not args.directional_protection:
             raise ValueError('方向监督需要保护网络和带噪渲染')
-        task = DirectionalUpdate(task, model, layer, scene, cameras, args.snr,
-                                 2**33 + args.seed + 1000003*global_step, direction_calibration)
+        seed = 2**33 + args.seed + 1000003*global_step
+        if getattr(args, 'sensitive_subspace', False):
+            from .subspace_training import SubspaceUpdate
+            task = SubspaceUpdate(model, args.snr, seed, task=task, scene=scene, cameras=cameras)
+        else:
+            task = DirectionalUpdate(task, model, layer, scene, cameras, args.snr, seed, direction_calibration)
 
     if direction_calibration is not None or groups > 1:
         if getattr(args, 'surface_consistency', False):
@@ -902,7 +936,9 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         **render_geometry_batches(model.semantic, scene, forward, contexts, batch_count=len(batches)))
     if direction_calibration is not None:
         metrics['directional'] = task.finish()
-        loss = loss + metrics['directional']['weighted_loss']
+        # 逐点方案对两组参数注入不同梯度，主损失与两项辅助损失分别记账。
+        if 'weighted_loss' in metrics['directional']:
+            loss = loss + metrics['directional']['weighted_loss']
     if contrast is not None:
         probe['render_contrast'] = add_contrast(model, contrast, scene, cameras, args.render_contrast,
                                                 contrast_seed, layouts=layouts)
@@ -1313,6 +1349,15 @@ def run(args, max_updates, semantic, source, plan):
     for scene in train_scenes:
         print(f'Caching frozen {model.semantic.arm} latent: {scene.name}', flush=True)
         caches[scene.name] = frozen_cache(scene)
+        if args.sensitive_subspace and progress['phase_index'] == 0:
+            from .subspace_training import AttributeProbes
+            print(f'缓存训练视角整场属性梯度 {scene.name}', flush=True)
+            model.set_scene_geometry(scene.geometry)
+            cache = caches[scene.name]
+            with preserved_rng(device):
+                cache['attribute_probes'] = AttributeProbes.build(
+                    model, scene, cache, out/'training_cache'/f'{scene.name}_attribute_probes.pt',
+                    plan['semantic_slot']['state_sha256'], args.seed+110003*len(caches))
         if args.q1_shape_supervision and scene.spec['role'] == 'train':
             print(f'Caching clean semantic visibility on {len(scene.cameras)} training cameras: {scene.name}', flush=True)
             with preserved_rng(device):
@@ -1384,6 +1429,9 @@ def run(args, max_updates, semantic, source, plan):
                                    f'{awgn[b]-awgn[a]:+.3f} dB' for a, b in zip(layers, layers[1:])
                                    if isinstance(a, int) and isinstance(b, int))
                     print(f'{label} {scene.name} | AWGN mean PSNR {details}{gain}', flush=True)
+                if args.sensitive_subspace and label == 'layer_01':
+                    from .subspace_validation import audit
+                    audit(model, scene, caches[scene.name]['batches'], args, out/'evaluation'/label/scene.name, rows)
                 host.record('assessed:'+scene.name, progress['step'])
         progress['evaluated'].append(label); checkpoint()
     refresh_at = plan.get('wire_recalibration', {}).get('after_bootstrap_step')
@@ -1398,7 +1446,11 @@ def run(args, max_updates, semantic, source, plan):
                                  phase['uniform_finite_steps']//len(train_scenes)) if args.attribute_context else None)
         feedback_visits = set()
         direction_steps = set()
-        if args.directional_protection and phase['phase'] == 'render':
+        if args.sensitive_subspace:
+            from .directional_supervision import selected_steps
+            direction_steps = selected_steps(visits, len(train_scenes), dynamic=True)
+            direction_cal = plan['directional_protection']
+        elif args.directional_protection and phase['phase'] == 'render':
             from .directional_supervision import selected_steps
             direction_steps = selected_steps(visits, len(train_scenes), dynamic=bool(args.dynamic_direction_from))
             if args.dynamic_direction_from:
@@ -1528,6 +1580,9 @@ def run(args, max_updates, semantic, source, plan):
                      if args.stable_context_render and phase['phase'] == 'render' else float('inf'))
             norm = torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad],
                                                  limit, error_if_nonfinite=True)
+            if args.sensitive_subspace and 'directional' in metrics:
+                # 主梯度与方向增量相加后共用一次全局裁剪，两个分量乘同一系数。
+                metrics['directional']['clip_factor'] = min(1., limit/(float(norm)+1.e-6))
             if args.spatial_content and (step == 1 or step % 250 == 0 or (
                     args.spatial_variant != 'base' and step == 2)):
                 for side, mappings in [('tx', model.encoders), ('rx', model.decoders)]:

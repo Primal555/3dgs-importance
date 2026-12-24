@@ -60,9 +60,13 @@ class LayerConfig:
     low_modulation: bool = False
     directional_protection: bool = False
     block_directional_power: bool = False
+    sensitive_subspace: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
+        if type(self.sensitive_subspace) is not bool or (self.sensitive_subspace and (
+                not self.directional_protection or self.block_directional_power or self.rates != THREE_RATES)):
+            raise ValueError('逐点敏感方向使用三档双分支的等能量 q1')
         if type(self.block_directional_power) is not bool or (self.block_directional_power
                                                             and not self.directional_protection):
             raise ValueError('块内跨点功率调配需要启用可逆方向保护')
@@ -154,6 +158,8 @@ class LayerConfig:
             del config['directional_protection']
         if not self.block_directional_power:
             del config['block_directional_power']
+        if not self.sensitive_subspace:
+            del config['sensitive_subspace']
         if not self.attribute_context:
             del config['attribute_context']
         if not self.q2_sender_final_tiers:
@@ -317,8 +323,12 @@ class LayeredAttributeCodec(nn.Module):
         self.protection = None
         if c.directional_protection:
             with torch.random.fork_rng(devices=[]):
-                self.protection = nn.ModuleList(DirectionalProtection(w, block_power=c.block_directional_power)
-                                                for w in self.segment_widths)
+                if c.sensitive_subspace:
+                    from .sensitive_subspace import SensitiveSubspace
+                    self.protection = nn.ModuleList([SensitiveSubspace()])
+                else:
+                    self.protection = nn.ModuleList(DirectionalProtection(w, block_power=c.block_directional_power)
+                                                    for w in self.segment_widths)
         self.active_stage = None
         self.train_semantic = False
 
@@ -515,14 +525,23 @@ class LayeredAttributeCodec(nn.Module):
         if self.protection is not None:
             if encoding_details is not None:
                 encoding_details['canonical'] = torch.cat(segments, -1)
-            segments = [layer(z) for layer, z in zip(self.protection, segments)]
+            if self.layer_config.sensitive_subspace:
+                segments[0] = self.protection[0](segments[0], graph, active, snr)
+                if encoding_details is not None:
+                    encoding_details['direction_graph'] = graph
+            else:
+                segments = [layer(z) for layer, z in zip(self.protection, segments)]
         signal = torch.cat(segments, -1)
         gains = torch.stack(scales, 1)
         return signal, gains
 
-    def undo_protection(self, signal):
+    def undo_protection(self, signal, *, graph=None, active=None, snr=None):
         if self.protection is None or not signal.shape[-1]:
             return signal
+        if self.layer_config.sensitive_subspace:
+            cut = self.prefix_widths[1]
+            restored = self.protection[0](signal[..., :cut], graph, active, snr, inverse=True)
+            return torch.cat((restored, signal[..., cut:]), dim=-1)
         count = self.prefix_widths.index(signal.shape[-1])
         parts = signal.split(self.segment_widths[:count], dim=-1)
         return torch.cat([layer.inverse(z) for layer, z in zip(self.protection, parts)], -1)
@@ -543,7 +562,9 @@ class LayeredAttributeCodec(nn.Module):
             raise ValueError('nonfinite received symbol')
         signal = received.masked_fill(~available, 0)
         if self.protection is not None:
-            signal = self.undo_protection(signal)
+            if graph is None and self.layer_config.sensitive_subspace:
+                graph = neighborhood(self.neighbor, xyz, q > 0)
+            signal = self.undo_protection(signal, graph=graph, active=q > 0, snr=snr)
             if wire_details is not None:
                 wire_details['canonical_received'] = signal
         if self.symbol_power is not None:
@@ -652,6 +673,7 @@ class LayeredAttributeCodec(nn.Module):
         # 这里同一批次收发共享 XYZ16。独立收包（含坐标 JSCC）始终从实际收到的坐标重建图。
         shared = {}
         if (self.layer_config.message_mode == MODE or self.layer_config.spatial_variant == 'surface'
+                or self.layer_config.sensitive_subspace
                 or surface_batch is not None or render_chunks is not None):
             graph = neighborhood(self.neighbor, side, q > 0)
             shared['graph'] = graph
@@ -728,7 +750,7 @@ def configure_stage(model, stage, lr, *, train_semantic=False):
             modules += (model.symbol_power[stage-1],)
     if model.wire_repair is not None and stage != neighbor_stage:
         modules += (model.wire_repair.layers if stage == 'joint' else model.wire_repair.layers[stage-1],)
-    if model.protection is not None and stage != neighbor_stage:
+    if model.protection is not None and (stage == 'joint' or stage <= len(model.protection)):
         modules += (model.protection if stage == 'joint' else model.protection[stage-1],)
     if model.attribute_context is not None and stage != neighbor_stage:
         modules += (model.attribute_context if stage == 'joint' else model.attribute_context[stage-1],)

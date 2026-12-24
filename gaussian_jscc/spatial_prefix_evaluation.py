@@ -45,6 +45,13 @@ def channel_pair(baseline, trial, records, device):
         from .directional_supervision import OBJECTIVE, WIRE_TARGET
         expected = dict(a['channel'], directional_protection=True)
         version = 'directional_coupling_v1'
+        bootstrap = a['bootstrap_objective']
+        if b['channel'].get('sensitive_subspace'):
+            from . import subspace_training
+            expected['sensitive_subspace'] = True
+            version = subspace_training.VERSION
+            OBJECTIVE = subspace_training.OBJECTIVE
+            bootstrap += OBJECTIVE
         if b['channel'].get('block_directional_power'):
             expected['block_directional_power'] = True
             version = 'directional_block_coupling_v1'
@@ -54,8 +61,9 @@ def channel_pair(baseline, trial, records, device):
                 or b['schedule'] != a['schedule'][:2] or b['trained_rates'] != [0, 8]
                 or b['wire_repair'] != dict(a['wire_repair'], auxiliary=WIRE_TARGET)
                 or b['objective'] != a['objective'] + OBJECTIVE
+                or b['bootstrap_objective'] != bootstrap
                 or any(a.get(k) != b.get(k) for k in ('spatial_content', 'attribute_context', 'local_response',
-                                                       'render_stability', 'bootstrap_objective'))):
+                                                       'render_stability'))):
             raise ValueError('方向保护需要同一语义底座、数据、训练轮换和双分支 q1 末步对照')
         return {key: restore_context(saved, records, device, through=1)
                 for key, saved in [('baseline', base), ('spatial', new)]}
@@ -149,6 +157,8 @@ def run(args):
         variant = 'spatial_' + cfg.spatial_variant
     if cfg.directional_protection:
         variant = 'directional_block_q1' if cfg.block_directional_power else 'directional_q1'
+        if cfg.sensitive_subspace:
+            variant = 'sensitive_subspace_q1'
     if cfg.message_mode != 'scalar12':
         variant = 'attribute_messages_' + cfg.message_mode
     if models['spatial'].cfg.context_attention:
