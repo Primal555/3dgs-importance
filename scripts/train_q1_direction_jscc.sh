@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# 同一输出根目录下分别运行 control 和 direction。第二组完成后生成 paired.json。
+# sensitivity 使用同一权重做四种配对交付，只运行给定实验。
 set -euo pipefail
 umask 077
 root=$(realpath "${1:?需要项目数据根目录}")
 out=$(realpath -m "${2:?需要本轮配对实验根目录}")
-arm=${3:?请选择 control 或 direction}
+arm=${3:?请选择 control、direction 或 sensitivity}
 shift 3
-case "$arm" in control|direction) ;; *) echo '请选择 control 或 direction' >&2; exit 2 ;; esac
+case "$arm" in control|direction|sensitivity) ;; *) echo '请选择 control、direction 或 sensitivity' >&2; exit 2 ;; esac
 cd "$(dirname "$0")/.."
 store="$root/output"
 export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1

@@ -62,9 +62,13 @@ class LayerConfig:
     block_directional_power: bool = False
     sensitive_subspace: bool = False
     learned_q1_direction: bool = False
+    q1_render_sensitivity: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
+        if type(self.q1_render_sensitivity) is not bool or (self.q1_render_sensitivity and
+                (not self.learned_q1_direction or self.rates != THREE_RATES)):
+            raise ValueError('渲染敏感度预测需要三档双分支 q1 发送端')
         if type(self.learned_q1_direction) is not bool or (self.learned_q1_direction and (
                 self.spatial_variant != 'split' or self.directional_protection)):
             raise ValueError('端到端 q1 方向学习需要双分支，接收端直接解码')
@@ -166,6 +170,8 @@ class LayerConfig:
             del config['sensitive_subspace']
         if not self.learned_q1_direction:
             del config['learned_q1_direction']
+        if not self.q1_render_sensitivity:
+            del config['q1_render_sensitivity']
         if not self.attribute_context:
             del config['attribute_context']
         if not self.q2_sender_final_tiers:
@@ -178,6 +184,7 @@ class LayerConfig:
         config = self.to_dict()
         config.pop('q2_proxy_samples', None)
         config.pop('learned_q1_direction', None)
+        config.pop('q1_render_sensitivity', None)
         return config
 
     @property
@@ -340,7 +347,11 @@ class LayeredAttributeCodec(nn.Module):
         if c.learned_q1_direction:
             from .direction_distillation import ChannelDirectionSender
             with torch.random.fork_rng(devices=[]):
-                self.direction_sender = ChannelDirectionSender(c.hidden)
+                if c.q1_render_sensitivity:
+                    from .q1_render_sensitivity import SensitivitySender
+                    self.direction_sender = SensitivitySender(c.hidden)
+                else:
+                    self.direction_sender = ChannelDirectionSender(c.hidden)
         self.active_stage = None
         self.train_semantic = False
 

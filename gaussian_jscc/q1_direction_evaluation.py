@@ -1,4 +1,5 @@
 """用实际坐标、增益及属性收包，配对评估 q1 和保留点布局。"""
+from contextlib import nullcontext
 from dataclasses import replace
 
 import torch
@@ -15,6 +16,7 @@ from .online_geometry_scene import BLOCK, decoded_scene
 from .online_geometry_training import read, write
 from .position_delivery import delivered_positions
 from .q1_direction_link import SNR, source_scene
+from .q1_sensitivity_replay import variants
 from .spatial_protection import render_errors
 
 
@@ -35,13 +37,14 @@ def summarize(errors):
 
 
 @torch.no_grad()
-def direction_audit(model, scene, source, tx, rx, cache, chunk, seed):
-    """仅最终存档。测量当前解码器对实际收包的敏感度，方向从未进入损失。"""
+def direction_audit(model, scene, source, tx, rx, cache, chunk, seed, reference=None):
+    """在最终存档上用独立噪声测量方向覆盖率和能量转移。"""
     pilots = scene.cameras[:16]
     if not pilots or model.training:
         raise ValueError('离线方向诊断仅使用训练场景及冻结的最终模型')
     draws = [seed+8192*i for i in range(4)]
-    gram = estimate(model, tx, rx, source, pilots, draws, 4, chunk, seed+1, 'q1 direction audit')
+    gram = estimate(model, reference if reference is not None else tx, rx, source, pilots,
+                    draws, 4, chunk, seed+1, 'q1 direction audit')
     ref = leading(gram)[..., :4].contiguous()
     valid = gram.diagonal(dim1=-2, dim2=-1).sum(-1) > 0
     device = model.attr_mean.device
@@ -73,7 +76,8 @@ def direction_audit(model, scene, source, tx, rx, cache, chunk, seed):
     if offset != len(scene.raw) or not torch.isfinite(total) or total <= 0:
         raise ValueError('最终敏感度审计点数或能量无效')
     stats = frame_statistics(torch.cat(bases), ref.to(device), valid.to(device), gram)
-    return dict(measured_overlap=stats['teacher_overlap'], pair_overlap=stats['pair_overlap'],
+    return dict(reference='off' if reference is not None else 'learned',
+                measured_overlap=stats['teacher_overlap'], pair_overlap=stats['pair_overlap'],
                 measured_coverage=stats['validation_coverage'], responsive=stats['supervised'],
                 sensitive_energy_change_percent=float(100*(after-before)/total),
                 replay_max_abs=peak, views=[str(cam.image_name) for cam in pilots], draws=draws)
@@ -100,28 +104,55 @@ def evaluate(model, geometry, scene, args, folder, *, test, mixed, index, cache=
         labels = torch.ones(len(scene.raw), dtype=torch.long)
     fields = AllocationUses(source, labels, 1).fields
     batch = scene.record['blocks_per_batch']
-    tx = Transmission(model, source, labels, batch, args.eval_blocks)
+    paired = model.layer_config.q1_render_sensitivity
+    captured = []
+    route = (model.direction_sender.route(capture=lambda *parts: captured.append(parts))
+             if paired else nullcontext())
+    with route:
+        tx = Transmission(model, source, labels, batch, args.eval_blocks)
+    alternatives, audit = variants(tx, captured, seed+30000000) if paired else ({}, None)
     if fields['attributes'] != 8*len(tx.clean.tiers):
         raise ValueError('q1 交付的复符号数与实际保留点数不一致')
-    errors, powers, draws = [], [], []
+    errors = {key: [] for key in ('learned', *alternatives)}
+    powers, draws = [], []
     for trial in range(args.trials):
         draw = seed+trial*1024
         packet, rx = receive(geometry, model, source, tx, draw, fields)
-        finite = decoded_scene(model, tx.clean, replace(rx, power=0.), args.eval_blocks)
-        noisy = decoded_scene(model, packet, rx, args.eval_blocks)
-        points = torch.stack((finite, noisy))
-        views = ((c, scene.reference.get(c, points.device), c.original_image[:3].to(points.device))
-                 for c in cameras)
-        errors.append(render_errors(points, source, views).tolist())
+        # 只接收一次几何和增益，四路按相同原始槽位及种子生成同一份 AWGN。
+        for key, path_tx in [('learned', tx), *alternatives.items()]:
+            observed = packet if key == 'learned' else path_tx.draw(model, draw)
+            finite = decoded_scene(model, path_tx.clean, replace(rx, power=0.), args.eval_blocks)
+            noisy = decoded_scene(model, observed, rx, args.eval_blocks)
+            points = (finite, noisy)
+            device = finite.device
+            del finite, noisy, observed
+            views = ((c, scene.reference.get(c, device), c.original_image[:3].to(device))
+                     for c in cameras)
+            errors[key].append(render_errors(points, source, views).tolist())
+            del points
         powers.append(float(rx.power))
         draws.append(draw)
-        del points, finite, noisy, packet
+        del packet
     result = dict(scene=scene.name, layout=layout, split='test' if test else 'validation',
                   views=[str(c.image_name) for c in cameras], draws=draws, estimated_power=powers,
-                  fields=fields, uses=sum(fields.values()), per_trial_view_mse=errors, **summarize(errors))
+                  fields=fields, uses=sum(fields.values()), per_trial_view_mse=errors['learned'],
+                  **summarize(errors['learned']))
+    if paired:
+        result['protection_audit'] = audit
+        result['paired'] = {}
+        for key in alternatives:
+            scores = summarize(errors[key])
+            delta = {ref: {name: result[ref][name]-scores[ref][name] for name in ('awgn', 'finite', 'gap')}
+                     for ref in ('source', 'photo')}
+            result['paired'][key] = dict(**scores, learned_minus_variant=delta, uses=result['uses'])
+        result['paired_per_trial_view_mse'] = {k: errors[k] for k in alternatives}
+        print(f"{scene.name} {layout} photo AWGN learned minus " +
+              ' '.join(f"{k}={v['learned_minus_variant']['photo']['awgn']:+.4f}"
+                       for k, v in result['paired'].items()), flush=True)
     if cache is not None and not mixed and model.direction_sender is not None:
         result['directions'] = direction_audit(model, scene, source, tx, rx, cache,
-                                               args.eval_blocks, seed+20000000)
+                                               args.probe_blocks if paired else args.eval_blocks,
+                                               seed+20000000, alternatives.get('off'))
     write(path, result)
     print(f"{scene.name} {layout} {result['split']} AWGN "
           f"{result['source']['awgn']:.4f}/{result['photo']['awgn']:.4f} dB "

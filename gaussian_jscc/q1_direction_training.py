@@ -84,7 +84,12 @@ class RenderProbe:
     """在原始渲染 VJP 上分别记录方向和增益梯度，统计本身不改变更新。"""
     def __init__(self, task, sender):
         self.task = task
-        self.params = (sender.output.weight, sender.strength.weight)
+        if hasattr(sender, 'estimator'):
+            self.names = ('render_gain_grad',)
+            self.params = (sender.strength.weight,)
+        else:
+            self.names = ('render_direction_grad', 'render_gain_grad')
+            self.params = (sender.output.weight, sender.strength.weight)
         self.sums = [torch.zeros_like(p) for p in self.params]
 
     def backward_scene(self, scene):
@@ -106,7 +111,8 @@ def render_step(model, scene, cache, bank, cameras, scales, args, visit, finite,
         task = PerceptualMultiViewRenderTask(cameras, scene.reference, scene.degree,
                                              scene.white_background, distortion)
     probe = None
-    if model.direction_sender is not None and (visit <= 2 or visit % 50 == 0):
+    if (model.direction_sender is not None and not getattr(model.direction_sender, 'bypass', False)
+            and (visit <= 2 or visit % 50 == 0)):
         probe = RenderProbe(task, model.direction_sender)
     centers = torch.stack([c.camera_center for c in scene.cameras]).to(device)
     parts = [slice(i, i+args.render_blocks) for i in range(0, len(cache), args.render_blocks)]
@@ -135,8 +141,7 @@ def render_step(model, scene, cache, bank, cameras, scales, args, visit, finite,
         if key+'_loss' in stats:
             stats[key] = stats.pop(key+'_loss')
     if probe:
-        stats.update(render_direction_grad=float(probe.sums[0].norm()),
-                     render_gain_grad=float(probe.sums[1].norm()))
+        stats.update({k: float(g.norm()) for k, g in zip(probe.names, probe.sums)})
     return loss, stats, batch.seed
 
 
@@ -158,8 +163,14 @@ def update(model, optimizer, scene, cache, bank, cameras, scales, args, phase, v
         raise FloatingPointError('q1 信道重建损失无效')
     if model.direction_sender is not None:
         head = model.direction_sender
-        metrics.update(direction_grad=float(head.output.weight.grad.norm()),
-                       gain_grad=float(head.strength.weight.grad.norm()))
+        if hasattr(head, 'estimator'):
+            if any(p.grad is not None for p in head.estimator.parameters()):
+                raise RuntimeError('主损失误更新了敏感度预测器')
+            metrics.update(protection_enabled=not head.bypass,
+                           gain_grad=None if head.bypass else float(head.strength.weight.grad.norm()))
+        else:
+            metrics.update(direction_grad=float(head.output.weight.grad.norm()),
+                           gain_grad=float(head.strength.weight.grad.norm()))
     limit = args.render_grad_limit if phase == 'render' else math.inf
     norm = float(torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad],
                                                 limit, error_if_nonfinite=True))
