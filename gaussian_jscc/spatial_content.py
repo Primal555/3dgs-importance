@@ -112,7 +112,7 @@ class SpatialContentMapping(ChannelMapping):
                                                            surface=surface)
                                           for _ in self.blocks[1:])
 
-    def forward(self, value, snr, *, graph, active, previous, noise_features=None):
+    def forward(self, value, snr, *, graph, active, previous, noise_features=None, return_hidden=False):
         if graph is None or not math.isfinite(float(snr)):
             raise ValueError('信道内部空间交互需要可见点的邻接图和有限 SNR')
         condition = self.snr(value.new_full((*value.shape[:-1], 1), float(snr)/20))
@@ -121,4 +121,5 @@ class SpatialContentMapping(ChannelMapping):
             inputs = exchange(hidden, condition, graph, active, previous, noise_features,
                               own_skip=self.own_skip and i == 1)
             hidden = self.blocks[i](*inputs)
-        return self.readout(hidden)
+        output = self.readout(hidden)
+        return (output, hidden) if return_hidden else output

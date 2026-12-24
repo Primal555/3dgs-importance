@@ -135,16 +135,22 @@ class OnlineGeometry(nn.Module):
             dense = observations.new_zeros(*gains.shape, 4)
             dense[live] = observations
             observations = dense
-        received = self.gain_prior.receive_tensor(observations, self.gain_curve, table, power/3)
-        if self.gain_normalizer is not None:
-            received = self.gain_normalizer.decode(received)
+        received = self.decode_gains(observations, table, power)
         if live is not None:
             received.masked_fill_(~live, 1.)
-        bounds = torch.cat((geom.lower, geom.span)).to(gains.device)
+        return self.frame_packet(geom, received, copies, power, db, seed)
+
+    def decode_gains(self, observations, table, power):
+        received = self.gain_prior.receive_tensor(observations, self.gain_curve, table, power/3)
+        return received if self.gain_normalizer is None else self.gain_normalizer.decode(received)
+
+    @torch.no_grad()
+    def frame_packet(self, geom, received, copies, power, db, seed):
+        bounds = torch.cat((geom.lower, geom.span)).to(copies.device)
         table = self.frame_curve.dictionary()
         wave = world_signal(bounds, self.frame_curve, table, seed+36, db)
         frame = world_tensor(wave, self.frame_curve, table, power)
-        return (frame, received, power, pilot(gains, seed, db),
+        return (frame, received, power, pilot(copies, seed, db),
                 dict(pilot=32, gain=copies.numel()//2, frame=wave.numel()//2))
 
     def coarse_centers(self, points, counts, geom, frame, power, db, seed):
@@ -269,8 +275,13 @@ class OnlineGeometry(nn.Module):
             raise ValueError('位移接收对照仅用于冻结权重的坐标树评估')
         if return_tree and return_offsets:
             raise ValueError('请选择一种位移返回格式')
-        frame, received, power, pilot_power, fields = self.common(geom, gains, db, seed,
-                                                                 gain_counts=gain_counts)
+        common = self.common(geom, gains, db, seed, gain_counts=gain_counts)
+        return self.decode_coordinates(points, counts, geom, db, seed, common, return_offsets=return_offsets,
+                                       return_tree=return_tree, relative_probe=relative_probe)
+
+    def decode_coordinates(self, points, counts, geom, db, seed, common, *, return_offsets=False,
+                           return_tree=False, relative_probe=None):
+        frame, received, power, pilot_power, fields = common
         centers, high = self.upper(points, counts, geom, frame, power, db, seed)
         if len(points) == 1:
             # The sole leaf is the root itself. There is no displacement or range stream.

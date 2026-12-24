@@ -1,4 +1,4 @@
-"""冻结 q1 后，在发送端从内容和邻域预测四维保护子空间。"""
+"""从发送端内容和邻域学习四维保护子空间，支持离线蒸馏和信道端到端训练。"""
 from dataclasses import dataclass
 import math
 
@@ -44,7 +44,7 @@ class DirectionSender(nn.Module):
         self.output = nn.Linear(256, RANK*WIDTH)
         self.register_buffer('axes', torch.eye(WIDTH)[:RANK].contiguous(), persistent=False)
 
-    def forward(self, features, ids, valid, position, snr=10.):
+    def representation(self, features, ids, valid, position, snr, *, hidden=None):
         attrs, y, z = features.split([56, 128, WIDTH], -1)
         level = energy(z).log1p()
         cond = torch.cat((level, torch.full_like(level, snr/20.)), -1)
@@ -56,9 +56,46 @@ class DirectionSender(nn.Module):
         peers = (edge[..., 1:]*weights.unsqueeze(-1)).sum(-2)
         x = self.fusion(torch.cat((own, peers), -1))
         x = x + torch.cat((self.self_path(own), self.peer_path(peers)), -1)
+        if hidden is not None:
+            x = x + hidden
         for layer in self.blocks:
             x = x + layer(x)
+        return x
+
+    def forward(self, features, ids, valid, position, snr=10.):
+        x = self.representation(features, ids, valid, position, snr)
         return orthogonal_frame(self.output(x).unflatten(-1, (RANK, WIDTH)), self.axes)
+
+
+class ChannelDirectionSender(DirectionSender):
+    """发送端独有的四方向功率调配。方向和增益均只通过信道重建目标学习。"""
+    def __init__(self, hidden):
+        super().__init__()
+        self.channel_hidden = mlp(hidden, 256)
+        self.strength = nn.Linear(256, RANK)
+        # 初始轻度放大，保证第一步方向和增益都有梯度。幅度上限沿用原实验的两倍。
+        nn.init.normal_(self.strength.weight, std=.005)
+        nn.init.constant_(self.strength.bias, -2.)
+
+    def forward(self, attributes, latent, hidden, z, graph, active, snr, details=None):
+        if attributes is None or attributes.shape != (*active.shape, 56):
+            raise ValueError('q1 方向发送端需要每个高斯的 56 维源属性')
+        valid = graph.valid & active.unsqueeze(-1) & gather(active, graph.ids)
+        features = torch.cat((attributes, latent, z), -1).masked_fill(~active[..., None], 0.)
+        x = self.representation(features, graph.ids, valid, graph.position, snr, hidden=self.channel_hidden(hidden))
+        u = orthogonal_frame(self.output(x).unflatten(-1, (RANK, WIDTH)), self.axes)
+        gain = self.strength(x).sigmoid()
+        projected = (u * z.unsqueeze(-1)).sum(-2)
+        scaled = z + (u * (gain * projected).unsqueeze(-2)).sum(-1)
+        norm = torch.linalg.vector_norm
+        scale = norm(z, dim=-1, keepdim=True).clamp_min(1.e-20) / norm(
+            scaled, dim=-1, keepdim=True).clamp_min(1.e-20)
+        sent = (scaled * scale).masked_fill(~active[..., None], 0.)
+        if details is not None:
+            # 只供发送端统计。码字修复的目标为实际发射波形。
+            details.update(direction_basis=u.detach(), direction_gain=gain.detach(),
+                           unprotected=z.detach())
+        return sent
 
 
 def overlap(a, b):

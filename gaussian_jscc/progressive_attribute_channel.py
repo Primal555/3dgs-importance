@@ -61,9 +61,13 @@ class LayerConfig:
     directional_protection: bool = False
     block_directional_power: bool = False
     sensitive_subspace: bool = False
+    learned_q1_direction: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
+        if type(self.learned_q1_direction) is not bool or (self.learned_q1_direction and (
+                self.spatial_variant != 'split' or self.directional_protection)):
+            raise ValueError('端到端 q1 方向学习需要双分支，接收端直接解码')
         if type(self.sensitive_subspace) is not bool or (self.sensitive_subspace and (
                 not self.directional_protection or self.block_directional_power or self.rates != THREE_RATES)):
             raise ValueError('逐点敏感方向使用三档双分支的等能量 q1')
@@ -160,6 +164,8 @@ class LayerConfig:
             del config['block_directional_power']
         if not self.sensitive_subspace:
             del config['sensitive_subspace']
+        if not self.learned_q1_direction:
+            del config['learned_q1_direction']
         if not self.attribute_context:
             del config['attribute_context']
         if not self.q2_sender_final_tiers:
@@ -171,6 +177,7 @@ class LayerConfig:
     def receiver_config(self):
         config = self.to_dict()
         config.pop('q2_proxy_samples', None)
+        config.pop('learned_q1_direction', None)
         return config
 
     @property
@@ -329,6 +336,11 @@ class LayeredAttributeCodec(nn.Module):
                 else:
                     self.protection = nn.ModuleList(DirectionalProtection(w, block_power=c.block_directional_power)
                                                     for w in self.segment_widths)
+        self.direction_sender = None
+        if c.learned_q1_direction:
+            from .direction_distillation import ChannelDirectionSender
+            with torch.random.fork_rng(devices=[]):
+                self.direction_sender = ChannelDirectionSender(c.hidden)
         self.active_stage = None
         self.train_semantic = False
 
@@ -435,7 +447,7 @@ class LayeredAttributeCodec(nn.Module):
         return total / samples
 
     def encode(self, y, q, snr, *, first_block=0, q2_proxy=None, xyz=None, q2_adjust=None, graph=None,
-               encoding_details=None):
+               encoding_details=None, source_attributes=None):
         """Encode a fixed delivery plan; each layer uses its actual donors.
 
         Progressive reception caps this plan at a layer boundary. It preserves
@@ -478,6 +490,9 @@ class LayeredAttributeCodec(nn.Module):
             if j == 3 and self.matcher is not None:
                 pair = self.matcher.layout(xyz, q)
                 raw = self.encoders[j-1](pair.transform(inputs), snr, pair.high)
+            elif j == 1 and self.direction_sender is not None:
+                raw, hidden = self.encoders[0](inputs, snr, graph=graph, active=donors,
+                                               previous=None, return_hidden=True)
             elif self.layer_config.spatial_content:
                 raw = self.encoders[j-1](inputs, snr, graph=graph, active=donors,
                                          previous=states[-1] if states else None)
@@ -492,6 +507,9 @@ class LayeredAttributeCodec(nn.Module):
             if power is not None:
                 raw = power.amplify(raw, donors)
             signal, gain = normalize_segment(raw, donors, self.layer_config.power_floor)
+            if j == 1 and self.direction_sender is not None:
+                signal = self.direction_sender(source_attributes, y, hidden, signal, graph, donors,
+                                               snr, encoding_details)
             segments.append(signal)
             scales.append(gain)
             if j < highest:
@@ -684,7 +702,7 @@ class LayeredAttributeCodec(nn.Module):
                     graph.planes = surface_batch['planes'] = fit_planes(graph)
         details = {}
         z, scales = self.encode(y, q, condition, first_block=first_block, q2_proxy=q2_proxy, xyz=side,
-                                encoding_details=details, **shared)
+                                encoding_details=details, source_attributes=features[..., 3:59], **shared)
         if render_chunks is not None and not noiseless:
             tier = self.active_stage
             if (tier not in (1, 2, 3) or self.wire_repair is None or not self.wire_repair.training
@@ -752,6 +770,8 @@ def configure_stage(model, stage, lr, *, train_semantic=False):
         modules += (model.wire_repair.layers if stage == 'joint' else model.wire_repair.layers[stage-1],)
     if model.protection is not None and (stage == 'joint' or stage <= len(model.protection)):
         modules += (model.protection if stage == 'joint' else model.protection[stage-1],)
+    if model.direction_sender is not None and stage in ('joint', 1):
+        modules += (model.direction_sender,)
     if model.attribute_context is not None and stage != neighbor_stage:
         modules += (model.attribute_context if stage == 'joint' else model.attribute_context[stage-1],)
     for module in modules:

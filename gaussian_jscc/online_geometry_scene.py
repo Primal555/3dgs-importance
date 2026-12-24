@@ -108,7 +108,8 @@ def encode_block_batch(scene, attr, raw, plan, first_block):
     f = F.pad(f, (0, 0, 0, -len(f) % BLOCK)).reshape(-1, BLOCK, f.shape[-1])
     y = attr.semantic.encode(f, plan > 0)
     exact = delivered_positions(f[..., :3], plan, attr.cfg)
-    code, scale = attr.encode(y, plan, 10., first_block=first_block, xyz=exact)
+    options = dict(source_attributes=f[..., 3:]) if getattr(attr, 'direction_sender', None) is not None else {}
+    code, scale = attr.encode(y, plan, 10., first_block=first_block, xyz=exact, **options)
     return code, scale, y, exact
 
 
