@@ -112,22 +112,36 @@ def test_abc_replay_agrees_with_separate_receiver(content, monkeypatch, tmp_path
     monkeypatch.setattr(replay, 'render_errors', measure)
     monkeypatch.setattr(replay, 'receiver_batches', lambda *args: [
         (slice(None), None, live, None, scales, q, xyz)])
-    reference = dict(natural=measure(torch.stack([decode(clean+x) for x in noise])).tolist(),
-                     zero=measure(decode(clean)[None]).tolist())
-    tx = SimpleNamespace(clean=SimpleNamespace(received=clean))
-    rx = SimpleNamespace(frame=torch.cat((geom.lower, geom.span)), power=.1, unit=xyz)
+    original = measure(torch.stack([decode(clean+x) for x in noise]))
+    zero = measure(decode(clean)[None])
+    reference = dict(natural=(original*1.1).tolist(), zero=(zero*1.2).tolist())
+    tx = SimpleNamespace(clean=SimpleNamespace(received=clean),
+                         draw=lambda attr, i: SimpleNamespace(received=clean+noise[i]))
+    noise = clean+noise-clean
+    rx = SimpleNamespace(frame=torch.cat((geom.lower, geom.span)), power=.1, unit=xyz, gains=scales)
+    monkeypatch.setattr(replay, 'decoded_scene', lambda attr, p, rx, b: decode(p.received))
     scene = SimpleNamespace(name='toy', raw=f.flatten(0, 1)[live.flatten()])
     cache = fixture(1, len(clean)+1)
     archive = dict(mse_view_trial_reference=reference, uses=1, fields={})
-    bundle = replay.Replay(scene, tx, rx, [], archive, cache, noise, torch.eye(16).expand(len(clean), -1, -1))
+    digest = replay.packet_digest(clean, noise, rx)
+    bundle = replay.Replay(scene, tx, rx, [], archive, cache, noise, torch.eye(16).expand(len(clean), -1, -1),
+                           tuple(range(len(noise))), digest)
     args = SimpleNamespace(out=tmp_path, eval_chunk=2, forward_blocks=1)
     (tmp_path/'toy').mkdir()
     net = dd.DirectionSender()
     for group, sender in [('B', None), ('C', net)]:
         result = replay.evaluate(args, model, bundle, sender=sender, step=600 if sender else 0)
+        if sender is None:
+            assert result['replay_max_db'] < .01 and result['historical_natural_max_db'] > .1
+        torch.testing.assert_close(torch.as_tensor(result['mse_view_trial_reference']['zero'], dtype=torch.double), zero)
         frame = bundle.reference if sender is None else cache.predict(net, 1)
         for pct in (5, 12):
             obs = dd.exact_replay(clean, noise, frame, bundle.reference, pct)[0]
             expected = measure(torch.stack([decode(v) for v in obs]))
             actual = result['mse_view_trial_reference'][f'{group}_{pct}']
             torch.testing.assert_close(torch.as_tensor(actual, dtype=torch.double), expected, atol=1.e-6, rtol=2.e-5)
+    different = replace(bundle, packet_hash=replay.packet_digest(clean, -noise, rx))
+    with pytest.raises(ValueError, match='续训收包变化'):
+        replay.evaluate(args, model, different)
+    with pytest.raises(ValueError, match='本机原接收器'):
+        replay.check_baseline(model, bundle, dict(natural=(original*1.1).tolist()), 2)

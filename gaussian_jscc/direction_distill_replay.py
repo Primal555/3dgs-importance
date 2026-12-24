@@ -1,5 +1,6 @@
 """同一双分支 q1、坐标 JSCC 收包、属性噪声和验证相机上的 A/B/C 回放。"""
 from dataclasses import dataclass
+from hashlib import sha256
 
 import numpy as np
 import torch
@@ -15,7 +16,7 @@ from .context_wire_experiment import receive
 from .data import Geometry
 from .direction_distillation import exact_replay, frame_statistics, sender_cache, teacher_labels
 from .displacement_evaluation import restore_context
-from .online_geometry_scene import receiver_batches, sources
+from .online_geometry_scene import decoded_scene, receiver_batches, sources
 from .online_geometry_training import digest, load, read, write
 from .semantic_attribute_codec import reuse_decoder_geometry
 from .spatial_noise_paths import Receiver, pack, raw
@@ -50,6 +51,8 @@ class Replay:
     cache: object
     noise: torch.Tensor
     gram: torch.Tensor
+    draws: tuple
+    packet_hash: str
 
     @property
     def reference(self):
@@ -64,6 +67,16 @@ def real_views(scene, names, device):
     # 参考图和照片在主机只保留一份。按场景搬到 GPU，每档功率共用。
     lookup, ref = scene.views(selected=names)
     return [(lookup[k], ref.get(lookup[k], device).cpu(), photo(lookup[k], 'cpu')) for k in names]
+
+
+def packet_digest(clean, noise, rx):
+    # 同一个种子跨 GPU 可能生成不同的属性噪声和坐标收包。续训前核对实际张量。
+    key = sha256()
+    for t in (clean, noise, rx.unit, rx.frame, rx.gains, rx.power):
+        x = torch.as_tensor(t).detach().cpu().contiguous().numpy()
+        key.update(str((x.shape, x.dtype)).encode())
+        key.update(x.tobytes())
+    return key.hexdigest()
 
 
 @torch.no_grad()
@@ -118,7 +131,8 @@ def prepare(args, hashes):
         if saved['teacher'] != hashes[f'{name}/directions.pt']:
             raise ValueError('验证敏感度与教师存档不匹配')
         noise = torch.stack([tx.draw(attr, seed).received-tx.clean.received for seed in plan['attribute_draws']])
-        prepared[name] = Replay(scene, tx, rx, views, archive, cache, noise, saved['gram'])
+        prepared[name] = Replay(scene, tx, rx, views, archive, cache, noise, saved['gram'],
+                                tuple(plan['attribute_draws']), packet_digest(tx.clean.received, noise, rx))
     return attr, prepared
 
 
@@ -143,6 +157,45 @@ def render_paths(attr, bundle, signals, chunk):
 
 
 @torch.no_grad()
+def check_baseline(attr, bundle, errors, chunk):
+    """逐次运行原接收器，检查同卡批量回放。历史跨卡差异单独记录。"""
+    tx, rx, scene = bundle.tx, bundle.rx, bundle.scene
+    views = [(c, x.to(bundle.noise.device), y.to(bundle.noise.device)) for c, x, y in bundle.views]
+    points = []
+    for seed, eps in zip(bundle.draws, bundle.noise, strict=True):
+        packet = tx.draw(attr, seed)
+        if not torch.equal(packet.received-tx.clean.received, eps):
+            raise ValueError(f'{scene.name} 验证噪声与实际收包不同')
+        points.append(decoded_scene(attr, packet, rx, chunk))
+    points.append(decoded_scene(attr, tx.clean, rx, chunk))
+    direct = render_errors(torch.stack(points), scene, views).double().cpu()
+    actual = torch.as_tensor(errors['natural'], dtype=torch.float64)
+    if actual.shape != direct[:, :-1].shape:
+        raise ValueError(f'{scene.name} 缺少直接回放视角或噪声试次')
+    diff = (10*(actual/direct[:, :-1]).log10()).abs().max()
+    if not torch.isfinite(diff) or diff > .01:
+        raise ValueError(f'{scene.name} A 组与本机原接收器逐视角最大偏差 {float(diff):.6g} dB')
+    errors['zero'] = direct[:, -1:].tolist()
+    metrics = dict(replay_max_db=float(diff))
+    for key in ('natural', 'zero'):
+        old = torch.as_tensor(bundle.archive['mse_view_trial_reference'][key], dtype=torch.float64)
+        now = torch.as_tensor(errors[key], dtype=torch.float64)
+        if old.shape != now.shape:
+            raise ValueError(f'{scene.name} 历史回放视角或试次不匹配')
+        delta = 10*(old/now).log10()
+        metrics[f'historical_{key}_max_db'] = float(delta.abs().max())
+        metrics[f'historical_{key}_delta_db'] = delta.mean((0, 1)).tolist()
+    return metrics
+
+
+def paired_result(path, bundle):
+    result = read(path)
+    if result.get('packet_hash') != bundle.packet_hash:
+        raise ValueError(f'{bundle.scene.name} 续训收包变化，需重新生成配对验证')
+    return result
+
+
+@torch.no_grad()
 def evaluate(args, attr, bundle, *, sender=None, step=0):
     name = bundle.scene.name
     out = args.out/name
@@ -150,7 +203,7 @@ def evaluate(args, attr, bundle, *, sender=None, step=0):
     key = 'B' if fixed else 'C'
     path = out/('baseline.json' if fixed else f'step_{step:06}.json')
     if path.exists():
-        return read(path)
+        return paired_result(path, bundle)
     u = bundle.reference if fixed else bundle.cache.predict(sender, args.forward_blocks)
     metrics = frame_statistics(u, bundle.reference, bundle.visible, bundle.gram)
     clean = bundle.tx.clean.received
@@ -163,15 +216,12 @@ def evaluate(args, attr, bundle, *, sender=None, step=0):
         signals[label], audits[label] = exact_replay(clean, bundle.noise, u, bundle.reference, pct)
     errors = render_paths(attr, bundle, signals, args.eval_chunk)
     if fixed:
-        old = torch.as_tensor(bundle.archive['mse_view_trial_reference']['natural'], dtype=torch.float64)
-        actual = torch.as_tensor(errors['natural'], dtype=torch.float64)
-        if actual.shape != old.shape or (10*(actual/old).log10()).abs().max() > .01:
-            raise ValueError(f'{name} A 组与历史同噪声逐视角回放误差超过 0.01 dB')
-        metrics['replay_max_db'] = float((10*(actual/old).log10()).abs().max())
+        metrics.update(check_baseline(attr, bundle, errors, args.eval_chunk))
     else:
-        errors['natural'] = read(out/'baseline.json')['mse_view_trial_reference']['natural']
-    errors['zero'] = bundle.archive['mse_view_trial_reference']['zero']
+        baseline = paired_result(out/'baseline.json', bundle)['mse_view_trial_reference']
+        errors.update({k: baseline[k] for k in ('natural', 'zero')})
     result = dict(scene=name, step=step, references=['source', 'photo'], **metrics, audit=audits,
+                  packet_hash=bundle.packet_hash,
                   fields=bundle.archive['fields'], uses=bundle.archive['uses'],
                   mse_view_trial_reference=errors, **scores(errors))
     write(path, result)
