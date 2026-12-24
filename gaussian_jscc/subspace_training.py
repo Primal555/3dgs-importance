@@ -1,4 +1,4 @@
-"""训练相机的整场投影、当前接收链的雅可比回传和逐次双组梯度校准。"""
+"""训练相机的整场投影、当前接收链的雅可比回传和逐次方向梯度校准。"""
 from itertools import accumulate
 import math
 
@@ -18,7 +18,7 @@ HEAD_RATIO = 1.
 ENCODER_RATIO = .2
 
 
-def protocol(schedule, count):
+def protocol(schedule, count, *, head_only=False):
     from .attribute_context_layout import context_visits
     counts = {}
     for phase in schedule:
@@ -26,13 +26,17 @@ def protocol(schedule, count):
         steps = selected_steps(visits, count, dynamic=True)
         mixed = sum(visits[(s-1)//count][1] for s in steps)
         counts[phase['phase']] = dict(total=len(steps), uniform=len(steps)-mixed, retention=mixed)
-    return dict(version=VERSION, rank=RANK, amplitude=GAIN, energy='per active Gaussian after RMS',
+    settings = dict(version=VERSION, rank=RANK, amplitude=GAIN, energy='per active Gaussian after RMS',
                 receiver='independent basis from received q1 energy, local geometry and nominal SNR',
                 teacher='training RGB projection at frozen clean attributes in bootstrap, online in render',
                 cached_groups=GROUPS, views_per_probe=VIEWS, updates=counts, stride_global_awgn=2,
                 calibration='recompute both norms on every selected update after complete replay',
                 head_ratio=HEAD_RATIO, encoder_ratio=ENCODER_RATIO,
                 head_loss='alignment + projected noise', encoder_loss='projected noise')
+    if head_only:
+        settings.update(head_only=True, encoder_ratio=0., encoder_loss=None,
+                        calibration='recompute head gradient norms on every selected update after complete replay')
+    return settings
 
 
 class AttributeProbes:
@@ -117,18 +121,19 @@ def inject(params, extra, target):
 
 
 class SubspaceUpdate:
-    """独立抽取第二份 AWGN。只分离雅可比教师，保留原码字和编码器的计算图。"""
+    """独立抽取第二份 AWGN。分离辅助分支时，主重建路径仍通过保护层更新编码器。"""
 
-    def __init__(self, model, snr, seed, *, task=None, scene=None, cameras=None, sample=None):
+    def __init__(self, model, snr, seed, *, task=None, scene=None, cameras=None, sample=None, head_only=False):
         self.task, self.scene, self.snr = task, scene, snr
         self.layer = model.protection[0]
         self.head = tuple(self.layer.parameters())
         self.encoder = tuple(model.encoders[0].parameters()) + tuple(model.attribute_context[0].sender.parameters())
-        self.params = self.head + self.encoder
+        self.head_only = head_only
+        self.params = self.head if head_only else self.head + self.encoder
         self.grads = [torch.zeros_like(p) for p in self.params]
         self.rng = torch.Generator(device=self.head[0].device).manual_seed(seed)
         self.offset = 0
-        self.sums = self.head[0].new_zeros(10, dtype=torch.float64)
+        self.sums = self.head[0].new_zeros(11, dtype=torch.float64)
         if sample is not None:
             self.probe, self.names = sample
         else:
@@ -148,6 +153,8 @@ class SubspaceUpdate:
         active = q > 0
         g = g.detach().masked_fill(~active.unsqueeze(-1), 0.)
         z, graph = wire['canonical'], wire['direction_graph']
+        if self.head_only:
+            z = z.detach()
         parts = (len(z),) if q1_chunks is None else q1_chunks
         noise = torch.zeros_like(z)
         noise[active] = torch.cat([channel(torch.zeros_like(x[a]), self.snr, 'awgn', self.rng)
@@ -172,25 +179,33 @@ class SubspaceUpdate:
                 buf.add_(grad)
             for buf, grad in zip(self.grads[:len(self.head)], head_grads, strict=True):
                 buf.add_(grad)
-            moved = project(sent, tx).square().sum()-project(z, tx).square().sum()
+            before = project(z, tx).square().sum()
+            after = project(sent, tx).square().sum()
             self.sums.add_(torch.stack((trace, alignment, gt.square().sum(), gr.square().sum(),
                                         (gt-gr).square().sum(), projected_error, projected(noise),
                                         projected(transform(obs, tx, inverse=True)-z),
-                                        moved, z.square().sum())).double())
+                                        before, after, z.square().sum())).double())
 
     def finish(self):
         if self.offset != len(self.probe):
             raise RuntimeError('整场投影梯度与重放点数不一致')
-        trace, align, tx, rx, mismatch, error, plain, exact, moved, power = self.sums.tolist()
+        trace, align, tx, rx, mismatch, error, plain, exact, before, after, power = self.sums.tolist()
         if not all(math.isfinite(x) for x in self.sums.tolist()):
             raise FloatingPointError('方向监督诊断出现非有限值')
         split = len(self.head)
         head = inject(self.head, self.grads[:split], HEAD_RATIO)
-        encoder = inject(self.encoder, self.grads[split:], ENCODER_RATIO)
+        if self.head_only:
+            main = torch.stack([p.grad.square().sum() for p in self.encoder if p.grad is not None]).sum().sqrt()
+            encoder = dict(enabled=False, target=0., ratio=0., main_norm=float(main), added_norm=0.,
+                           auxiliary_norm=0., weight=0., cosine=None, skipped=True)
+        else:
+            encoder = inject(self.encoder, self.grads[split:], ENCODER_RATIO)
         return dict(head=head, encoder=encoder, views=self.names,
                     alignment_loss=align/trace if trace else None,
                     noise_loss=error/(trace*10**(-self.snr/10)/2) if trace else None,
                     tx_coverage=tx/trace if trace else None, rx_coverage=rx/trace if trace else None,
                     mismatch=mismatch/trace if trace else None, projected_noise_ratio=error/plain if plain else None,
                     shared_basis_noise_ratio=exact/plain if plain else None,
-                    predicted_energy_transfer=moved/power if power else None)
+                    predicted_energy_before=before/power if power else None,
+                    predicted_energy_after=after/power if power else None,
+                    predicted_energy_transfer=(after-before)/power if power else None)

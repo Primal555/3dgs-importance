@@ -105,6 +105,19 @@ def test_schedule_and_pair(monkeypatch):
     assert plan['total_updates'] == 19122
     settings = plan['directional_protection']
     assert [settings['updates'][k]['total'] for k in ('bootstrap', 'render')] == [7500, 468]
+    head_flags = flags+' --direction-head-only'
+    head = make(head_flags)
+    paused = make(head_flags+' --pause-after-q1-bootstrap')
+    assert entry.resume_plan(paused['plan'], head['plan']) == head['plan']
+    with pytest.raises(ValueError, match='resume'):
+        entry.resume_plan(plan, head['plan'])
+    with pytest.raises(ValueError, match='sensitive-subspace'):
+        make('--direction-head-only')
+    policy = head['plan']['directional_protection']
+    assert policy['head_only'] and policy['encoder_ratio'] == 0. and policy['encoder_loss'] is None
+    assert policy['head_ratio'] == 1. and policy['updates'] == settings['updates']
+    assert dict(head['plan'], directional_protection=settings) == plan
+    assert paired.channel_pair(base, head, {}, 'cpu') == dict(baseline=1, spatial=1)
     with pytest.raises(ValueError):
         make(flags+' --dynamic-direction-from whatever')
 
@@ -134,17 +147,19 @@ def test_real_step_gradient_shares(trial, phase, mixed, monkeypatch, tmp_path):
     for _ in range(2):
         cache['attribute_probes'] = training.AttributeProbes.build(
             model, scene, cache, tmp_path/'teacher.pt', 'semantic', 33)
-    def run(groups, control):
+    def run(groups, control, *, head_only=False):
         torch.manual_seed(456)
         opt.zero_grad(set_to_none=True)
         args.q1_render_groups = groups
+        args.direction_head_only = head_only
         with patch('gaussian_jscc.rendering.render', side_effect=synthetic_render):
             loss, stats = entry.train_update(model, scene, cache, dict(phase=phase, stage=1),
                 6, views, scales, args, 0, global_step=321, mixed=mixed,
                 direction_calibration=None if control else {})
         def flat(modules):
             return torch.cat([p.grad.flatten() for m in modules for p in m.parameters() if p.grad is not None])
-        return stats, flat([model.encoders[0], model.attribute_context[0].sender]), flat([model.protection]), flat([model.decoders]), torch.get_rng_state()
+        return (stats, flat([model.encoders[0], model.attribute_context[0].sender]), flat([model.protection]),
+                flat([model.decoders, model.wire_repair]), torch.get_rng_state())
     base, trained = run(1, True), run(1, False)
     for idx, key, ratio in [(1, 'encoder', .2), (2, 'head', 1.)]:
         actual = (trained[idx]-base[idx]).norm()/base[idx].norm()
@@ -152,6 +167,16 @@ def test_real_step_gradient_shares(trial, phase, mixed, monkeypatch, tmp_path):
         assert trained[0]['directional'][key]['ratio'] == pytest.approx(ratio, rel=1e-4)
     assert torch.equal(trained[3], base[3])
     assert torch.equal(trained[4], base[4])
+    isolated = run(1, False, head_only=True)
+    assert base[1].norm() > 0 and torch.equal(isolated[1], base[1])
+    torch.testing.assert_close(isolated[2], trained[2])
+    assert torch.equal(isolated[3], base[3]) and torch.equal(isolated[4], base[4])
+    diag = isolated[0]['directional']
+    assert diag['encoder']['ratio'] == 0. and diag['encoder']['main_norm'] > 0.
+    assert diag['head']['ratio'] == pytest.approx(1., rel=1e-4)
+    before, after = diag['predicted_energy_before'], diag['predicted_energy_after']
+    assert 0 < before <= after <= 1
+    assert after-before == pytest.approx(diag['predicted_energy_transfer'])
     if phase == 'render':
         merged = run(2, False)
         for a, b in zip(trained[1:], merged[1:]):

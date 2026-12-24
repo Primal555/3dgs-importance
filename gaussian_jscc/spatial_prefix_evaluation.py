@@ -158,7 +158,8 @@ def run(args):
     if cfg.directional_protection:
         variant = 'directional_block_q1' if cfg.block_directional_power else 'directional_q1'
         if cfg.sensitive_subspace:
-            variant = 'sensitive_subspace_q1'
+            protection = load(args.trial)['plan']['directional_protection']
+            variant = 'sensitive_subspace_head_q1' if protection.get('head_only') else 'sensitive_subspace_q1'
     if cfg.message_mode != 'scalar12':
         variant = 'attribute_messages_' + cfg.message_mode
     if models['spatial'].cfg.context_attention:

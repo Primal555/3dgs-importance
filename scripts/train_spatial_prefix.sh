@@ -17,7 +17,9 @@ arm=split_g40_dc16_sh72_128
 sem="$reference/$arm/checkpoints/final.pt"
 manifest="${MANIFEST:-$root/configs/attribute_context_three_scenes.json}"
 semantic=()
+split=
 reconstruction=0
+pause_bootstrap=0
 case "${3:-prefix}" in
     prefix) variant=(--spatial-prefix-from "$base/layer_01.pt")
             title='从 q1 末步重训 q2、q3' ;;
@@ -51,15 +53,23 @@ case "${3:-prefix}" in
             title='继承原版内部交互 q1，q2 低档邻居调制本点增强量'
         fi
         ;;
-    directional|directional_block|directional_dynamic|directional_subspace)
+    directional|directional_block|directional_dynamic|directional_subspace|directional_subspace_head)
         split=$(realpath "${4:?需要双分支组的 channel 目录}")
         test -s "$split/checkpoints/layer_01.pt"
         variant=(--spatial-content --spatial-variant split --xyz-compression delta_zlib
                  --directional-protection --through-tier 1 --q1-render-groups "${Q1_RENDER_GROUPS:-1}")
         title='双分支 q1 从头训练，逐点等能量保护与在线渲染方向监督'
-        if [[ $3 == directional_subspace ]]; then
+        if [[ $3 == directional_subspace || $3 == directional_subspace_head ]]; then
             variant+=(--sensitive-subspace)
             title='双分支 q1 从头训练，逐高斯敏感方向和收发一致性，每次监督校准两个参数组'
+            if [[ $3 == directional_subspace_head ]]; then
+                variant+=(--direction-head-only)
+                title='双分支 q1 从头训练，每次方向辅助监督只校准并更新方向头'
+            fi
+            if [[ ${PAUSE_AFTER_Q1_BOOTSTRAP:-0} == 1 ]]; then
+                variant+=(--pause-after-q1-bootstrap)
+                pause_bootstrap=1
+            fi
         elif [[ $3 == directional_block ]]; then
             variant+=(--block-directional-power)
             title='双分支 q1 从头训练，块内跨高斯功率调配与在线渲染方向监督'
@@ -129,10 +139,10 @@ PY
         variant=(--xyz-compression delta_zlib)
         title='冻结新语义主干，从 q1 重训基线三档信道'
         ;;
-    *) echo "实验选项应为 prefix、content、contrast_tx、contrast_rx、contrast_tx_multi、own_skip、low_modulation、surface、surface_loss、noise、split、directional、directional_block、directional_dynamic、wire、feedback、wide、vector、tier_heads 或 semantic" >&2; exit 2 ;;
+    *) echo "实验选项应为 prefix、content、contrast_tx、contrast_rx、contrast_tx_multi、own_skip、low_modulation、surface、surface_loss、noise、split、directional、directional_block、directional_dynamic、directional_subspace、directional_subspace_head、wire、feedback、wide、vector、tier_heads 或 semantic" >&2; exit 2 ;;
 esac
 baseline="$base/final.pt"
-if [[ ${3:-} == directional || ${3:-} == directional_block || ${3:-} == directional_dynamic || ${3:-} == directional_subspace ]]; then
+if [[ -n ${split:-} ]]; then
     baseline="$split/checkpoints/layer_01.pt"
 elif (( reconstruction )); then
     baseline="$content/checkpoints/layer_02.pt"
@@ -198,6 +208,11 @@ if [[ ! -f "$out/channel/complete.json" ]]; then
     if [[ -f "$out/channel/checkpoints/latest.pt" ]]; then channel+=(--resume); fi
     echo "$(date -Is) $title"
     "$py" -u -m gaussian_jscc.progressive_attribute_experiment "${channel[@]}" >>"$out/channel.log" 2>&1
+fi
+if (( pause_bootstrap )); then
+    test -s "$out/channel/checkpoints/layer_01_bootstrap.pt"
+    echo "$(date -Is) 已保留 q1 预训练验证结果和可续训存档"
+    exit 0
 fi
 test -s "$out/channel/complete.json"
 echo "$(date -Is) 等待整场验证时隙"

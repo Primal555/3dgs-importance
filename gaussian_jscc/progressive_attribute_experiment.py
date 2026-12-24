@@ -91,7 +91,11 @@ def parser():
     p.add_argument('--spatial-variant', choices=('base', 'noise', 'split', 'own_skip', 'surface'), default='base',
                    help='noise 显式噪声估计，split 分开自身与邻居，own_skip 限制直连，surface 加入切平面偏置')
     p.add_argument('--sensitive-subspace', action='store_true',
-                   help='双分支 q1 从预训练起按高斯预测保护方向，逐次校准方向头和编码器')
+                   help='双分支 q1 从预训练起按高斯预测保护方向，每次监督都重新校准梯度')
+    p.add_argument('--direction-head-only', action='store_true',
+                   help='方向辅助损失只更新方向头，主重建损失仍更新完整信道收发器')
+    p.add_argument('--pause-after-q1-bootstrap', action='store_true',
+                   help='在 q1 预训练末步验证后保存并暂停，续训时移除此选项')
     p.add_argument('--directional-protection', action='store_true',
                    help='双分支收发器逐段等能量保护，在带噪渲染更新时抽取方向监督')
     p.add_argument('--dynamic-direction-from', metavar='Q1_BOOTSTRAP',
@@ -196,6 +200,10 @@ def validate_settings(args):
         raise ValueError('渲染合批需要单独训练方向保护 q1，且合批数必须为正')
     if args.block_directional_power and not args.directional_protection:
         raise ValueError('块内调配需要 --directional-protection')
+    if args.direction_head_only and not args.sensitive_subspace:
+        raise ValueError('方向头单独接收辅助监督需要 --sensitive-subspace')
+    if args.pause_after_q1_bootstrap and not args.sensitive_subspace:
+        raise ValueError('该预训练暂停选项用于 q1 敏感方向对照')
     if args.sensitive_subspace and (not args.directional_protection or args.block_directional_power
             or args.dynamic_direction_from or args.through_tier != 1 or args.views_per_step < 4
             or not args.local_response_weight or args.spatial_render_groups != 1):
@@ -339,7 +347,8 @@ def prepare(args):
                                'wire_recalibrate_from', 'low_modulation_from', 'surface_consistency',
                                'render_contrast', 'contrast_reference', 'directional_protection', 'block_directional_power',
                                'q1_render_groups', 'spatial_render_groups', 'spatial_eval_groups',
-                               'dynamic_direction_from', 'sensitive_subspace')},
+                               'dynamic_direction_from', 'sensitive_subspace', 'direction_head_only',
+                               'pause_after_q1_bootstrap')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -489,7 +498,8 @@ def prepare(args):
         visits = context_visits(args.render_steps//count, args.render_finite_steps//count)
         if args.sensitive_subspace:
             from . import subspace_training
-            plan['directional_protection'] = subspace_training.protocol(phases, count)
+            plan['directional_protection'] = subspace_training.protocol(
+                phases, count, head_only=args.direction_head_only)
             plan['bootstrap_objective'] += subspace_training.OBJECTIVE
             plan['objective'] += subspace_training.OBJECTIVE
         else:
@@ -836,7 +846,7 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
                 raise ValueError('方向监督仅用于带噪更新')
             seed = 2**33 + args.seed + 1000003*global_step
             target = cache['attribute_probes'].sample(sample[2], q > 0, seed)
-            update = SubspaceUpdate(model, args.snr, seed, sample=target)
+            update = SubspaceUpdate(model, args.snr, seed, sample=target, head_only=args.direction_head_only)
             data, q = data.to(device), q.to(device)
             obs = model.forward_cached(data[..., :59], data[..., 59:59+model.cfg.latent_dim], q, args.snr)
             options['reconstruction'] = obs
@@ -878,7 +888,8 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         seed = 2**33 + args.seed + 1000003*global_step
         if getattr(args, 'sensitive_subspace', False):
             from .subspace_training import SubspaceUpdate
-            task = SubspaceUpdate(model, args.snr, seed, task=task, scene=scene, cameras=cameras)
+            task = SubspaceUpdate(model, args.snr, seed, task=task, scene=scene, cameras=cameras,
+                                  head_only=args.direction_head_only)
         else:
             task = DirectionalUpdate(task, model, layer, scene, cameras, args.snr, seed, direction_calibration)
 
@@ -936,7 +947,7 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         **render_geometry_batches(model.semantic, scene, forward, contexts, batch_count=len(batches)))
     if direction_calibration is not None:
         metrics['directional'] = task.finish()
-        # 逐点方案对两组参数注入不同梯度，主损失与两项辅助损失分别记账。
+        # 逐点方案的方向梯度与主损失分别记账。
         if 'weighted_loss' in metrics['directional']:
             loss = loss + metrics['directional']['weighted_loss']
     if contrast is not None:
@@ -1672,6 +1683,10 @@ def run(args, max_updates, semantic, source, plan):
                 checkpoint(); return dict(status='interrupted', step=progress['step'])
         if frozen_digest(model) != progress['frozen']:
             raise RuntimeError('completed phase changed frozen modules')
+        if args.pause_after_q1_bootstrap and phase['phase'] == 'bootstrap' and phase['stage'] == 1:
+            checkpoint('layer_01_bootstrap')
+            print(f"q1 预训练与验证完成，第 {progress['step']} 步存档后暂停", flush=True)
+            return dict(status='paused', step=progress['step'])
         if phase['phase'] != 'bootstrap':
             stage = phase['stage']
             label = 'joint_render' if joint else f'layer_{stage:02d}'
