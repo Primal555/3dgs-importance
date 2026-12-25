@@ -9,6 +9,7 @@ from .optimization import preserved_rng
 from .perceptual_objective import PerceptualImageObjective, PerceptualMultiViewRenderTask
 from .progressive_attribute_experiment import batch_objective
 from .q1_direction_link import channel_forward, SNR
+from .q1_symbol_layout import PREFIX_WEIGHT
 from .training import full_scene_step
 
 
@@ -35,17 +36,31 @@ def sample_indices(blocks, count, number, seed):
 
 
 def objective(model, bank, scene, data, batch, cameras, scales, args, *, finite, mixed, response_seed,
-              centers, probe=None):
+              centers, probe=None, prefix_visit=None):
     data, reconstruction, world = channel_forward(model, bank.model, scene, data, batch,
-                                                 finite=finite, mixed=mixed)
+                                                 finite=finite, mixed=mixed, prefix_visit=prefix_visit)
     raw, loss, terms = batch_objective(model, scene, data, batch.layout, cameras, scales, args,
                                       reconstruction=reconstruction, noiseless=finite,
                                       response_centers=centers, response_seed=response_seed, gradient_probe=probe)
     terms.update(reconstruction[2].get('direction_stats', {}))
+    if prefix_visit is not None:
+        _, short, _ = batch_objective(model, scene, data, batch.layout, cameras, scales, args,
+                                      reconstruction=reconstruction[2]['prefix_reconstruction'],
+                                      noiseless=finite, response_centers=centers, response_seed=response_seed)
+        if probe is not None:
+            sent = reconstruction[2]['full_signal']
+            main, extra = [torch.autograd.grad(item, sent, retain_graph=True)[0].detach()
+                           for item in (loss, PREFIX_WEIGHT*short)]
+            probe['prefix_gradient_ratio'] = float(extra.norm()/main.norm().clamp_min(1.e-20))
+            probe['prefix_cosine'] = float(torch.nn.functional.cosine_similarity(
+                extra.flatten(), main.flatten(), dim=0))
+        terms.update(full_objective=loss.detach(), prefix_objective=short.detach())
+        loss = loss + PREFIX_WEIGHT*short
     return torch.cat((world, raw[:, 3:]), -1), loss, terms
 
 
-def bootstrap(model, scene, cache, bank, cameras, scales, args, visit, finite, mixed, number, probe=None):
+def bootstrap(model, scene, cache, bank, cameras, scales, args, visit, finite, mixed, number, probe=None,
+              *, paired=False):
     seed = bank.seed + (200003 if mixed else 100003)
     rows = sample_indices(len(cache), scene.record['blocks_per_batch'], number, seed)
     batch = bank.get('bootstrap', mixed, number).select(rows)
@@ -53,7 +68,7 @@ def bootstrap(model, scene, cache, bank, cameras, scales, args, visit, finite, m
     _, loss, terms = objective(model, bank, scene, cache[rows].to(device), batch, cameras, scales, args,
                                finite=finite, mixed=mixed, response_seed=args.seed+900001*visit,
                                centers=torch.stack([c.camera_center for c in scene.cameras]).to(device),
-                               probe=probe)
+                               probe=probe, prefix_visit=visit if paired else None)
     return loss, terms, batch.seed
 
 
@@ -152,7 +167,7 @@ def update(model, optimizer, scene, cache, bank, cameras, scales, args, phase, v
     if phase == 'bootstrap':
         probe = {'measure_wire_ratio': True} if not finite and visit % 125 == 1 else None
         loss, terms, seed = bootstrap(model, scene, cache, bank, cameras, scales, args, visit,
-                                      finite, mixed, number, probe)
+                                      finite, mixed, number, probe, paired=model.layer_config.q1_layout == 'ordered')
         loss.backward()
         metrics = {k: float(v.detach()) for k, v in terms.items()}
         metrics.update(probe or {})

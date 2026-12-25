@@ -16,6 +16,7 @@ from .online_geometry_scene import BLOCK, decoded_scene
 from .online_geometry_training import read, write
 from .position_delivery import delivered_positions
 from .q1_direction_link import SNR, source_scene
+from .q1_symbol_layout import ARMS, energy_stats, START
 from .q1_sensitivity_replay import variants
 from .spatial_protection import render_errors
 
@@ -114,10 +115,25 @@ def evaluate(model, geometry, scene, args, folder, *, test, mixed, index, cache=
     if fields['attributes'] != 8*len(tx.clean.tiers):
         raise ValueError('q1 交付的复符号数与实际保留点数不一致')
     errors = {key: [] for key in ('learned', *alternatives)}
+    layout_run = model.layer_config.q1_layout in ARMS
+    inspect = (layout_run and not mixed and not test and
+               (cache is not None or folder.name in (f'{START:06}', '018000')))
+    effect = {}
     powers, draws = [], []
     for trial in range(args.trials):
         draw = seed+trial*1024
         packet, rx = receive(geometry, model, source, tx, draw, fields)
+        if inspect and trial == 0:
+            # 只作接收端消融。坐标、增益、噪声和实际已发的符号数保持一致。
+            for label, cut in [('front', slice(0, 4)), ('back', slice(-4, None))]:
+                observed = packet.received.clone()
+                observed[:, cut] = 0.
+                points = decoded_scene(model, replace(packet, received=observed), rx, args.eval_blocks)
+                device = points.device
+                views = ((c, scene.reference.get(c, device), c.original_image[:3].to(device))
+                         for c in cameras)
+                effect[label] = render_errors((points,), source, views)[:, 0].tolist()
+                del observed, points
         # 只接收一次几何和增益，四路按相同原始槽位及种子生成同一份 AWGN。
         for key, path_tx in [('learned', tx), *alternatives.items()]:
             observed = packet if key == 'learned' else path_tx.draw(model, draw)
@@ -137,6 +153,13 @@ def evaluate(model, geometry, scene, args, folder, *, test, mixed, index, cache=
                   views=[str(c.image_name) for c in cameras], draws=draws, estimated_power=powers,
                   fields=fields, uses=sum(fields.values()), per_trial_view_mse=errors['learned'],
                   **summarize(errors['learned']))
+    if layout_run:
+        result['energy'] = energy_stats(tx.clean.received, tx.ids.long()//BLOCK)
+        if inspect:
+            ref = torch.as_tensor(errors['learned'][0], dtype=torch.float64)[:, 1]
+            result['erase_two'] = dict(draw=draws[0], drop_db={
+                k: (10*(torch.as_tensor(v, dtype=ref.dtype)/ref).log10()).mean(0).tolist()
+                for k, v in effect.items()}, mse=effect)
     if paired:
         result['protection_audit'] = audit
         result['paired'] = {}

@@ -4,9 +4,9 @@ set -euo pipefail
 umask 077
 root=$(realpath "${1:?需要项目数据根目录}")
 out=$(realpath -m "${2:?需要本轮配对实验根目录}")
-arm=${3:?请选择 control、direction 或 sensitivity}
+arm=${3:?请选择 control、direction、sensitivity、ordered 或 unit}
 shift 3
-case "$arm" in control|direction|sensitivity) ;; *) echo '请选择 control、direction 或 sensitivity' >&2; exit 2 ;; esac
+case "$arm" in control|direction|sensitivity|ordered|unit) ;; *) echo '未知 q1 实验组' >&2; exit 2 ;; esac
 cd "$(dirname "$0")/.."
 store="$root/output"
 export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1

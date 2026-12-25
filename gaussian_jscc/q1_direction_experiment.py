@@ -1,4 +1,4 @@
-"""从同一语义权重分别重训普通双分支和发送端方向保护 q1。"""
+"""从同一语义权重重训双分支 q1，独立检验方向保护或符号组织。"""
 import argparse
 from contextlib import nullcontext
 from dataclasses import replace
@@ -11,6 +11,7 @@ from torch.nn.functional import pad
 
 from . import progressive_attribute_experiment as channel
 from . import q1_sensitivity_training as sensitivity
+from . import q1_symbol_layout as layout
 from .channel_host_memory import ChannelHost
 from .cli import device_for, seed_all
 from .data import read_ply
@@ -41,7 +42,7 @@ def parser():
     base_args(p)
     for name in ('attribute', 'snapshot', 'gain-checkpoint', 'center-run', 'semantic-checkpoint'):
         p.add_argument('--'+name, type=Path, required=True)
-    p.add_argument('--arm', choices=('control', 'direction', 'sensitivity'), required=True)
+    p.add_argument('--arm', choices=('control', 'direction', 'sensitivity', *layout.ARMS), required=True)
     p.add_argument('--geometry-draws', type=int, default=4)
     p.add_argument('--render-blocks', type=int, default=64)
     p.add_argument('--eval-blocks', type=int, default=96)
@@ -79,7 +80,8 @@ def prepare(options):
         params += ['--semantic-checkpoint', str(options.semantic_checkpoint), '--manifest', str(mapped)]
     args = channel.parser().parse_args(params)
     semantic, source, plan = channel.prepare(args)
-    cfg = replace(LayerConfig(**plan['channel']), learned_q1_direction=options.arm != 'control',
+    cfg = replace(LayerConfig(**plan['channel']), learned_q1_direction=options.arm in ('direction', 'sensitivity'),
+                  q1_layout=options.arm if options.arm in layout.ARMS else 'plain',
                   q1_render_sensitivity=options.arm == 'sensitivity')
     plan['channel'] = cfg.to_dict()
     for key in ('digital_python', 'digital_device'):
@@ -102,6 +104,11 @@ def prepare(options):
                                energy='per active point after RMS', auxiliary_weight=0.,
                                labels='none', audit='post-training, train cameras only'))
     args.render_blocks, args.eval_blocks = options.render_blocks, options.eval_blocks
+    if options.arm in layout.ARMS:
+        plan['experiment'] = 'q1_symbol_layout_v1'
+        plan.pop('direction')
+        plan['symbol_layout'] = layout.protocol(options.arm)
+        plan['link'].update(adaptive_chunks=True, bootstrap_graph_cache=not options.cpu_cache)
     args.probe_blocks = options.probe_blocks
     if cfg.q1_render_sensitivity:
         plan['experiment'] = 'q1_render_sensitivity_v1'
@@ -139,11 +146,15 @@ def tensor_cache(cache, device):
 
 def set_chunks(args, options, device):
     """根据当前进程可用显存合并前向与回放，保留主训练步数与相机数。"""
-    if options.arm != 'sensitivity' or device.type != 'cuda':
+    if options.arm not in ('sensitivity', *layout.ARMS) or device.type != 'cuda':
         return
     gpu = torch.cuda.current_device() if device.index is None else device.index
     free, total = torch.cuda.mem_get_info(gpu)
     budget = min(free+torch.cuda.memory_reserved(gpu), total*options.memory_fraction)/2**20
+    if options.arm in layout.ARMS:
+        reserved = torch.cuda.memory_allocated(gpu)/2**20
+        args.render_blocks, args.eval_blocks = layout.chunks(budget-reserved, options)
+        return
     # 上一轮 192 块整场回放实测 18.6 GiB。扣除共享缓存、长驻参数和渲染余量。
     room = max(0., budget-6400)
     args.render_blocks = min(options.render_blocks, max(16, int(room/(84*16))*16))
@@ -177,6 +188,7 @@ def train(model, geometry, scenes, args, options, plan, host, saved):
         restore_rng(saved['rng'])
     predictor = None
     separate = model.layer_config.q1_render_sensitivity
+    layout_run = options.arm in layout.ARMS
     for pi, phase in enumerate(plan['schedule']):
         if pi < progress['phase_index']:
             continue
@@ -219,6 +231,9 @@ def train(model, geometry, scenes, args, options, plan, host, saved):
             save()
             if last:
                 save('layer_01_bootstrap' if name == 'bootstrap' else 'layer_01')
+            if layout_run:
+                for bank in banks.values():
+                    bank.clear_graphs()
             folder = out/'validation'/f"{progress['step']:06}"
             with preserved_rng(device):
                 for i, s in enumerate(scenes):
@@ -237,10 +252,14 @@ def train(model, geometry, scenes, args, options, plan, host, saved):
                 set_chunks(args, options, device)
             visit, index = divmod(step-1, len(scenes))
             scene = scenes[index]
+            if options.arm == 'ordered':
+                model.q1_power_progress.fill_(layout.ramp(progress['step']+1))
             ids = cycles[scene.name].next(args.views_per_step)
             start = time.monotonic()
             cameras = [scene.cameras[i] for i in ids]
             bank = banks[scene.name]
+            if layout_run and not options.cpu_cache and name == 'bootstrap' and not sequence[visit][1]:
+                bank.cache_graphs(model, caches[scene.name], sequence[visit][2])
             if separate:
                 metrics = sensitivity.refresh(model, predictor, bank, name, visit+1, cameras, args)
             route = model.direction_sender.route(bypass=bypass[visit]) if separate else nullcontext()
@@ -251,6 +270,12 @@ def train(model, geometry, scenes, args, options, plan, host, saved):
                 stats.update(render_blocks=args.render_blocks, probe_blocks=args.probe_blocks)
                 if metrics is not None:
                     stats['sensitivity'] = metrics
+            if layout_run:
+                stats.update(render_blocks=args.render_blocks, eval_blocks=args.eval_blocks,
+                             allocated_mib=round(torch.cuda.memory_allocated(device)/2**20),
+                             gpu_peak_mib=round(torch.cuda.max_memory_allocated(device)/2**20))
+                if options.arm == 'ordered':
+                    stats['power_progress'] = layout.ramp(progress['step']+1)
             progress.update(step=progress['step']+1, phase_step=step)
             elapsed = time.monotonic()-start
             append_json(log, dict(step=progress['step'], phase=name, phase_step=step, scene=scene.name,
@@ -283,6 +308,9 @@ def run(options):
             or semantic.cfg.block_size != BLOCK or semantic.cfg.morton_bits != 16):
         raise ValueError('需要语义主线的三个训练场景、留出 DrJohnson 和 XYZ16 Morton 块')
     host = ChannelHost(out, device=device, memory_fraction=options.memory_fraction)
+    if options.arm in layout.ARMS and host.photos is not None:
+        # 四次验证共享同一批原照片。按需填充，上限只作用于本次实验的 CPU 缓存。
+        host.photos.limit = 1536*2**20
     host.headroom('loading')
     host.check_gpu(0)
     options.phase = 'check'
@@ -293,7 +321,7 @@ def run(options):
     seed_all(args.seed)
     model = LayeredAttributeCodec(semantic, LayerConfig(**plan['channel'])).to(device)
     plan['common_init'] = state_digest({k: v for k, v in model.state_dict().items()
-                                        if not k.startswith('direction_sender.')})
+                                        if not k.startswith('direction_sender.') and k != 'q1_power_progress'})
     plan['geometry'] = identity
     plan['runtime'] = dict(torch=str(torch.__version__), cuda=torch.version.cuda, gpu=torch.cuda.get_device_name())
     plan = json.loads(json.dumps(plan))
@@ -346,5 +374,5 @@ def paired_report(root):
 if __name__ == '__main__':
     options = parser().parse_args()
     run(options)
-    if not options.dry_run and options.arm != 'sensitivity':
+    if not options.dry_run and options.arm in ('control', 'direction'):
         paired_report(options.out)

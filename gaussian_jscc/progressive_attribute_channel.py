@@ -18,6 +18,7 @@ from .modular_config import ModularCodecConfig
 from .position_delivery import delivered_positions
 from .progressive_pair_channel import BandMapping, PairMatcher
 from .progressive_wire_repair import ProgressiveWireRepair
+from . import q1_symbol_layout
 from .semantic_attribute_codec import SemanticAttributeCodec
 from .spatial_content import SpatialContentMapping
 from .successive_channel import ChannelMapping, normalize_segment
@@ -63,9 +64,14 @@ class LayerConfig:
     sensitive_subspace: bool = False
     learned_q1_direction: bool = False
     q1_render_sensitivity: bool = False
+    q1_layout: str = 'plain'
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
+        if self.q1_layout != 'plain' and (self.q1_layout not in q1_symbol_layout.ARMS
+                or self.spatial_variant != 'split' or self.learned_q1_direction
+                or self.directional_protection or self.rates != THREE_RATES):
+            raise ValueError('q1 符号组织实验使用独立的双分支信道')
         if type(self.q1_render_sensitivity) is not bool or (self.q1_render_sensitivity and
                 (not self.learned_q1_direction or self.rates != THREE_RATES)):
             raise ValueError('渲染敏感度预测需要三档双分支 q1 发送端')
@@ -172,6 +178,8 @@ class LayerConfig:
             del config['learned_q1_direction']
         if not self.q1_render_sensitivity:
             del config['q1_render_sensitivity']
+        if self.q1_layout == 'plain':
+            del config['q1_layout']
         if not self.attribute_context:
             del config['attribute_context']
         if not self.q2_sender_final_tiers:
@@ -185,6 +193,7 @@ class LayerConfig:
         config.pop('q2_proxy_samples', None)
         config.pop('learned_q1_direction', None)
         config.pop('q1_render_sensitivity', None)
+        config.pop('q1_layout', None)
         return config
 
     @property
@@ -275,6 +284,8 @@ class LayeredAttributeCodec(nn.Module):
         self.cfg = semantic.cfg  # Geometry/attribute conventions remain those of the semantic source.
         self.layer_config = layer_config or LayerConfig()
         c, d = self.layer_config, self.cfg.latent_dim
+        if c.q1_layout == 'ordered':
+            self.register_buffer('q1_power_progress', torch.ones(()))
         self.prefix_widths = tuple(2*rate for rate in c.rates)
         self.segment_widths = tuple(b-a for a, b in zip(self.prefix_widths, self.prefix_widths[1:]))
         if c.pair_mode != 'none' and (self.cfg.position_delivery != 'quantized' or self.cfg.position_bits != 16):
@@ -518,6 +529,9 @@ class LayeredAttributeCodec(nn.Module):
             if power is not None:
                 raw = power.amplify(raw, donors)
             signal, gain = normalize_segment(raw, donors, self.layer_config.power_floor)
+            if j == 1 and self.layer_config.q1_layout != 'plain':
+                signal = q1_symbol_layout.organize(signal, donors, self.layer_config.q1_layout,
+                                                   getattr(self, 'q1_power_progress', None))
             if j == 1 and self.direction_sender is not None:
                 signal = self.direction_sender(source_attributes, y, hidden, signal, graph, donors,
                                                snr, encoding_details)
@@ -796,6 +810,8 @@ def configure_stage(model, stage, lr, *, train_semantic=False):
 
 def frozen_digest(model):
     names = {name for name, p in model.named_parameters() if p.requires_grad}
+    if model.active_stage == 1:
+        names.add('q1_power_progress')
     if model.symbol_power is not None:
         for i, power in enumerate(model.symbol_power):
             if power.strength_logit is not None and power.strength_logit.requires_grad:

@@ -151,6 +151,12 @@ class ProgressiveWireRepair(nn.Module):
                                    donor_mask, skip, self.mode, None if correction is None else correction.detach())
                               if torch.is_grad_enabled() else output)
                 clean = target[..., head.start:head.end].detach()
+                if details.get('paired_prefix'):
+                    # 仅完整副本参与码字监督，短前缀只根据语义和属性恢复学习。
+                    if tier != 1 or len(aux_output) != 2*len(clean):
+                        raise ValueError('q1 成对前缀与码字目标长度不匹配')
+                    aux_output = aux_output[:len(clean)]
+                    active = active[:len(clean)]
                 chunks = details.get('render_chunks')
                 if chunks and tier > 1:
                     # 原批内按当前档点取均值，整场再按保留点数加权。混档时两者不同。
