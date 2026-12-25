@@ -120,10 +120,14 @@ def test_two_tiers_and_pairing(content, loss):
         verify_pair(base, dict(base, plan=plan('--through-tier', '2')))
 
 
-@pytest.mark.parametrize('tier,loss', [(1, True), (2, True), (2, False)])
-def test_train_replay_and_calibration(content, tier, loss):
+@pytest.mark.parametrize('tier,loss,split', [(1, True, False), (2, True, False), (2, False, False),
+                                            (1, True, True), (2, True, True), (3, True, True)])
+def test_train_replay_and_calibration(content, tier, loss, split):
     old, geom, f, q = content
     model = old if loss else surface_model(content)
+    if split:
+        model = LayeredAttributeCodec(old.semantic, replace(old.layer_config, spatial_variant='split'))
+        model.set_scene_geometry(geom)
     activate(model)
     raw = to_raw(f.flatten(0, 1), geom, model)
     views = cameras('fixture', split='train')[:2]
@@ -131,6 +135,8 @@ def test_train_replay_and_calibration(content, tier, loss):
         group_ids=[torch.arange(q.numel()).reshape_as(q)], raw=raw, degree=3,
         white_background=False, cameras=views, reference=Reference(raw), record={'blocks_per_batch': 2})
     extra = ['--surface-consistency'] if loss else ['--spatial-variant', 'surface']
+    if split:
+        extra += ['--spatial-variant', 'split']
     args = train.parser().parse_args(['--out', 'unused', '--views-per-step', '2', '--spatial-content',
                                      '--local-response-weight', '.1', *extra])
     cache = train.cache_scene(model, scene, local_response=True)

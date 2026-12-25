@@ -78,6 +78,12 @@ case "${3:-prefix}" in
             title='双分支 q1 逐点等能量保护，每两次带噪渲染用四视角校准方向梯度至 100%'
         fi
         ;;
+    split_g2)
+        split_baseline=$(realpath "${4:?请提供同阶段双分支组的 final.pt}")
+        test -s "$split_baseline"
+        variant=(--spatial-content --spatial-variant split --surface-consistency --xyz-compression delta_zlib)
+        title='双分支空间交互从 q1 重训三档，按源点云监督切向覆盖和局部厚度'
+        ;;
     noise|split)
         variant=(--spatial-content --spatial-variant "$3" --xyz-compression delta_zlib)
         if [[ $3 == noise ]]; then
@@ -139,10 +145,12 @@ PY
         variant=(--xyz-compression delta_zlib)
         title='冻结新语义主干，从 q1 重训基线三档信道'
         ;;
-    *) echo "实验选项应为 prefix、content、contrast_tx、contrast_rx、contrast_tx_multi、own_skip、low_modulation、surface、surface_loss、noise、split、directional、directional_block、directional_dynamic、directional_subspace、directional_subspace_head、wire、feedback、wide、vector、tier_heads 或 semantic" >&2; exit 2 ;;
+    *) echo "实验选项应为 prefix、content、contrast_tx、contrast_rx、contrast_tx_multi、own_skip、low_modulation、surface、surface_loss、noise、split、split_g2、directional、directional_block、directional_dynamic、directional_subspace、directional_subspace_head、wire、feedback、wide、vector、tier_heads 或 semantic" >&2; exit 2 ;;
 esac
 baseline="$base/final.pt"
-if [[ -n ${split:-} ]]; then
+if [[ ${3:-} == split_g2 ]]; then
+    baseline=$split_baseline
+elif [[ -n ${split:-} ]]; then
     baseline="$split/checkpoints/layer_01.pt"
 elif (( reconstruction )); then
     baseline="$content/checkpoints/layer_02.pt"

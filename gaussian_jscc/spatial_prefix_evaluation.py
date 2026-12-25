@@ -17,7 +17,7 @@ from .displacement_experiment import base_args
 from .online_geometry_scene import decoded_scene, sources
 from .online_geometry_training import load, read, write
 from .progressive_attribute_channel import state_digest
-from .progressive_attribute_experiment import _same_q1_inputs
+from .progressive_attribute_experiment import _same_q1_inputs, surface_protocol
 from .tier_messages import MODE as TIER_HEADS
 from .value_experiment import codec
 
@@ -73,7 +73,15 @@ def channel_pair(baseline, trial, records, device):
     changed = ('spatial_prefix', 'spatial_content', 'message_mode', 'spatial_variant')
     attention = b['semantic_slot'].get('config', {}).get('context_attention', False)
     variant = b['channel'].get('spatial_variant')
-    if 'render_contrast' in b:
+    if 'surface_consistency' in b:
+        # 只比较同阶段双分支，避免把空间结构的变化计入几何监督收益。
+        changed = ('spatial_prefix', 'message_mode')
+        matched = (variant == 'split' and not attention and b['channel'].get('spatial_content')
+                   and a['channel'] == b['channel'] and a.get('spatial_content') == b.get('spatial_content')
+                   and b['surface_consistency'] == surface_protocol()
+                   and all(k not in b for k in ('wire_recalibration', 'noise_render_feedback', 'render_contrast'))
+                   and b['schedule'][-1]['stage'] == 3 and _same_q1_inputs(a, b))
+    elif 'render_contrast' in b:
         changed = ('spatial_prefix', 'message_mode', 'spatial_variant')
         matched = (not attention and b['channel'].get('spatial_content') and a['channel'] == b['channel']
                    and b['render_contrast'].get('side') in ('tx', 'rx', 'tx_multi')
@@ -164,7 +172,9 @@ def run(args):
         variant = 'attribute_messages_' + cfg.message_mode
     if models['spatial'].cfg.context_attention:
         variant = 'semantic_context_attention'
-    protocol = load(args.trial)['plan'] if variant == 'spatial_content' else {}
+    protocol = load(args.trial)['plan'] if variant in ('spatial_content', 'spatial_split') else {}
+    if 'surface_consistency' in protocol:
+        variant = 'spatial_split_g2'
     feedback = protocol.get('noise_render_feedback')
     contrast = protocol.get('render_contrast')
     if contrast:
@@ -181,6 +191,8 @@ def run(args):
                 test_views={k: v['test_view_names'] for k, v in records.items()},
                 finite_attribute='clean attribute symbols with the same received JSCC coordinates and gains',
                 cost='actual complex channel uses in each transmission, public tier order and block lengths')
+    if 'surface_consistency' in protocol:
+        plan['surface_consistency'] = protocol['surface_consistency']
     if feedback:
         plan.update(noise_render_feedback=feedback,
                     same_spatial_architecture=models['baseline'].layer_config.spatial_content)

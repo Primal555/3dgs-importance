@@ -167,3 +167,19 @@ def test_paired_protocol(content, monkeypatch, mode):
             make(extra + flag)
     with pytest.raises(ValueError):
         paired.channel_pair(new, new, {}, 'cpu')
+    if mode == 'split':
+        trial = make([*extra, '--surface-consistency'])
+        assert trial['plan']['schedule'] == new['plan']['schedule']
+        assert trial['plan']['surface_consistency']['gradient_ratio'] == .1
+        assert paired.channel_pair(new, trial, {}, 'cpu')['spatial'] is trial
+        for other in (base, trial):
+            with pytest.raises(ValueError):
+                paired.channel_pair(other, trial, {}, 'cpu')
+        with pytest.raises(ValueError):
+            make([*extra, '--surface-consistency', '--directional-protection', '--through-tier', '1'])
+        trial['plan']['surface_consistency']['gradient_ratio'] = .2
+        with pytest.raises(ValueError):
+            paired.channel_pair(new, trial, {}, 'cpu')
+    else:
+        with pytest.raises(ValueError):
+            make([*extra, '--surface-consistency'])

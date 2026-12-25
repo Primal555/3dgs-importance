@@ -16,12 +16,12 @@ from test_spatial_content import activate, content
 from test_wire_prefix_repair import pair
 
 
-@pytest.mark.parametrize('variant,tier', [('surface_loss', 2), ('split', 3)])
+@pytest.mark.parametrize('variant,tier', [('surface_loss', 2), ('split', 3), ('split_g2', 3)])
 @pytest.mark.parametrize('mixed,finite', [(False, False), (True, False), (True, True)])
 def test_spatial_render_matches_batches(content, variant, tier, mixed, finite):
     base, geom, f, _ = content
-    surface = variant == 'surface_loss'
-    model = base if surface else LayeredAttributeCodec(
+    surface = variant in ('surface_loss', 'split_g2')
+    model = base if variant == 'surface_loss' else LayeredAttributeCodec(
         base.semantic, replace(base.layer_config, spatial_variant='split'))
     model.set_scene_geometry(geom)
     activate(model)
@@ -36,6 +36,7 @@ def test_spatial_render_matches_batches(content, variant, tier, mixed, finite):
     args = entry.parser().parse_args(['--out', 'unused', '--local-response-weight', '.1',
                                        '--spatial-content', '--views-per-step', '2'])
     args.surface_consistency = surface
+    args.spatial_variant = model.layer_config.spatial_variant
     opt = configure_stage(model, tier, 1.e-5)
     cache = entry.cache_scene(model, scene, local_response=True)
     scales = entry.fit_loss_scales([raw])
@@ -70,7 +71,8 @@ def test_spatial_groups_are_runtime_only():
     def plan(*extra):
         return entry.prepare(entry.parser().parse_args([*cli, *extra]))[-1]
 
-    for variant in (['--surface-consistency', '--through-tier', '2'], ['--spatial-variant', 'split']):
+    for variant in (['--surface-consistency', '--through-tier', '2'], ['--spatial-variant', 'split'],
+                    ['--spatial-variant', 'split', '--surface-consistency']):
         assert plan(*variant) == plan(*variant, '--spatial-render-groups', '6', '--memory-fraction', '.9',
                                       '--spatial-eval-groups', '16')
     with pytest.raises(ValueError):

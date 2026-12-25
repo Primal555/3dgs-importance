@@ -185,6 +185,12 @@ def schedule(args, layers):
     return rows
 
 
+def surface_protocol():
+    return dict(target='source PLY', fit='two-pass weighted PCA on delivered coordinates',
+                terms=['tangential coverage', 'local mean log normal radius'],
+                gradient_ratio=.1, calibration='median per tier on recovered latent before first update')
+
+
 def validate_settings(args):
     if min(args.spatial_render_groups, args.spatial_eval_groups) < 1 or (
             max(args.spatial_render_groups, args.spatial_eval_groups) > 1 and (
@@ -224,10 +230,10 @@ def validate_settings(args):
             or args.through_tier or not args.bootstrap_finite_steps or not args.render_finite_steps):
         raise ValueError('渲染对比实验使用 10 dB 内部空间交互基线和完整三档轮换')
     if getattr(args, 'surface_consistency', False) and (
-            args.spatial_variant != 'base' or not args.spatial_content or args.message_mode != 'scalar12'
+            args.spatial_variant not in ('base', 'split') or not args.spatial_content or args.message_mode != 'scalar12'
             or args.noise_render_feedback or args.low_modulation_from or args.wire_recalibrate_from
-            or args.grouped_attribute_supervision):
-        raise ValueError('局部几何监督单独配合原版空间交互组，从 q1 训练')
+            or args.directional_protection or args.grouped_attribute_supervision):
+        raise ValueError('局部几何监督需要原版或双分支空间交互，从 q1 开始逐档训练')
     if args.low_modulation_from and (not args.spatial_content or args.message_mode != 'scalar12'
             or args.spatial_variant != 'base' or args.noise_render_feedback or args.wire_recalibrate_from
             or not args.stable_context_render or args.through_tier == 1):
@@ -395,10 +401,7 @@ def prepare(args):
                 bias=[7, 32, 16, 1], initial='zero final projection', sides=['sender', 'receiver'],
                 fit='two-pass weighted PCA on delivered coordinates, confidence product, unchanged candidates')
         if args.surface_consistency:
-            plan['surface_consistency'] = dict(
-                target='source PLY', fit='two-pass weighted PCA on delivered coordinates',
-                terms=['tangential coverage', 'local mean log normal radius'],
-                gradient_ratio=.1, calibration='median per tier on recovered latent before first update')
+            plan['surface_consistency'] = surface_protocol()
     if args.noise_render_feedback:
         from .noise_render_feedback import protocol
         count = len(args.train_scenes)
@@ -996,7 +999,8 @@ def calibrate_wire_weight(model, scenes, caches, tier, scales, args):
         if not all(math.isfinite(r[k]) and r[k] > 0 for r in records
                    for k in ('surface_main_norm', 'surface_unit_norm')):
             raise ValueError('局部几何监督校准样本缺少有效的平面梯度')
-        result['surface_weight'] = .1*median(r['surface_main_norm']/r['surface_unit_norm'] for r in records)
+        ratio = surface_protocol()['gradient_ratio']
+        result['surface_weight'] = ratio*median(r['surface_main_norm']/r['surface_unit_norm'] for r in records)
     return result
 
 
