@@ -80,7 +80,8 @@ def packet_digest(clean, noise, rx):
 
 
 @torch.no_grad()
-def prepare(args, hashes):
+def frozen_deliveries(args, hashes):
+    """复用同一双分支权重、Morton 顺序、方向标签和验证收包，按场景交付。"""
     args.phase = 'check'
     model, _, records, config, _, geometry = codec(args, SCENES[:2])
     state = load(args.teacher/'layer_01.pt')
@@ -88,10 +89,10 @@ def prepare(args, hashes):
     entry = next(s for s in read(args.manifest)['scenes'] if s['name'] == 'bonsai')
     records['bonsai'] = dict(rec, ply_sha256=digest(args.root/entry['ply']))
     attr = restore_context(state, records, torch.device(args.device), through=1)
-    if attr.layer_config.spatial_variant != 'split' or attr.protection is not None:
+    if (attr.layer_config.spatial_variant != 'split' or attr.protection is not None
+            or attr.direction_sender is not None):
         raise ValueError('需要未插入保护层的双分支 q1')
     print('冻结 q1', attr.identity(), 'step', state['progress']['step'], flush=True)
-    prepared = {}
     for scene in sources(args.manifest, args.root, {k: records[k] for k in NAMES}):
         name = scene.name
         folder = args.teacher/name
@@ -115,10 +116,20 @@ def prepare(args, hashes):
         _, rx = receive(model, attr, scene, tx, plan['geometry_draw'], fields)
         if abs(float(rx.power)-archive['noise_power']) > 1.e-5:
             raise ValueError(f'{name} 坐标链路的噪声估计与历史收包不匹配')
-        cache = sender_cache(attr, scene, tx, u, visible, plan['batch'])
-        del u
         print(f'{name} 缓存 {len(scene.raw)} 点，有效教师 {int(visible.sum())}，'
               f'实际复信道使用 {sum(fields.values())}', flush=True)
+        yield model, attr, scene, tx, rx, plan, archive, u, visible
+        del u, visible, rx, tx
+
+
+@torch.no_grad()
+def prepare(args, hashes):
+    prepared = {}
+    for _, attr, scene, tx, rx, plan, archive, u, visible in frozen_deliveries(args, hashes):
+        name = scene.name
+        out = args.out/name
+        cache = sender_cache(attr, scene, tx, u, visible, plan['batch'])
+        del u
         views = real_views(scene, plan['views'], args.device)
         # 仅验证使用。独立相机和独立噪声的雅可比不进入训练。
         path = out/'validation_gram.pt'
