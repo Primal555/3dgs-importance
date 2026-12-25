@@ -1,9 +1,12 @@
 from collections import Counter
+from dataclasses import make_dataclass
+import json
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from gaussian_jscc import paired_receiver_experiment as experiment
 from gaussian_jscc.direction_distillation import exact_replay
 from gaussian_jscc.paired_receiver import (
     SIGMA, Context, Protection, ProtectionReceiver, balanced_backward, pair_losses, protect)
@@ -129,3 +132,25 @@ def test_psnr_is_averaged_by_view_and_trial_before_reporting_retention():
         r['ideal_delta_db'] = 10.
     summary = summarize([dict(scene='truck', scores={str(k): result for k in SCAN_PERCENT})], 600)
     assert summary['average']['5']['photo']['retained_fraction'] == pytest.approx(.5)
+
+
+def test_reference_uses_ordered_manifest_names_with_colmap_cameras(tmp_path, monkeypatch):
+    rx = make_dataclass('Received', ['power'])(.1)
+    z = torch.randn(19, 16)
+    names = ('frame_14', 'frame_02')
+    views = [(SimpleNamespace(photo_path=tmp_path/(name+'.jpg')), None, None) for name in names]
+    data = experiment.ReceiverScene(
+        scene=SimpleNamespace(name='truck'), tx=SimpleNamespace(clean=SimpleNamespace(received=z)),
+        rx=rx, views=views, view_names=names, archive={'fields': {'attributes': 152}, 'uses': 152},
+        noise=torch.randn(4, *z.shape), draws=(1, 2, 3, 4), packet_hash='original', clean=z, basis=None,
+        protected={}, training=[], validation=None, transfer={})
+    (tmp_path/'truck').mkdir()
+    monkeypatch.setattr(experiment, 'replay', lambda *args: (torch.stack([z]*5), {}))
+    monkeypatch.setattr(experiment, 'render_paths', lambda _, d, waves, chunk: {
+        k: torch.full((len(d.views), len(v), 2), .01).tolist() for k, v in waves.items()})
+    monkeypatch.setattr(experiment, 'check_baseline', lambda *args: {})
+    args = SimpleNamespace(out=tmp_path, eval_chunk=32)
+    experiment.reference(args, None, data)
+    saved = json.loads((tmp_path/'truck'/'reference.json').read_text(encoding='utf8'))
+    assert saved['views'] == list(names)
+    assert experiment.reference(args, None, data) == saved

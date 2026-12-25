@@ -90,6 +90,7 @@ class ReceiverScene:
     tx: object
     rx: object
     views: list
+    view_names: tuple
     archive: dict
     noise: torch.Tensor
     draws: tuple
@@ -134,7 +135,10 @@ def prepare(args, plan):
         if not torch.equal(ctx.live.sum(1), counts):
             raise ValueError('q1 顺序与接收几何掩码不同')
         views = real_views(scene, spec['views'], args.device)
-        prepared[name] = ReceiverScene(scene, tx, rx, views, archive, eps, draws, packet_digest(z, eps, rx),
+        names = tuple(spec['views'])
+        if tuple(Path(c.photo_path).stem for c, _, _ in views) != names:
+            raise ValueError(f'{name} 接收端验证相机和归档视角顺序不一致')
+        prepared[name] = ReceiverScene(scene, tx, rx, views, names, archive, eps, draws, packet_digest(z, eps, rx),
                                        blocks(z), blocks(u), protected, training, ctx, transfer)
         print(f'{name} {n} Gaussians, {archive["uses"]} complex uses, transfer % {transfer}, '
               f'GPU {torch.cuda.memory_allocated()//2**20} MiB', flush=True)
@@ -233,7 +237,7 @@ def reference(args, attr, data):
     # 历史 zero 仍用 10 dB 修复条件，本实验的有限无噪声显式关闭属性修复。
     fixed = replace(data, rx=replace(data.rx, power=0.), noise=data.noise[:1])
     errors.update(render_paths(attr, fixed, dict(finite=natural[None]), args.eval_chunk*2))
-    result = dict(packet_hash=data.packet_hash, draws=data.draws, views=[str(c.image_name) for c, _, _ in data.views],
+    result = dict(packet_hash=data.packet_hash, draws=data.draws, views=data.view_names,
                   fields=data.archive['fields'], uses=data.archive['uses'], transfer=data.transfer,
                   references=REFS, replay_check=check, mse=errors, signal=audit,
                   ideal={str(k): measured(errors[str(k)], errors['finite'], errors) for k in SCAN_PERCENT})
