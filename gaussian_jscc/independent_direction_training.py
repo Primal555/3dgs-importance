@@ -61,7 +61,7 @@ def training_data(args, hashes):
         data = (code, live, target, mask)
         if args.gram_dir is not None:
             gram = training_matrix(args.gram_dir/scene.name/'gram.pt', scene.name, hashes, spec,
-                                   len(z), len(code))
+                                   len(z), len(code), per_point=args.per_point_gram)
             padded, _ = pad_blocks(gram.to(z.device), pkt.counts)
             data += (padded,)
             del gram
@@ -72,6 +72,8 @@ def training_data(args, hashes):
 
 
 def run(args):
+    if args.per_point_gram and args.gram_dir is None:
+        raise ValueError('逐高斯归一化需要 --gram-dir 指定完整训练矩阵')
     if (args.steps < 2 or args.steps % len(TRAIN) or args.sample_blocks < 1
             or not 0 < args.lr < math.inf or args.save_every < 1):
         raise ValueError('要求正批量、学习率和保存周期，两个场景等次数更新')
@@ -95,6 +97,9 @@ def run(args):
             if grams[name] != read(path.with_suffix('.json'))['sha256']:
                 raise ValueError(f'{name} 训练矩阵校验失败')
         plan.update(grams=grams, loss='逐高斯 16×16 渲染二次误差，固定场景总迹归一化，两个场景等频')
+        if args.per_point_gram:
+            plan.update(per_point_gram=True,
+                        loss='逐高斯 16×16 渲染二次误差，正迹点按各自的迹归一化，两个场景等频')
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     if (out/'plan.json').exists():
@@ -149,5 +154,6 @@ if __name__ == '__main__':
     p.add_argument('--sample-blocks', type=int, default=384)
     p.add_argument('--lr', type=float, default=.0008)
     p.add_argument('--gram-dir', type=Path, help='使用训练视角的逐点完整渲染矩阵')
+    p.add_argument('--per-point-gram', action='store_true', help='对有响应的高斯等权，保留各自的方向强弱')
     with stable_rasterization(512*2**20):
         run(p.parse_args())

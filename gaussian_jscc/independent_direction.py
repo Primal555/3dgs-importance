@@ -106,7 +106,7 @@ def block_map(code, frame, live, variance=None):
 
 
 def link_loss(model, code, live, target, visible, eps, variance, *, gram=None):
-    """对同一份收包计算损失。完整矩阵保留跨高斯的相对权重和各方向强弱。"""
+    """对同一份收包计算损失。完整矩阵使用抽块前确定的点权重和方向强弱。"""
     tx = model(code, live, 0.)
     sent = block_map(code, tx, live)
     obs = sent+eps

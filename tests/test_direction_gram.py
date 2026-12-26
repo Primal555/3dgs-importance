@@ -53,6 +53,36 @@ def test_training_rejects_validation_matrix_even_if_renamed(tmp_path):
         training_matrix(path, 'truck', hashes, spec, 1, 1)
 
 
+def test_point_normalization_equalizes_trace_and_preserves_cross_terms(tmp_path):
+    hashes, spec = example()
+    path = tmp_path/'gram.pt'
+    gram = torch.zeros(4, 16, 16)
+    gram[0, :2, :2] = torch.tensor([[4., -1.], [-1., 1.]])
+    gram[1] = gram[0]*1.e-40
+    gram[2] = torch.eye(16)*1.e5
+    torch.save(dict(gram=gram, plan=calibration('truck', hashes, spec)), path)
+    g = training_matrix(path, 'truck', hashes, spec, 4, 2, per_point=True)
+    torch.testing.assert_close(g.diagonal(dim1=-2, dim2=-1).sum(-1), torch.tensor([2/3, 2/3, 2/3, 0.]))
+    torch.testing.assert_close(g[0], gram[0]*(2/15))
+    torch.testing.assert_close(g[1], g[0], atol=2.e-6, rtol=2.e-6)
+    torch.testing.assert_close(g[2], torch.eye(16)/24)
+    assert not g[3].any()
+    torch.testing.assert_close(quadratic(torch.ones(4, 16), g)[:2], torch.full((2,), .4))
+    # 训练归一化不会改写留给验证和原监督的矩阵。
+    torch.testing.assert_close(torch.load(path, weights_only=True)['gram'], gram, rtol=0., atol=0.)
+    with pytest.raises(ValueError):
+        training_matrix(path, 'truck', hashes, dict(spec, pilot_views=['other']), 4, 2, per_point=True)
+
+
+@pytest.mark.parametrize('bad', [0., -1., float('nan')])
+def test_point_normalization_rejects_missing_or_invalid_sensitivity(tmp_path, bad):
+    hashes, spec = example()
+    path = tmp_path/'gram.pt'
+    torch.save(dict(gram=torch.eye(16)[None]*bad, plan=calibration('truck', hashes, spec)), path)
+    with pytest.raises(ValueError):
+        training_matrix(path, 'truck', hashes, spec, 1, 1, per_point=True)
+
+
 def test_score_weights_points_according_to_their_visibility():
     gram = torch.zeros(2, 16, 16)
     gram[0, 0, 0] = 9.
@@ -77,3 +107,16 @@ def test_paired_model_rejects_a_changed_training_seed_or_basis(tmp_path):
         previous_model(path, dict(now, plan=dict(now['plan'], seed=7)))
     with pytest.raises(ValueError):
         previous_model(path, dict(now, model=dict(now['model'], basis=-torch.eye(16))))
+
+
+def test_point_comparison_requires_matching_training_matrices(tmp_path):
+    old = dict(plan=dict(seed=42, loss='scene', grams={'truck': 'a'}), step=2,
+               model=SharedDirection(torch.eye(16)).state_dict())
+    path = tmp_path/'old.pt'
+    torch.save(old, path)
+    current = dict(old, plan=dict(old['plan'], loss='point', per_point_gram=True))
+    assert not previous_model(path, current).training
+    with pytest.raises(ValueError):
+        previous_model(path, dict(current, plan=dict(current['plan'], grams={'truck': 'b'})))
+    with pytest.raises(ValueError):
+        previous_model(path, old)

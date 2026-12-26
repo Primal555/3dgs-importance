@@ -48,17 +48,28 @@ def trace_stats(gram, target):
                 effective_points=float(1/mass.square().sum()))
 
 
-def training_matrix(path, name, hashes, spec, points, blocks):
-    # 只用场景总迹归一化。均匀抽一个块时，未保护白噪声的预期二次误差等于单维方差。
+def training_matrix(path, name, hashes, spec, points, blocks, *, per_point=False):
+    """两种权重都在抽块前固定。均匀抽块时，未保护白噪声的预期二次误差等于单维方差。"""
     state = torch.load(path, map_location='cpu', mmap=True, weights_only=True)
     if state['plan'] != calibration(name, hashes, spec):
         raise ValueError('训练矩阵的权重、噪声、视角或场景不一致')
     gram = state['gram']
     if gram.shape != (points, WIDTH, WIDTH) or gram.dtype != torch.float32 or blocks < 1:
         raise ValueError('训练矩阵和收包行数不一致')
-    total = gram.diagonal(dim1=-2, dim2=-1).sum(dtype=torch.float64)
-    if not torch.isfinite(total) or total <= 0 or not torch.isfinite(gram).all():
+    diagonal = gram.diagonal(dim1=-2, dim2=-1)
+    total = diagonal.sum(dtype=torch.float64)
+    if not torch.isfinite(total) or total <= 0 or (diagonal < 0).any() or not torch.isfinite(gram).all():
         raise ValueError('训练矩阵的总迹无效')
+    if per_point:
+        # 只对正迹行分配等额权重。双精度计算极小迹的倒数，分块写回以限制内存峰值。
+        traces = diagonal.sum(-1, dtype=torch.float64)
+        active = traces > 0
+        scale = torch.zeros_like(traces)
+        scale[active] = (blocks/int(active.sum()))/traces[active]
+        result = torch.empty_like(gram)
+        for src, factor, dst in zip(gram.split(8192), scale.split(8192), result.split(8192), strict=True):
+            dst.copy_(src*factor[:, None, None])
+        return result
     return gram*(blocks/total)
 
 

@@ -88,12 +88,14 @@ def diagnose(model, teacher, valid, tx, sent, z, noise, noisy):
 
 
 def previous_model(path, current):
-    """复用前一轮的等权监督末步权重，核对除损失以外的训练条件。"""
+    """配对回放时核对训练条件。两版完整矩阵监督必须使用同一份训练矩阵。"""
     prior = load(path)
     p = current['plan']
-    if ('grams' not in p or prior['step'] != current['step'] or 'grams' in prior['plan']
-            or {k: v for k, v in p.items() if k not in ('grams', 'loss')}
-            != {k: v for k, v in prior['plan'].items() if k != 'loss'}
+    old = prior['plan']
+    if ('grams' not in p or prior['step'] != current['step'] or old.get('per_point_gram')
+            or ('grams' in old and (not p.get('per_point_gram') or old['grams'] != p['grams']))
+            or {k: v for k, v in p.items() if k not in ('grams', 'loss', 'per_point_gram')}
+            != {k: v for k, v in old.items() if k not in ('grams', 'loss')}
             or not torch.equal(prior['model']['basis'], current['model']['basis'])):
         raise ValueError('前一轮的初始化依据、训练条件或档案有变化')
     model = SharedDirection(torch.eye(WIDTH))
@@ -223,7 +225,7 @@ def run(args):
 if __name__ == '__main__':
     parser = arguments()
     parser.add_argument('--checkpoint', required=True, type=Path)
-    parser.add_argument('--prior-checkpoint', type=Path, help='把原四方向等权权重放在同一份收包中验证')
+    parser.add_argument('--prior-checkpoint', type=Path, help='在同一份收包中验证上一版方向模型')
     parser.add_argument('--validation-dir', type=Path, help='全 q1 独立验证视角的渲染矩阵，仅用于评分')
     parser.add_argument('--baseline', required=True, type=Path)
     parser.add_argument('--mixed-checkpoint', type=Path)
