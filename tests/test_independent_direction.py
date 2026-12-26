@@ -4,6 +4,7 @@ import torch
 from gaussian_jscc.block_direction import BlockStretch, Segment
 from gaussian_jscc.independent_direction import (
     FREE, SharedDirection, average_projector, block_map, common_basis, link_loss, pad_blocks)
+from gaussian_jscc.independent_direction_replay import choose, diagnose, receive_prefix, signals
 
 
 def example():
@@ -63,3 +64,23 @@ def test_noisy_loss_reaches_both_local_and_point_heads():
     assert torch.isfinite(stats).all() and (stats[1:] <= 1.00001).all()
     for head in (model.local, model.point, model.stem):
         assert all(torch.isfinite(p.grad).all() and p.grad.abs().max() > 0 for p in head.parameters())
+
+
+def test_replay_receiver_needs_one_observation_and_no_teacher():
+    model, x, live, target, visible = example()
+    z = x[live]
+    q = torch.tensor([1, 2, 3]).repeat(len(z)//3)
+    seg = Segment.from_packet(q, live.sum(1), 1)
+    eps = torch.randn(4, *z.shape)*.22
+    clean, noisy, audit, frame, sent = signals(model, z, eps, .22**2, seg, 2)
+    assert audit['peak_group_energy_error'] < 2.e-6
+    torch.testing.assert_close(clean['independent'][0], z, atol=3.e-6, rtol=2.e-6)
+    torch.testing.assert_close(choose(model, z, seg.counts, 0., 1), frame)
+    for i, noise in enumerate(eps):
+        decoded, _, _ = receive_prefix(model, sent+noise, seg, .22**2, 1)
+        torch.testing.assert_close(decoded, noisy['independent'][i])
+        known, _ = BlockStretch(seg, frame).receive(sent+noise, .22**2)
+        torch.testing.assert_close(known, noisy['matched'][i])
+    diag = diagnose(model, target[live], visible[live], frame, sent, z, eps, noisy)
+    assert diag['sensitive_error']['natural'] == pytest.approx(1., abs=1.e-6)
+    assert 0 < diag['tx_teacher'] <= diag['available_teacher'] < 1

@@ -1,0 +1,188 @@
+"""同一份收包分离方向选择和两端独立预测的影响，保护基础段。"""
+from dataclasses import replace
+from pathlib import Path
+
+import torch
+
+from .block_direction import RATIO, BlockStretch, Segment
+from .block_direction_replay import energy_by_group, mixed_delivery, render_mixed
+from .budgeted_allocation_evaluation import tier_hash
+from .direction_distill_replay import NAMES, frozen_deliveries, packet_digest, real_views, render_paths
+from .direction_distillation import overlap
+from .directional_power import RANK, project
+from .independent_direction import CONDITION, FREE, LOCAL, SharedDirection, pad_blocks
+from .independent_direction_training import TRAIN, VERSION, arguments, check_source
+from .known_direction_replay import Delivery
+from .online_geometry_training import digest, load, read, write
+from .paired_receiver import SNR, WIDTH
+from .paired_receiver_experiment import REFS, measured
+from .stable_raster import stable_rasterization
+
+
+@torch.no_grad()
+def choose(model, observation, counts, variance, chunk):
+    """单端接口。只对这一份观测的真实行推断方向。"""
+    data, live = pad_blocks(observation, counts)
+    return torch.cat([model(x, m, variance)[m] for x, m in
+                      zip(data.split(chunk), live.split(chunk), strict=True)])
+
+
+@torch.no_grad()
+def receive_prefix(model, observation, segment, variance, chunk):
+    frame = choose(model, observation, segment.counts, variance, chunk)
+    restored, scale = BlockStretch(segment, frame).receive(observation, variance)
+    return restored, frame, scale
+
+
+@torch.no_grad()
+def signals(model, z, noise, variance, segment, chunk):
+    """同发射波形。matched 仅把接收方向换成发送方向，仍按块估幅。"""
+    tx = choose(model, z, segment.counts, 0., chunk)
+    adaptive = BlockStretch(segment, tx)
+    base = model.basis[:, :RANK].expand(len(z), -1, -1)
+    constant = BlockStretch(segment, base)
+    sent, factor = adaptive.send(z)
+    other, _ = constant.send(z)
+    power = energy_by_group(z, segment)
+    drift = max(float(((energy_by_group(s, segment)-power)/power.clamp_min(1.e-30)).abs().max())
+                for s in (sent, other))
+    restored, clean_basis, _ = receive_prefix(model, sent, segment, 0., chunk)
+    shared, _ = constant.receive(other, 0.)
+    if not drift < 2.e-6 or not torch.isfinite(restored).all():
+        raise ValueError('分块能量或有限无噪声还原异常')
+    finite = dict(natural=z[None], common=shared[None], independent=restored[None])
+    noisy = dict(natural=z[None]+noise, common=torch.empty_like(noise),
+                 independent=torch.empty_like(noise), matched=torch.empty_like(noise))
+    scores = []
+    for i, eps in enumerate(noise):
+        observed = sent+eps
+        decoded, rx, scale = receive_prefix(model, observed, segment, variance, chunk)
+        noisy['independent'][i] = decoded
+        noisy['matched'][i], _ = adaptive.receive(observed, variance)
+        noisy['common'][i], _ = constant.receive(other+eps, variance)
+        scores.append(torch.stack([overlap(tx, rx).mean(), (scale/factor-1).square().mean(),
+                                   (decoded-noisy['matched'][i]).square().sum()/eps.square().sum()]))
+    match, mse, residue = torch.stack(scores).mean(0)
+    audit = dict(peak_group_energy_error=drift, finite_max_abs=float((restored-z).abs().max()),
+                 finite_overlap=float(overlap(tx, clean_basis).mean()), tx_rx=float(match),
+                 tx_common=float(overlap(tx, base).mean()), relative_scale_rmse=float(mse.sqrt()),
+                 mismatch_error_over_noise=float(residue))
+    return finite, noisy, audit, tx, sent
+
+
+@torch.no_grad()
+def diagnose(model, teacher, valid, tx, sent, z, noise, noisy):
+    """输出确定后才读雅可比标签，混档时只衡量原全 q1 方向的迁移。"""
+    u, mask = teacher.to(z.device), valid.to(z.device)
+    common = model.basis[:, :RANK]
+    def power(x):
+        return (project(x, u).square().sum(-1)*mask).sum(dtype=torch.float64)
+    original = sum(power(eps) for eps in noise)
+    return dict(points=int(mask.sum()), tx_teacher=float(overlap(tx, u)[mask].mean()),
+                common_teacher=float(overlap(common, u)[mask].mean()),
+                available_teacher=float(overlap(model.basis[:, :FREE], u)[mask].mean()),
+                moved_to_teacher_pct=float(100*(power(sent)-power(z))/z.double().square().sum()),
+                sensitive_error={k: float(sum(power(x-z) for x in trials)/original)
+                                 for k, trials in noisy.items()})
+
+
+@torch.no_grad()
+def evaluate(args, model, geometry, attr, scene, tx, rx, spec, archive, teacher, valid):
+    mixed = args.mixed_checkpoint is not None
+    fields = archive['fields']
+    if mixed:
+        attr, tx, rx, q, segments, fields, step = mixed_delivery(args, geometry, attr, scene, tx.batch, spec)
+        segment = segments[0]
+        teacher, valid = teacher[tx.ids.cpu()], valid[tx.ids.cpu()]
+    else:
+        segment = Segment.from_packet(tx.clean.tiers, tx.clean.counts, 1)
+        if not tx.clean.tiers.eq(1).all() or not torch.equal(tx.ids, segment.rows):
+            raise ValueError('全 q1 标签行序不一致')
+    packet = tx.clean
+    draws = spec['attribute_draws']
+    obs = torch.stack([tx.draw(attr, seed).received for seed in draws])
+    z = packet.received[:, :WIDTH]
+    noise = obs[:, :, :WIDTH]-z
+    key = packet_digest(packet.received, obs-packet.received, rx)
+    previous = read(args.baseline/scene.name/'complete.json')
+    if (previous['draws'] != list(draws) or previous['views'] != list(spec['views'])
+            or fields != previous['fields'] or previous['uses'] != sum(fields.values())
+            or (mixed and (previous['tier_sha256'] != tier_hash(q) or previous['step'] != step))):
+        raise ValueError('历史回放的档位、视角、试次或交付开销有变化')
+    clean, noisy, audit, frame, sent = signals(model, z, noise, float(rx.power)*.5, segment, args.eval_chunk)
+    audit.update(diagnose(model, teacher, valid, frame, sent, z, noise, noisy))
+    print(scene.name, 'same packet', previous['packet_hash'] == key, 'audit', audit, flush=True)
+    del frame, sent
+    views = real_views(scene, spec['views'], args.device)
+    if mixed:
+        views = [(c, s.to(z.device), p.to(z.device)) for c, s, p in views]
+        def measure(waves, finite=False):
+            return {k: render_mixed(attr, scene, packet, rx, obs, views, args.eval_chunk, x, finite)
+                    for k, x in waves.items()}
+        errors, finite = measure(noisy), measure(clean, True)
+    else:
+        data = Delivery(scene, tx, rx, views, noise, key)
+        errors = render_paths(attr, data, noisy, args.eval_chunk)
+        finite = render_paths(attr, replace(data, rx=replace(rx, power=0.), noise=noise[:1]),
+                              clean, args.eval_chunk)
+    current = torch.tensor(errors['natural'], dtype=torch.float64)
+    past = torch.tensor(previous['mse']['awgn']['natural'], dtype=torch.float64)
+    reference = dict(natural=errors['natural'], finite=finite['natural'])
+    scores = {k: measured(v, finite[k], reference) for k, v in errors.items() if k != 'matched'}
+    # matched 只在有噪声时作方向归因，有限无噪声单独检查独立推断。
+    matched = measured(errors['matched'], finite['natural'], reference)
+    return dict(scene=scene.name, views=spec['views'], draws=draws, packet_hash=key,
+                same_packet=previous['packet_hash'] == key, references=REFS, noise_power=float(rx.power),
+                previous_max_abs_db=float((10*(current/past).log10()).abs().max()),
+                tier_sha256=tier_hash(q) if mixed else None, uses=sum(fields.values()), fields=fields,
+                audit=audit, scores=scores, matched_delta_db={k: v['delta_db'] for k, v in matched.items()},
+                mse=dict(finite=finite, awgn=errors), peak_allocated_mib=torch.cuda.max_memory_allocated()//2**20)
+
+
+def run(args):
+    mixed = args.mixed_checkpoint is not None
+    if (mixed != (args.reference is not None) or (mixed and args.scene not in TRAIN)
+            or args.eval_chunk < 1):
+        raise ValueError('混档回放需要 B80 布局和三档检查点，批量为正')
+    ck = load(args.checkpoint)
+    p = ck['plan']
+    names = tuple(dict.fromkeys((*TRAIN, args.scene)))
+    hashes = check_source(args, names)
+    if (p['version'] != VERSION or p['training'] != list(TRAIN) or p['snr_db'] != SNR
+            or p['steps'] != ck['step'] or p['local'] != LOCAL or p['condition'] != CONDITION
+            or p['relative_amplitude'] != RATIO or any(hashes[k] != v for k, v in p['hashes'].items())):
+        raise ValueError('方向模型与训练归档不一致')
+    torch.manual_seed(p['seed'])
+    torch.set_num_threads(4)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    model = SharedDirection(torch.eye(WIDTH))
+    model.load_state_dict(ck['model'])
+    model.to(args.device).eval().requires_grad_(False)
+    out = args.out/args.scene
+    out.mkdir(parents=True, exist_ok=True)
+    plan = dict(version=VERSION, training=p, checkpoint=digest(args.checkpoint), scene=args.scene,
+                baseline=str(args.baseline.resolve()), layout='b80' if mixed else 'q1',
+                mixed_checkpoint=digest(args.mixed_checkpoint) if mixed else None, eval_chunk=args.eval_chunk,
+                cost='按实际 JSCC 复信道使用次数，沿用已知块长与正档序列，方向无新增传输',
+                matched='仅用于归因，接收端使用发送端预测的方向，仍独立估计功率')
+    if (out/'plan.json').exists() and read(out/'plan.json') != plan:
+        raise ValueError('验证输出目录已占用')
+    write(out/'plan.json', plan)
+    for data in frozen_deliveries(args, hashes, names=(args.scene,)):
+        result = evaluate(args, model, *data)
+        write(out/'complete.json', result)
+        for key, row in result['scores'].items():
+            print(args.scene, key, *(round(row[r]['delta_db'], 6) for r in REFS), flush=True)
+        print(args.scene, 'matched', result['matched_delta_db'], flush=True)
+
+
+if __name__ == '__main__':
+    parser = arguments()
+    parser.add_argument('--checkpoint', required=True, type=Path)
+    parser.add_argument('--baseline', required=True, type=Path)
+    parser.add_argument('--mixed-checkpoint', type=Path)
+    parser.add_argument('--reference', type=Path)
+    parser.add_argument('--scene', choices=NAMES, required=True)
+    parser.add_argument('--eval-chunk', type=int, default=144)
+    with stable_rasterization(512*2**20):
+        run(parser.parse_args())

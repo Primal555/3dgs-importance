@@ -138,8 +138,8 @@ def mixed_prefix(observed, base):
 
 
 @torch.no_grad()
-def evaluate_mixed(args, geometry, prefix, scene, batch, spec, directions, visible):
-    """在 B80 中复用全 q1 的方向标签，全量重算删点后的编码、邻居和坐标链路。"""
+def mixed_delivery(args, geometry, prefix, scene, batch, spec):
+    """按 B80 重算删点后的编码、邻居和坐标链路，独立核对三个增量段。"""
     state = load(args.mixed_checkpoint)
     attr = restore_context(state, {scene.name: scene.record}, torch.device(args.device), through=3)
     if attr.layer_config != prefix.layer_config:
@@ -160,6 +160,24 @@ def evaluate_mixed(args, geometry, prefix, scene, batch, spec, directions, visib
     segments = [Segment.from_packet(packet.tiers, packet.counts, j) for j in (1, 2, 3)]
     if sum(k*len(seg.rows) for k, seg in zip((8, 16, 24), segments)) != fields['attributes']:
         raise ValueError('混档分段与实际符号数不一致')
+    return attr, tx, rx, q, segments, fields, state['progress']['step']
+
+
+@torch.no_grad()
+def render_mixed(attr, scene, packet, rx, observations, views, chunk, signals, finite=False):
+    channel = replace(rx, power=0.) if finite else rx
+    raw = []
+    for i, base in enumerate(signals):
+        full = mixed_prefix(packet.received if finite else observations[i], base)
+        raw.append(decoded_scene(attr, replace(packet, received=full), channel, chunk))
+    return render_errors(raw, scene, views).tolist()
+
+
+@torch.no_grad()
+def evaluate_mixed(args, geometry, prefix, scene, batch, spec, directions, visible):
+    """在 B80 中复用全 q1 的方向标签，全量重算删点后的编码、邻居和坐标链路。"""
+    attr, tx, rx, q, segments, fields, step = mixed_delivery(args, geometry, prefix, scene, batch, spec)
+    packet, ids = tx.clean, tx.ids.cpu()
     points = directions[ids]
     u = points.to(args.device)
     draws = spec['attribute_draws']
@@ -171,12 +189,7 @@ def evaluate_mixed(args, geometry, prefix, scene, batch, spec, directions, visib
     print(scene.name, 'B80', fields, flush=True)
 
     def measure(signals, finite=False):
-        channel = replace(rx, power=0.) if finite else rx
-        raw = []
-        for i, base in enumerate(signals):
-            full = mixed_prefix(packet.received if finite else observations[i], base)
-            raw.append(decoded_scene(attr, replace(packet, received=full), channel, args.eval_chunk))
-        return render_errors(raw, scene, views).tolist()
+        return render_mixed(attr, scene, packet, rx, observations, views, args.eval_chunk, signals, finite)
 
     errors = {'natural': measure(observations[:, :, :16])}
     clean = {'natural': measure(z[None], True)}
@@ -197,7 +210,7 @@ def evaluate_mixed(args, geometry, prefix, scene, batch, spec, directions, visib
                 segment_counts=[s.counts.bincount(minlength=BLOCK+1).tolist() for s in segments],
                 fields=fields, uses=sum(fields.values()), noise_power=float(rx.power),
                 packet_hash=packet_digest(packet.received, observations-packet.received, rx),
-                step=state['progress']['step'], audit=audit, scores=results,
+                step=step, audit=audit, scores=results,
                 mse=dict(finite=clean, awgn=errors), peak_allocated_mib=torch.cuda.max_memory_allocated()//2**20)
 
 
