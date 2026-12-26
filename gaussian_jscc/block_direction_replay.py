@@ -6,14 +6,21 @@ from pathlib import Path
 import torch
 
 from .block_direction import BlockStretch, Segment, pool_frames
+from .budgeted_allocation_evaluation import tier_hash
+from .context_allocation_cost import AllocationUses
+from .context_wire_calibration import Transmission
+from .context_wire_experiment import receive, tiers
 from .direction_distill_replay import NAMES, frozen_deliveries, packet_digest, real_views, render_paths
 from .directional_power import project
+from .displacement_evaluation import restore_context
 from .displacement_experiment import base_args
 from .known_direction_replay import Delivery, reconstruct
-from .online_geometry_training import digest, read, write
+from .online_geometry_scene import decoded_scene
+from .online_geometry_training import digest, load, read, write
 from .paired_receiver import SNR, protect
 from .paired_receiver_experiment import REFS, measured
 from .sibling_geometry import BLOCK
+from .spatial_protection import render_errors
 from .stable_raster import stable_rasterization
 
 
@@ -126,6 +133,77 @@ def evaluate(args, attr, scene, tx, rx, spec, archive, directions, visible):
                 peak_allocated_mib=torch.cuda.max_memory_allocated()//2**20)
 
 
+def mixed_prefix(observed, base):
+    """只替换实际收到的前 8 个复符号，保留其余两段和未发送位置的零。"""
+    if observed.ndim != 2 or observed.shape[1] != 96 or base.shape != (len(observed), 16):
+        raise ValueError('需要三档混合收包和同一批点的 q1 基础段')
+    return torch.cat((base, observed[:, 16:]), dim=-1)
+
+
+@torch.no_grad()
+def evaluate_mixed(args, geometry, prefix, scene, batch, spec, directions, visible):
+    """在 B80 中复用全 q1 的方向标签，全量重算删点后的编码、邻居和坐标链路。"""
+    state = load(args.mixed_checkpoint)
+    attr = restore_context(state, {scene.name: scene.record}, torch.device(args.device), through=3)
+    if attr.layer_config != prefix.layer_config:
+        raise ValueError('混档信道结构与 q1 归档不一致')
+    original = dict(prefix.named_parameters())
+    for key, value in attr.named_parameters():
+        if key.startswith(('semantic.', 'encoders.0.', 'decoders.0.', 'wire_repair.layers.0.',
+                           'attribute_context.0.', 'neighbor.')) and not torch.equal(value, original[key]):
+            raise ValueError(f'混档检查点的基础层已有变化：{key}')
+    q = tiers(scene, 'b80', args.reference)
+    fields = AllocationUses(scene, q, 3).fields
+    tx = Transmission(attr, scene, q, batch, args.eval_chunk)
+    _, rx = receive(geometry, attr, scene, tx, spec['geometry_draw'], fields)
+    packet = tx.clean
+    ids = tx.ids.cpu()
+    if not torch.equal(q[scene.order][ids], packet.tiers.cpu()):
+        raise ValueError('混档方向标签与保留点的交付顺序不一致')
+    segments = [Segment.from_packet(packet.tiers, packet.counts, j) for j in (1, 2, 3)]
+    if sum(k*len(seg.rows) for k, seg in zip((8, 16, 24), segments)) != fields['attributes']:
+        raise ValueError('混档分段与实际符号数不一致')
+    points = directions[ids]
+    u = points.to(args.device)
+    draws = spec['attribute_draws']
+    observations = torch.stack([tx.draw(attr, seed).received for seed in draws])
+    z = packet.received[:, :16]
+    noise = observations[:, :, :16]-z
+    views = [(cam, s.to(args.device), p.to(args.device))
+             for cam, s, p in real_views(scene, spec['views'], args.device)]
+    print(scene.name, 'B80', fields, flush=True)
+
+    def measure(signals, finite=False):
+        channel = replace(rx, power=0.) if finite else rx
+        raw = []
+        for i, base in enumerate(signals):
+            full = mixed_prefix(packet.received if finite else observations[i], base)
+            raw.append(decoded_scene(attr, replace(packet, received=full), channel, args.eval_chunk))
+        return render_errors(raw, scene, views).tolist()
+
+    errors = {'natural': measure(observations[:, :, :16])}
+    clean = {'natural': measure(z[None], True)}
+    audit = {}
+    for label in ('block', 'local16'):
+        frame = u if label == 'block' else pool_frames(
+            points, visible[ids], segments[0].groups(16).cpu()).to(z.device)
+        finite, estimated, ideal, audit[label] = replay(
+            z, noise, float(rx.power)*.5, frame, u, segments[0])
+        print(scene.name, label, audit[label], flush=True)
+        errors[label] = measure(estimated)
+        errors[label+'_ideal'] = measure(ideal)
+        clean[label] = measure(finite, True)
+    baseline = dict(natural=errors['natural'], finite=clean['natural'])
+    results = {k: measured(v, clean[k.removesuffix('_ideal')], baseline) for k, v in errors.items()}
+    return dict(scene=scene.name, draws=draws, views=list(spec['views']), references=REFS,
+                tier_sha256=tier_hash(q), points_by_tier=q.long().bincount(minlength=4).tolist(),
+                segment_counts=[s.counts.bincount(minlength=BLOCK+1).tolist() for s in segments],
+                fields=fields, uses=sum(fields.values()), noise_power=float(rx.power),
+                packet_hash=packet_digest(packet.received, observations-packet.received, rx),
+                step=state['progress']['step'], audit=audit, scores=results,
+                mse=dict(finite=clean, awgn=errors), peak_allocated_mib=torch.cuda.max_memory_allocated()//2**20)
+
+
 def run(args):
     old = read(args.known_run/'plan.json')
     if (old['version'] != 'q1_known_direction_v1' or old['snr_db'] != SNR
@@ -147,12 +225,24 @@ def run(args):
                 legacy_target_percent=12, eval_chunk=args.eval_chunk,
                 receiver='离线已知保护方向，单份观测扣除预计噪声能量，ideal 使用真实缩放',
                 cost='沿用实际 JSCC 复信道使用次数，方向、块长与正档序列视为已知')
+    mixed = args.mixed_checkpoint is not None
+    if mixed != (args.reference is not None) or (mixed and args.scene not in ('truck', 'playroom')):
+        raise ValueError('混档回放需要三档权重以及 Truck 或 Playroom 的 B80 分配表')
+    if mixed:
+        plan.pop('legacy_target_percent')
+        plan.update(version='q1_block_direction_b80_v1', direction_groups=[1, 16],
+                    checkpoint_sha256=digest(args.mixed_checkpoint), layout='b80',
+                    tiers_sha256=digest(args.reference/'test'/args.scene/'b80/frozen/tiers.npy'),
+                    protected='全 q1 方向迁移到保留点，仅保护基础段，两个增强段保留原始收包')
     if (out/'plan.json').exists() and read(out/'plan.json') != plan:
         raise ValueError('当前场景已存在不同实验计划')
     write(out/'plan.json', plan)
-    for _, attr, scene, tx, rx, spec, archive, u, visible in frozen_deliveries(
+    for geometry, attr, scene, tx, rx, spec, archive, u, visible in frozen_deliveries(
             args, old['hashes'], names=(args.scene,)):
-        result = evaluate(args, attr, scene, tx, rx, spec, archive, u, visible)
+        if mixed:
+            result = evaluate_mixed(args, geometry, attr, scene, tx.batch, spec, u, visible)
+        else:
+            result = evaluate(args, attr, scene, tx, rx, spec, archive, u, visible)
         write(out/'complete.json', result)
         for key, row in result['scores'].items():
             print(scene.name, key, 'source/photo delta dB', *(round(row[r]['delta_db'], 5) for r in REFS),
@@ -165,6 +255,8 @@ if __name__ == '__main__':
     for name in ('attribute', 'snapshot', 'gain-checkpoint', 'center-run', 'teacher', 'known-run'):
         parser.add_argument('--'+name, type=Path, required=True)
     parser.add_argument('--scene', choices=NAMES, required=True)
+    parser.add_argument('--mixed-checkpoint', type=Path)
+    parser.add_argument('--reference', type=Path)
     parser.add_argument('--eval-chunk', type=int, default=112)
     with stable_rasterization(512*2**20):
         run(parser.parse_args())

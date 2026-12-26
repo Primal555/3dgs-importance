@@ -3,7 +3,7 @@ import pytest
 import torch
 
 from gaussian_jscc.block_direction import BlockStretch, Segment, pool_frames
-from gaussian_jscc.block_direction_replay import replay
+from gaussian_jscc.block_direction_replay import mixed_prefix, replay
 from gaussian_jscc.directional_power import project
 from gaussian_jscc.pair_frame import source_order
 
@@ -80,3 +80,18 @@ def test_empty_segment_and_degenerate_observation():
         Segment.from_packet(q, [4], 1)
     with pytest.raises(ValueError):
         Segment.from_packet(torch.tensor([0, 1]), [2], 1)
+
+
+def test_mixed_replay_keeps_enhancement_observations_and_padding():
+    lengths = torch.tensor([16, 96, 48, 16, 96])
+    mask = torch.arange(96)[None] < lengths[:, None]
+    original = torch.randn(5, 96)*mask
+    before = original.clone()
+    base = torch.randn(5, 16)
+    observed = mixed_prefix(original, base)
+    assert torch.equal(observed[:, :16], base)
+    assert torch.equal(observed[:, 16:], before[:, 16:])
+    assert not observed[~mask].any()
+    assert torch.equal(original, before)
+    with pytest.raises(ValueError):
+        mixed_prefix(original, base[:4])
