@@ -8,6 +8,9 @@ from .directional_power import project
 from .sibling_geometry import BLOCK
 
 
+RATIO = 4/3
+
+
 @dataclass(frozen=True)
 class Segment:
     rows: torch.Tensor       # 该增量在紧凑收包内的行
@@ -72,7 +75,7 @@ def _sum_rows(values, ids, size):
 class BlockStretch:
     """一个增量段沿已知子空间放大，再按块保持该段原有总能量。"""
 
-    def __init__(self, segment, frame, ratio=4/3):
+    def __init__(self, segment, frame, ratio=RATIO):
         if (frame.ndim != 3 or len(frame) != len(segment.rows) or frame.device != segment.ids.device
                 or not 0 < frame.size(-1) < frame.size(-2) or not math.isfinite(ratio) or ratio < 1.):
             raise ValueError('增量段的方向或放大倍率无效')

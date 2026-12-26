@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from .block_direction import BlockStretch, Segment, pool_frames
+from .block_direction import RATIO, BlockStretch, Segment, pool_frames
 from .budgeted_allocation_evaluation import tier_hash
 from .context_allocation_cost import AllocationUses
 from .context_wire_calibration import Transmission
@@ -22,9 +22,6 @@ from .paired_receiver_experiment import REFS, measured
 from .sibling_geometry import BLOCK
 from .spatial_protection import render_errors
 from .stable_raster import stable_rasterization
-
-
-RATIO = 4/3
 
 
 def energy_by_group(x, segment):

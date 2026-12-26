@@ -1,0 +1,128 @@
+"""训练共用方向网络，固定原有 q1 编解码器、功率倍率和逐块估幅。"""
+import argparse
+import json
+import math
+from pathlib import Path
+import time
+
+import torch
+
+from .block_direction import RATIO
+from .direction_distill_replay import frozen_deliveries
+from .displacement_experiment import base_args
+from .independent_direction import (
+    CONDITION, LOCAL, SharedDirection, average_projector, common_basis, link_loss, pad_blocks)
+from .online_geometry_training import digest, read, write
+from .paired_receiver import SNR, SIGMA
+from .stable_raster import stable_rasterization
+from .value_experiment import save
+
+
+TRAIN = ('truck', 'playroom')
+VERSION = 'q1_independent_direction_v1'
+METRICS = ('sensitive_error_ratio', 'tx_teacher', 'rx_teacher', 'tx_rx', 'tx_common', 'grad_norm')
+
+
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__)
+    base_args(parser)
+    for key in ('attribute', 'snapshot', 'gain-checkpoint', 'center-run', 'teacher', 'known-run'):
+        parser.add_argument('--'+key, type=Path, required=True)
+    return parser
+
+
+def check_source(args, names):
+    p = read(args.known_run/'plan.json')
+    if p['version'] != 'q1_known_direction_v1' or p['snr_db'] != SNR or args.device != 'cuda':
+        raise ValueError('需要双分支 q1 的 10 dB 方向归档和 CUDA')
+    keys = ['layer_01.pt'] + [f'{n}/{f}' for n in names
+                              for f in ('plan.json', 'directions.pt', 'fit.json', 'q1.json')]
+    if any(digest(args.teacher/key) != p['hashes'][key] for key in keys):
+        raise ValueError('方向训练参考与 q1 回放归档不一致')
+    return {k: p['hashes'][k] for k in keys}
+
+
+@torch.no_grad()
+def training_data(args, hashes):
+    scenes, matrices = [], []
+    for _, _, scene, tx, _, _, _, teacher, valid in frozen_deliveries(args, hashes, names=TRAIN):
+        z, pkt = tx.clean.received, tx.clean
+        if (scene.name not in TRAIN or not pkt.tiers.eq(1).all()
+                or not torch.equal(tx.ids, torch.arange(len(z), device=z.device))):
+            raise ValueError('训练要求两场景的全 q1 原始行序')
+        u, visible = teacher.to(z.device), valid.to(z.device)
+        matrices.append(average_projector(u, visible))
+        code, live = pad_blocks(z, pkt.counts)
+        target, _ = pad_blocks(u, pkt.counts)
+        mask, _ = pad_blocks(visible, pkt.counts)
+        scenes.append((scene.name, (code, live, target, mask)))
+    if sorted(n for n, _ in scenes) != sorted(TRAIN):
+        raise ValueError('训练场景不全')
+    return dict(scenes), common_basis(matrices)
+
+
+def run(args):
+    if (args.steps < 2 or args.steps % len(TRAIN) or args.sample_blocks < 1
+            or not 0 < args.lr < math.inf or args.save_every < 1):
+        raise ValueError('要求正批量、学习率和保存周期，两个场景等次数更新')
+    torch.manual_seed(args.seed)
+    torch.set_num_threads(4)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    hashes = check_source(args, TRAIN)
+    plan = dict(version=VERSION, training=list(TRAIN), held_out='bonsai', hashes=hashes,
+                seed=args.seed, steps=args.steps, sample_blocks=args.sample_blocks, lr=args.lr,
+                snr_db=SNR, relative_amplitude=RATIO, local=LOCAL, condition=CONDITION,
+                inputs='本端 q1 码字，实际块长，本端噪声方差',
+                loss='各有效点的带噪恢复误差投影到训练雅可比前四方向，以未保护噪声期望归一化',
+                selection='预定末步，验证相机和留出场景不参与方向训练')
+    out = args.out
+    out.mkdir(parents=True, exist_ok=True)
+    if (out/'plan.json').exists():
+        raise ValueError('训练输出目录已占用')
+    write(out/'plan.json', plan)
+    data, basis = training_data(args, hashes)
+    if any(len(x[0]) < args.sample_blocks for x in data.values()):
+        raise ValueError('训练块数超过现有场景')
+    net = SharedDirection(basis.cpu()).to(args.device)
+    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=.001, fused=True)
+    rng = torch.Generator(device=args.device).manual_seed(80600000+args.seed)
+    start = time.monotonic()
+    sums = []
+    with (out/'metrics.jsonl').open('x', encoding='utf8') as fp:
+        for i in range(args.steps):
+            name = TRAIN[i % len(TRAIN)]
+            src = data[name]
+            ix = torch.randperm(len(src[0]), device=args.device, generator=rng)[:args.sample_blocks]
+            inputs = tuple(x[ix] for x in src)
+            eps = torch.randn(inputs[0].shape, device=args.device, generator=rng)*SIGMA
+            opt.zero_grad(set_to_none=True)
+            loss, scores = link_loss(net, *inputs, eps, SIGMA**2)
+            loss.backward()
+            norm = torch.linalg.vector_norm(torch.stack([p.grad.norm() for p in net.parameters()]))
+            sums.append(torch.cat((scores, norm[None])))
+            step = i+1
+            if step == 2 or step % 100 == 0 or step % args.save_every == 0 or step == args.steps:
+                stats = torch.stack(sums)
+                if not torch.isfinite(stats).all():
+                    raise FloatingPointError(f'第 {step} 步前出现非有限损失或梯度')
+                row = dict(step=step, mean_of=len(sums), seconds=round(time.monotonic()-start, 2),
+                           peak_mib=torch.cuda.max_memory_allocated()//2**20,
+                           **dict(zip(METRICS, stats.mean(0).tolist())))
+                print(json.dumps(row), file=fp, flush=True)
+                print(step, row['seconds'], row['peak_mib'], *(round(row[m], 5) for m in METRICS), flush=True)
+                sums.clear()
+            opt.step()
+            if step % args.save_every == 0 or step == args.steps:
+                ck = dict(plan=plan, step=step, model=net.state_dict())
+                save(out/('final.pt' if step == args.steps else f'step_{step:06}.pt'), ck)
+
+
+if __name__ == '__main__':
+    p = arguments()
+    p.add_argument('--seed', type=int, default=42)
+    p.add_argument('--steps', type=int, default=2400)
+    p.add_argument('--save-every', type=int, default=600)
+    p.add_argument('--sample-blocks', type=int, default=384)
+    p.add_argument('--lr', type=float, default=.0008)
+    with stable_rasterization(512*2**20):
+        run(p.parse_args())
