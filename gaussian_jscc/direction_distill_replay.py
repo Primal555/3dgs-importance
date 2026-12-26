@@ -80,7 +80,7 @@ def packet_digest(clean, noise, rx):
 
 
 @torch.no_grad()
-def frozen_deliveries(args, hashes):
+def frozen_deliveries(args, hashes, *, names=NAMES):
     """复用同一双分支权重、Morton 顺序、方向标签和验证收包，按场景交付。"""
     args.phase = 'check'
     model, _, records, config, _, geometry = codec(args, SCENES[:2])
@@ -93,7 +93,7 @@ def frozen_deliveries(args, hashes):
             or attr.direction_sender is not None):
         raise ValueError('需要未插入保护层的双分支 q1')
     print('冻结 q1', attr.identity(), 'step', state['progress']['step'], flush=True)
-    for scene in sources(args.manifest, args.root, {k: records[k] for k in NAMES}):
+    for scene in sources(args.manifest, args.root, {k: records[k] for k in names}):
         name = scene.name
         folder = args.teacher/name
         out = args.out/name
