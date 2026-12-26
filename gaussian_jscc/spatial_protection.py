@@ -169,11 +169,11 @@ def factors(attr, tx, first, rx, chunk, plan, value, start):
 
 
 def render_errors(points, scene, views):
-    """按视角、噪声试次、对源图和照片的顺序保留 MSE。"""
+    """按视角、噪声试次、参照图的传入顺序保留 MSE。"""
     rows = []
-    for cam, source, photo in views:
+    for cam, *targets in views:
         images = torch.stack([render(x, cam, scene.degree, scene.record['white_background']) for x in points])
-        rows.append(torch.stack([(images-ref).square().mean((1, 2, 3)) for ref in (source, photo)], -1))
+        rows.append(torch.stack([(images-ref).square().mean((1, 2, 3)) for ref in targets], -1))
     errors = torch.stack(rows)
     if not torch.isfinite(errors).all():
         raise FloatingPointError('保护组渲染错误')

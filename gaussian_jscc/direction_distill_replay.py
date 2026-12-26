@@ -163,7 +163,7 @@ def render_paths(attr, bundle, signals, chunk):
                 decoded = receiver.trace(z)['semantic']
                 images[name][:, rows] = raw(attr, geom, decoded, live, trials)
                 del z, decoded
-    views = [(c, source.to(device), image.to(device)) for c, source, image in bundle.views]
+    views = [(c, *(t.to(device) for t in refs)) for c, *refs in bundle.views]
     return {k: render_errors(points, scene, views).tolist() for k, points in images.items()}
 
 

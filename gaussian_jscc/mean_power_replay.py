@@ -16,12 +16,18 @@ def _energy(x):
 
 
 @torch.no_grad()
-def power_signals(model, z, noise, variance, segment, chunk, calibrated=None):
+def power_signals(model, z, noise, variance, segment, chunk, calibrated=None, *, extra_ratios=None):
     """正式接收只读本次收包。matched_gain 和 matched 在独立恢复后才使用发送端信息。"""
     if (chunk < 1 or noise.ndim != 3 or noise.shape[1:] != z.shape or not len(noise)
             or (calibrated is not None and not 1 <= calibrated < math.inf)):
         raise ValueError('功率回放的批量、试次或统一倍率错误')
     controls = {} if calibrated is None else {'fixed_ratio': RATIO, 'uniform_ratio': calibrated}
+    if extra_ratios:
+        reserved = {'independent', 'matched', 'matched_gain', 'natural', *controls}
+        if (calibrated is None or reserved.intersection(extra_ratios)
+                or not all(1 <= a < math.inf for a in extra_ratios.values())):
+            raise ValueError('扫描需要已标定的存档、独立的名称和不小于 1 的有限倍率')
+        controls.update(extra_ratios)
     clean = {'natural': z[None], 'independent': torch.empty_like(z[None])}
     clean.update({k: torch.empty_like(z[None]) for k in controls})
     noisy = {k: torch.empty_like(noise) for k in ('independent', 'matched', 'matched_gain', *controls)}
