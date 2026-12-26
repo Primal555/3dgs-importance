@@ -13,8 +13,9 @@ from .direction_gram import training_matrix
 from .displacement_experiment import base_args
 from .independent_direction import (
     CONDITION, LOCAL, SharedDirection, average_projector, common_basis, link_loss, pad_blocks)
+from .mean_direction_model import VERSION as MEAN_VERSION, MeanDirection, mean_link_loss
 from .online_geometry_training import digest, read, write
-from .paired_receiver import SNR, SIGMA
+from .paired_receiver import SNR, SIGMA, WIDTH
 from .stable_raster import stable_rasterization
 from .value_experiment import save
 
@@ -72,6 +73,8 @@ def training_data(args, hashes):
 
 
 def run(args):
+    if args.mean_direction and not args.per_point_gram:
+        raise ValueError('均值方向实验沿用逐高斯归一化的训练矩阵')
     if args.per_point_gram and args.gram_dir is None:
         raise ValueError('逐高斯归一化需要 --gram-dir 指定完整训练矩阵')
     if (args.steps < 2 or args.steps % len(TRAIN) or args.sample_blocks < 1
@@ -100,6 +103,11 @@ def run(args):
         if args.per_point_gram:
             plan.update(per_point_gram=True,
                         loss='逐高斯 16×16 渲染二次误差，正迹点按各自的迹归一化，两个场景等频')
+    if args.mean_direction:
+        plan.update(version=MEAN_VERSION, condition=WIDTH,
+                    inputs='本端各组的 16 维均值、实际组长和本端噪声方差',
+                    protection='均值使用固定公共方向，差异使用每组独立推断的四维方向，整块保持总能量',
+                    diagnostics='方向相似度按差异方向统计，敏感度覆盖率计入均值方向和各组实际行数')
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     if (out/'plan.json').exists():
@@ -108,7 +116,8 @@ def run(args):
     data, basis = training_data(args, hashes)
     if any(len(x[0]) < args.sample_blocks for x in data.values()):
         raise ValueError('训练块数超过现有场景')
-    net = SharedDirection(basis.cpu()).to(args.device)
+    network, objective = (MeanDirection, mean_link_loss) if args.mean_direction else (SharedDirection, link_loss)
+    net = network(basis.cpu()).to(args.device)
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=.001, fused=True)
     rng = torch.Generator(device=args.device).manual_seed(80600000+args.seed)
     start = time.monotonic()
@@ -121,7 +130,7 @@ def run(args):
             inputs = tuple(x[ix] for x in src)
             eps = torch.randn(inputs[0].shape, device=args.device, generator=rng)*SIGMA
             opt.zero_grad(set_to_none=True)
-            loss, scores = link_loss(net, *inputs[:4], eps, SIGMA**2,
+            loss, scores = objective(net, *inputs[:4], eps, SIGMA**2,
                                      gram=inputs[4] if args.gram_dir is not None else None)
             loss.backward()
             norm = torch.linalg.vector_norm(torch.stack([p.grad.norm() for p in net.parameters()]))
@@ -155,5 +164,6 @@ if __name__ == '__main__':
     p.add_argument('--lr', type=float, default=.0008)
     p.add_argument('--gram-dir', type=Path, help='使用训练视角的逐点完整渲染矩阵')
     p.add_argument('--per-point-gram', action='store_true', help='对有响应的高斯等权，保留各自的方向强弱')
+    p.add_argument('--mean-direction', action='store_true', help='用两端各自的组均值推断组内差异的保护方向')
     with stable_rasterization(512*2**20):
         run(p.parse_args())

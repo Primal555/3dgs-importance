@@ -92,6 +92,11 @@ def block_map(code, frame, live, variance=None):
     active = live[..., None]
     x = code.masked_fill(~active, 0.)
     high = project(x, frame)
+    return apply_stretch(x, high, live, variance)
+
+
+def apply_stretch(x, high, live, variance):
+    """输入和投影均已排除补齐行。每个物理块独立守恒，接收端从本次观测估幅。"""
     low = x-high
     a = high.square().sum((1, 2), keepdim=True)
     b = low.square().sum((1, 2), keepdim=True)

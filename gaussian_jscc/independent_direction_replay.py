@@ -12,9 +12,10 @@ from .direction_distillation import overlap
 from .direction_gram import response_scores, validation
 from .directional_power import RANK, project
 from .independent_direction import CONDITION, FREE, LOCAL, SharedDirection, pad_blocks
-from .independent_direction_training import TRAIN, VERSION, arguments, check_source
+from .independent_direction_training import MEAN_VERSION, TRAIN, VERSION, arguments, check_source
 from .known_direction_replay import Delivery
-from .mean_direction import split_signals
+from .mean_direction import MeanResidualStretch, split_signals
+from .mean_direction_model import MeanDirection
 from .online_geometry_training import digest, load, read, write
 from .paired_receiver import SNR, WIDTH
 from .paired_receiver_experiment import REFS, measured
@@ -25,22 +26,33 @@ from .stable_raster import stable_rasterization
 def choose(model, observation, counts, variance, chunk):
     """单端接口。只对这一份观测的真实行推断方向。"""
     data, live = pad_blocks(observation, counts)
-    return torch.cat([model(x, m, variance)[m] for x, m in
-                      zip(data.split(chunk), live.split(chunk), strict=True)])
+    frames = []
+    for x, m in zip(data.split(chunk), live.split(chunk), strict=True):
+        frame = model(x, m, variance)
+        if isinstance(model, MeanDirection):
+            frame = frame.repeat_interleave(LOCAL, 1)
+        frames.append(frame[m])
+    return torch.cat(frames)
+
+
+def stretch(model, segment, frame):
+    if isinstance(model, MeanDirection):
+        return MeanResidualStretch(segment, frame, model.basis[:, :RANK])
+    return BlockStretch(segment, frame)
 
 
 @torch.no_grad()
 def receive_prefix(model, observation, segment, variance, chunk):
     frame = choose(model, observation, segment.counts, variance, chunk)
-    restored, scale = BlockStretch(segment, frame).receive(observation, variance)
+    restored, scale = stretch(model, segment, frame).receive(observation, variance)
     return restored, frame, scale
 
 
 @torch.no_grad()
 def signals(model, z, noise, variance, segment, chunk):
     """同发射波形。matched 仅把接收方向换成发送方向，仍按块估幅。"""
-    tx = choose(model, z, segment.counts, 0., chunk)
-    adaptive = BlockStretch(segment, tx)
+    tx = choose(model, z, segment.counts, None if isinstance(model, MeanDirection) else 0., chunk)
+    adaptive = stretch(model, segment, tx)
     base = model.basis[:, :RANK].expand(len(z), -1, -1)
     constant = BlockStretch(segment, base)
     sent, factor = adaptive.send(z)
@@ -77,12 +89,13 @@ def diagnose(model, teacher, valid, tx, sent, z, noise, noisy):
     """输出确定后才读雅可比标签，混档时只衡量原全 q1 方向的迁移。"""
     u, mask = teacher.to(z.device), valid.to(z.device)
     common = model.basis[:, :RANK]
+    available = model.basis if isinstance(model, MeanDirection) else model.basis[:, :FREE]
     def power(x):
         return (project(x, u).square().sum(-1)*mask).sum(dtype=torch.float64)
     original = sum(power(eps) for eps in noise)
     return dict(points=int(mask.sum()), tx_teacher=float(overlap(tx, u)[mask].mean()),
                 common_teacher=float(overlap(common, u)[mask].mean()),
-                available_teacher=float(overlap(model.basis[:, :FREE], u)[mask].mean()),
+                available_teacher=float(overlap(available, u)[mask].mean()),
                 moved_to_teacher_pct=float(100*(power(sent)-power(z))/z.double().square().sum()),
                 sensitive_error={k: float(sum(power(x-z) for x in trials)/original)
                                  for k, trials in noisy.items()})
@@ -93,7 +106,15 @@ def previous_model(path, current):
     prior = load(path)
     p = current['plan']
     old = prior['plan']
-    if ('grams' not in p or prior['step'] != current['step'] or old.get('per_point_gram')
+    if p.get('version') == MEAN_VERSION:
+        changed = {'version', 'condition', 'inputs', 'protection', 'diagnostics'}
+        if (old.get('version') != VERSION or old.get('condition') != CONDITION
+                or not old.get('per_point_gram') or 'grams' not in p or prior['step'] != current['step']
+                or {k: v for k, v in p.items() if k not in changed}
+                != {k: v for k, v in old.items() if k not in changed}
+                or not torch.equal(prior['model']['basis'], current['model']['basis'])):
+            raise ValueError('上一版逐点方向模型与均值实验的底座、监督或步数不一致')
+    elif ('grams' not in p or prior['step'] != current['step'] or old.get('per_point_gram')
             or ('grams' in old and (not p.get('per_point_gram') or old['grams'] != p['grams']))
             or {k: v for k, v in p.items() if k not in ('grams', 'loss', 'per_point_gram')}
             != {k: v for k, v in old.items() if k not in ('grams', 'loss')}
@@ -116,7 +137,8 @@ def report_models(folder, final, steps):
         if (state['step'] != step or state['plan'] != final['plan']
                 or not torch.equal(state['model']['basis'], final['model']['basis'])):
             raise ValueError('中间检查点与本次训练不一致')
-        net = SharedDirection(torch.eye(WIDTH))
+        network = MeanDirection if final['plan'].get('version') == MEAN_VERSION else SharedDirection
+        net = network(torch.eye(WIDTH))
         net.load_state_dict(state['model'])
         models[key] = net.eval().requires_grad_(False)
         hashes[key] = digest(path)
@@ -128,8 +150,10 @@ def predicted_signals(args, model, z, noise, variance, segment, name, spec, teac
                       prior, reports, validation_plan):
     clean, noisy, audit, frame, sent = signals(model, z, noise, variance, segment, args.eval_chunk)
     audit.update(diagnose(model, teacher, valid, frame, sent, z, noise, noisy))
-    bases = dict(independent=frame, common=model.basis[:, :RANK], jacobian=teacher.to(z.device),
-                 available=model.basis[:, :FREE])
+    mean_model = isinstance(model, MeanDirection)
+    bases = dict(independent=frame, common=model.basis[:, :RANK], jacobian=teacher.to(z.device))
+    if not mean_model:
+        bases['available'] = model.basis[:, :FREE]
     if prior is not None:
         old_clean, old_noisy, old_audit, old_frame, _ = signals(
             prior, z, noise, variance, segment, args.eval_chunk)
@@ -150,7 +174,18 @@ def predicted_signals(args, model, z, noise, variance, segment, name, spec, teac
         state = torch.load(path, map_location='cpu', mmap=True, weights_only=True)
         if args.mixed_checkpoint is not None or state['plan'] != validation(name, hashes, spec):
             raise ValueError('仅可对同一份全 q1 验证布局计算敏感度覆盖率')
-        audit['validation'] = response_scores(state['gram'].to(z.device), bases, z, noisy)
+        gram = state['gram'].to(z.device)
+        audit['validation'] = response_scores(gram, bases, z, noisy)
+        if mean_model:
+            ids = segment.groups(LOCAL)
+            part = 1./torch.bincount(ids)[ids]
+            mass = gram.diagonal(dim1=-2, dim2=-1).sum(dtype=torch.float64)
+            def captured(u):
+                return ((gram @ u)*u).sum((-2, -1))
+            fixed = captured(bases['common'])
+            audit['validation']['effective_coverage'] = {
+                k: float(torch.lerp(captured(bases[k]), fixed, part).sum(dtype=torch.float64)/mass)
+                for k in ('independent', *(reports or {}))}
         del state
     return clean, noisy, audit
 
@@ -223,14 +258,17 @@ def run(args):
     p = ck['plan']
     names = tuple(dict.fromkeys((*TRAIN, args.scene)))
     hashes = check_source(args, names)
-    if (p['version'] != VERSION or p['training'] != list(TRAIN) or p['snr_db'] != SNR
-            or p['steps'] != ck['step'] or p['local'] != LOCAL or p['condition'] != CONDITION
+    mean_model = p['version'] == MEAN_VERSION
+    if (p['version'] not in (VERSION, MEAN_VERSION) or p['training'] != list(TRAIN) or p['snr_db'] != SNR
+            or p['steps'] != ck['step'] or p['local'] != LOCAL or p['condition'] != (WIDTH if mean_model else CONDITION)
+            or (mean_model and (not p.get('per_point_gram') or 'grams' not in p))
             or p['relative_amplitude'] != RATIO or any(hashes[k] != v for k, v in p['hashes'].items())):
         raise ValueError('方向模型与训练归档不一致')
     torch.manual_seed(p['seed'])
     torch.set_num_threads(4)
     torch.backends.cuda.matmul.allow_tf32 = False
-    model = SharedDirection(torch.eye(WIDTH))
+    network = MeanDirection if mean_model else SharedDirection
+    model = network(torch.eye(WIDTH))
     model.load_state_dict(ck['model'])
     model.to(args.device).eval().requires_grad_(False)
     prior = validation_plan = None
@@ -238,7 +276,7 @@ def run(args):
         prior = previous_model(args.prior_checkpoint, ck).to(args.device)
     out = args.out/args.scene
     out.mkdir(parents=True, exist_ok=True)
-    plan = dict(version=VERSION, training=p, checkpoint=digest(args.checkpoint), scene=args.scene,
+    plan = dict(version=p['version'], training=p, checkpoint=digest(args.checkpoint), scene=args.scene,
                 baseline=str(args.baseline.resolve()), layout='b80' if mixed else 'q1',
                 mixed_checkpoint=digest(args.mixed_checkpoint) if mixed else None, eval_chunk=args.eval_chunk,
                 cost='按实际 JSCC 复信道使用次数，沿用已知块长与正档序列，方向无新增传输',
