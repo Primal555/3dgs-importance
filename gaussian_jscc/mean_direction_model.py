@@ -53,11 +53,17 @@ class MeanDirection(nn.Module):
         rms = (energy/(WIDTH*count.sum(1, keepdim=True).clamp_min(1))).clamp_min(1.e-10).sqrt()
         return (cue/rms).asinh()
 
-    def predict(self, mean, count, variance):
+    def context(self, mean, count, variance):
         h = self.stem(self.evidence(mean, count, variance))
         block = (h*count).sum(1, keepdim=True)/count.sum(1, keepdim=True).clamp_min(1)
-        rotations = self.local(torch.cat((h, block.expand_as(h)), -1))
+        return torch.cat((h, block.expand_as(h)), -1)
+
+    def frame(self, context):
+        rotations = self.local(context)
         return self.basis @ orthogonal_frame(rotations.unflatten(-1, (RANK, WIDTH)), self.axes)
+
+    def predict(self, mean, count, variance):
+        return self.frame(self.context(mean, count, variance))
 
     def forward(self, code, live, variance=None):
         _, mean, count = grouped(code, live)
@@ -79,6 +85,11 @@ def mean_link_loss(model, code, live, target, visible, eps, variance, *, gram):
     """只通过带噪恢复的渲染二次误差训练。方向标签仅用于记录，没有进入收发网络。"""
     sent, tx = model.transform(code, live)
     restored, rx = model.transform(sent+eps, live, variance)
+    return recovery_loss(model, code, live, target, visible, restored, tx, rx, variance, gram)
+
+
+def recovery_loss(model, code, live, target, visible, restored, tx, rx, variance, gram):
+    """固定倍率与分组可变倍率共用相同的损失和统计口径。"""
     residual = (restored-code).masked_fill(~live[..., None], 0.)
     loss = quadratic(residual, gram).sum()/(len(code)*variance)
     with torch.no_grad():

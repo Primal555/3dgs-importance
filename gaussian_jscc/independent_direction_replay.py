@@ -16,10 +16,15 @@ from .independent_direction_training import MEAN_VERSION, TRAIN, VERSION, argume
 from .known_direction_replay import Delivery
 from .mean_direction import MeanResidualStretch, split_signals
 from .mean_direction_model import MeanDirection
+from .mean_power import VERSION as POWER_VERSION, MeanPowerDirection
+from .mean_power_replay import power_signals
 from .online_geometry_training import digest, load, read, write
 from .paired_receiver import SNR, WIDTH
 from .paired_receiver_experiment import REFS, measured
 from .stable_raster import stable_rasterization
+
+
+NETWORKS = {VERSION: SharedDirection, MEAN_VERSION: MeanDirection, POWER_VERSION: MeanPowerDirection}
 
 
 @torch.no_grad()
@@ -36,6 +41,8 @@ def choose(model, observation, counts, variance, chunk):
 
 
 def stretch(model, segment, frame):
+    if isinstance(model, MeanPowerDirection):
+        raise ValueError('分组倍率与方向需一起恢复')
     if isinstance(model, MeanDirection):
         return MeanResidualStretch(segment, frame, model.basis[:, :RANK])
     return BlockStretch(segment, frame)
@@ -43,14 +50,25 @@ def stretch(model, segment, frame):
 
 @torch.no_grad()
 def receive_prefix(model, observation, segment, variance, chunk):
+    if isinstance(model, MeanPowerDirection):
+        data, live = pad_blocks(observation, segment.counts)
+        result, frames, scales = [], [], []
+        for x, m in zip(data.split(chunk), live.split(chunk), strict=True):
+            decoded, local, _, scale = model.transfer(x, m, variance)
+            result.append(decoded[m])
+            frames.append(local.repeat_interleave(LOCAL, 1)[m])
+            scales.append(scale)
+        return torch.cat(result), torch.cat(frames), torch.cat(scales)
     frame = choose(model, observation, segment.counts, variance, chunk)
     restored, scale = stretch(model, segment, frame).receive(observation, variance)
     return restored, frame, scale
 
 
 @torch.no_grad()
-def signals(model, z, noise, variance, segment, chunk):
+def signals(model, z, noise, variance, segment, chunk, calibrated=None):
     """同发射波形。matched 仅把接收方向换成发送方向，仍按块估幅。"""
+    if isinstance(model, MeanPowerDirection):
+        return power_signals(model, z, noise, variance, segment, chunk, calibrated)
     tx = choose(model, z, segment.counts, None if isinstance(model, MeanDirection) else 0., chunk)
     adaptive = stretch(model, segment, tx)
     base = model.basis[:, :RANK].expand(len(z), -1, -1)
@@ -106,21 +124,24 @@ def previous_model(path, current):
     prior = load(path)
     p = current['plan']
     old = prior['plan']
-    if p.get('version') == MEAN_VERSION:
-        changed = {'version', 'condition', 'inputs', 'protection', 'diagnostics'}
-        if (old.get('version') != VERSION or old.get('condition') != CONDITION
+    power = p.get('version') == POWER_VERSION
+    if power or p.get('version') == MEAN_VERSION:
+        changed = ({'version', 'gain', 'calibration'} if power else
+                   {'version', 'condition', 'inputs', 'protection', 'diagnostics'})
+        if (old.get('version') != (MEAN_VERSION if power else VERSION)
+                or old.get('condition') != (WIDTH if power else CONDITION)
                 or not old.get('per_point_gram') or 'grams' not in p or prior['step'] != current['step']
                 or {k: v for k, v in p.items() if k not in changed}
                 != {k: v for k, v in old.items() if k not in changed}
                 or not torch.equal(prior['model']['basis'], current['model']['basis'])):
-            raise ValueError('上一版逐点方向模型与均值实验的底座、监督或步数不一致')
+            raise ValueError('上一版方向模型与当前实验的底座、监督或步数不一致')
     elif ('grams' not in p or prior['step'] != current['step'] or old.get('per_point_gram')
             or ('grams' in old and (not p.get('per_point_gram') or old['grams'] != p['grams']))
             or {k: v for k, v in p.items() if k not in ('grams', 'loss', 'per_point_gram')}
             != {k: v for k, v in old.items() if k not in ('grams', 'loss')}
             or not torch.equal(prior['model']['basis'], current['model']['basis'])):
         raise ValueError('前一轮的初始化依据、训练条件或档案有变化')
-    model = SharedDirection(torch.eye(WIDTH))
+    model = (MeanDirection if power else SharedDirection)(torch.eye(WIDTH))
     model.load_state_dict(prior['model'])
     return model.eval().requires_grad_(False)
 
@@ -137,7 +158,7 @@ def report_models(folder, final, steps):
         if (state['step'] != step or state['plan'] != final['plan']
                 or not torch.equal(state['model']['basis'], final['model']['basis'])):
             raise ValueError('中间检查点与本次训练不一致')
-        network = MeanDirection if final['plan'].get('version') == MEAN_VERSION else SharedDirection
+        network = NETWORKS[final['plan'].get('version', VERSION)]
         net = network(torch.eye(WIDTH))
         net.load_state_dict(state['model'])
         models[key] = net.eval().requires_grad_(False)
@@ -147,8 +168,8 @@ def report_models(folder, final, steps):
 
 @torch.no_grad()
 def predicted_signals(args, model, z, noise, variance, segment, name, spec, teacher, valid,
-                      prior, reports, validation_plan):
-    clean, noisy, audit, frame, sent = signals(model, z, noise, variance, segment, args.eval_chunk)
+                      prior, reports, validation_plan, calibrated=None):
+    clean, noisy, audit, frame, sent = signals(model, z, noise, variance, segment, args.eval_chunk, calibrated)
     audit.update(diagnose(model, teacher, valid, frame, sent, z, noise, noisy))
     mean_model = isinstance(model, MeanDirection)
     bases = dict(independent=frame, common=model.basis[:, :RANK], jacobian=teacher.to(z.device))
@@ -183,16 +204,19 @@ def predicted_signals(args, model, z, noise, variance, segment, name, spec, teac
             def captured(u):
                 return ((gram @ u)*u).sum((-2, -1))
             fixed = captured(bases['common'])
+            labels = ['independent', *(reports or {})]
+            if isinstance(prior, MeanDirection):
+                labels.append('prior')
             audit['validation']['effective_coverage'] = {
                 k: float(torch.lerp(captured(bases[k]), fixed, part).sum(dtype=torch.float64)/mass)
-                for k in ('independent', *(reports or {}))}
+                for k in labels}
         del state
     return clean, noisy, audit
 
 
 @torch.no_grad()
 def evaluate(args, model, geometry, attr, scene, tx, rx, spec, archive, teacher, valid,
-             *, prior=None, validation_plan=None, reports=None):
+             *, prior=None, validation_plan=None, reports=None, calibrated=None):
     mixed = args.mixed_checkpoint is not None
     fields = archive['fields']
     if mixed:
@@ -219,7 +243,8 @@ def evaluate(args, model, geometry, attr, scene, tx, rx, spec, archive, teacher,
                                              segment, teacher, valid)
     else:
         clean, noisy, audit = predicted_signals(args, model, z, noise, float(rx.power)*.5, segment,
-                                                scene.name, spec, teacher, valid, prior, reports, validation_plan)
+                                                scene.name, spec, teacher, valid, prior, reports, validation_plan,
+                                                calibrated)
     print(scene.name, 'same packet', previous['packet_hash'] == key, 'audit', audit, flush=True)
     views = real_views(scene, spec['views'], args.device)
     if mixed:
@@ -236,9 +261,12 @@ def evaluate(args, model, geometry, attr, scene, tx, rx, spec, archive, teacher,
     current = torch.tensor(errors['natural'], dtype=torch.float64)
     past = torch.tensor(previous['mse']['awgn']['natural'], dtype=torch.float64)
     reference = dict(natural=errors['natural'], finite=finite['natural'])
-    scores = {k: measured(v, finite[k], reference) for k, v in errors.items() if k != 'matched'}
+    scores = {k: measured(v, finite[k], reference) for k, v in errors.items() if k not in ('matched', 'matched_gain')}
     # matched 只在有噪声时作方向归因，有限无噪声单独检查独立推断。
     matched = measured(errors['matched'], finite['natural'], reference) if 'matched' in errors else {}
+    if 'matched_gain' in errors:
+        given = measured(errors['matched_gain'], finite['natural'], reference)
+        audit['matched_gain_delta_db'] = {k: v['delta_db'] for k, v in given.items()}
     return dict(scene=scene.name, views=spec['views'], draws=draws, packet_hash=key,
                 same_packet=previous['packet_hash'] == key, references=REFS, noise_power=float(rx.power),
                 previous_max_abs_db=float((10*(current/past).log10()).abs().max()),
@@ -258,8 +286,8 @@ def run(args):
     p = ck['plan']
     names = tuple(dict.fromkeys((*TRAIN, args.scene)))
     hashes = check_source(args, names)
-    mean_model = p['version'] == MEAN_VERSION
-    if (p['version'] not in (VERSION, MEAN_VERSION) or p['training'] != list(TRAIN) or p['snr_db'] != SNR
+    mean_model = p['version'] in (MEAN_VERSION, POWER_VERSION)
+    if (p['version'] not in NETWORKS or p['training'] != list(TRAIN) or p['snr_db'] != SNR
             or p['steps'] != ck['step'] or p['local'] != LOCAL or p['condition'] != (WIDTH if mean_model else CONDITION)
             or (mean_model and (not p.get('per_point_gram') or 'grams' not in p))
             or p['relative_amplitude'] != RATIO or any(hashes[k] != v for k, v in p['hashes'].items())):
@@ -267,7 +295,7 @@ def run(args):
     torch.manual_seed(p['seed'])
     torch.set_num_threads(4)
     torch.backends.cuda.matmul.allow_tf32 = False
-    network = MeanDirection if mean_model else SharedDirection
+    network = NETWORKS[p['version']]
     model = network(torch.eye(WIDTH))
     model.load_state_dict(ck['model'])
     model.to(args.device).eval().requires_grad_(False)
@@ -281,6 +309,15 @@ def run(args):
                 mixed_checkpoint=digest(args.mixed_checkpoint) if mixed else None, eval_chunk=args.eval_chunk,
                 cost='按实际 JSCC 复信道使用次数，沿用已知块长与正档序列，方向无新增传输',
                 matched='仅用于归因，接收端使用发送端预测的方向，仍独立估计功率')
+    calibrated = None
+    if p['version'] == POWER_VERSION:
+        if args.mean_split or 'training_ratio' not in ck:
+            raise ValueError('分组倍率实验需要已完成训练场景标定的存档')
+        calibrated = ck['training_ratio']
+        plan.update(training_ratio=calibrated,
+                    controls='固定原倍率和固定训练均值均保留本轮学到的方向，正式推断独立选择方向与倍率',
+                    matched='matched_gain 只给出发送倍率，matched 同时给出方向与倍率，两者均独立估计块尺度',
+                    cost='实际复信道使用次数沿用原布局，已知块长与正档序列，方向和倍率均不额外传输')
     if args.mean_split:
         plan.pop('matched')
         plan.update(version='q1_mean_split_v1', group_size=LOCAL, scene_hashes=hashes,
@@ -302,7 +339,8 @@ def run(args):
         raise ValueError('验证输出目录已占用')
     write(out/'plan.json', plan)
     for data in frozen_deliveries(args, hashes, names=(args.scene,)):
-        result = evaluate(args, model, *data, prior=prior, validation_plan=validation_plan, reports=reports)
+        result = evaluate(args, model, *data, prior=prior, validation_plan=validation_plan,
+                          reports=reports, calibrated=calibrated)
         write(out/'complete.json', result)
         for key, row in result['scores'].items():
             print(args.scene, key, *(round(row[r]['delta_db'], 6) for r in REFS), flush=True)

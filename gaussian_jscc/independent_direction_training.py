@@ -14,6 +14,7 @@ from .displacement_experiment import base_args
 from .independent_direction import (
     CONDITION, LOCAL, SharedDirection, average_projector, common_basis, link_loss, pad_blocks)
 from .mean_direction_model import VERSION as MEAN_VERSION, MeanDirection, mean_link_loss
+from .mean_power import GAIN_METRICS, VERSION as POWER_VERSION, MeanPowerDirection, power_link_loss, training_ratio
 from .online_geometry_training import digest, read, write
 from .paired_receiver import SNR, SIGMA, WIDTH
 from .stable_raster import stable_rasterization
@@ -73,6 +74,8 @@ def training_data(args, hashes):
 
 
 def run(args):
+    if args.learn_power and not args.mean_direction:
+        raise ValueError('分组功率实验需启用均值方向网络')
     if args.mean_direction and not args.per_point_gram:
         raise ValueError('均值方向实验沿用逐高斯归一化的训练矩阵')
     if args.per_point_gram and args.gram_dir is None:
@@ -108,6 +111,10 @@ def run(args):
                     inputs='本端各组的 16 维均值、实际组长和本端噪声方差',
                     protection='均值使用固定公共方向，差异使用每组独立推断的四维方向，整块保持总能量',
                     diagnostics='方向相似度按差异方向统计，敏感度覆盖率计入均值方向和各组实际行数')
+    if args.learn_power:
+        metrics = (*GRAM_METRICS[:-1], *GAIN_METRICS, 'grad_norm')
+        plan.update(version=POWER_VERSION, gain='组均值和初始化使用原倍率，组内差异学习 1+softplus 相对幅度',
+                    calibration='末步仅用两个训练场景的平均幅度作统一倍率回放')
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     if (out/'plan.json').exists():
@@ -117,6 +124,8 @@ def run(args):
     if any(len(x[0]) < args.sample_blocks for x in data.values()):
         raise ValueError('训练块数超过现有场景')
     network, objective = (MeanDirection, mean_link_loss) if args.mean_direction else (SharedDirection, link_loss)
+    if args.learn_power:
+        network, objective = MeanPowerDirection, power_link_loss
     net = network(basis.cpu()).to(args.device)
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=.001, fused=True)
     rng = torch.Generator(device=args.device).manual_seed(80600000+args.seed)
@@ -152,6 +161,8 @@ def run(args):
             opt.step()
             if step % args.save_every == 0 or step == args.steps:
                 ck = dict(plan=plan, step=step, model=net.state_dict())
+                if args.learn_power and step == args.steps:
+                    ck['training_ratio'] = training_ratio(net, data, args.sample_blocks)
                 save(out/('final.pt' if step == args.steps else f'step_{step:06}.pt'), ck)
 
 
@@ -165,5 +176,6 @@ if __name__ == '__main__':
     p.add_argument('--gram-dir', type=Path, help='使用训练视角的逐点完整渲染矩阵')
     p.add_argument('--per-point-gram', action='store_true', help='对有响应的高斯等权，保留各自的方向强弱')
     p.add_argument('--mean-direction', action='store_true', help='用两端各自的组均值推断组内差异的保护方向')
+    p.add_argument('--learn-power', action='store_true', help='同时学习每组差异的保护倍率')
     with stable_rasterization(512*2**20):
         run(p.parse_args())
