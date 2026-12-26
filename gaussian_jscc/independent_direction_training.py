@@ -9,12 +9,13 @@ import torch
 
 from .block_direction import RATIO
 from .direction_distill_replay import frozen_deliveries
-from .direction_gram import training_matrix
+from .direction_gram import training_factors, training_matrix
 from .displacement_experiment import base_args
 from .independent_direction import (
     CONDITION, LOCAL, SharedDirection, average_projector, common_basis, link_loss, pad_blocks)
 from .mean_direction_model import VERSION as MEAN_VERSION, MeanDirection, mean_link_loss
-from .mean_power import GAIN_METRICS, VERSION as POWER_VERSION, MeanPowerDirection, power_link_loss, training_ratio
+from .mean_power import (GAIN_METRICS, JOINT_METRICS, VERSION as POWER_VERSION,
+                         MeanPowerDirection, power_link_loss, training_ratio)
 from .online_geometry_training import digest, read, write
 from .paired_receiver import SNR, SIGMA, WIDTH
 from .stable_raster import stable_rasterization
@@ -66,6 +67,9 @@ def training_data(args, hashes):
                                    len(z), len(code), per_point=args.per_point_gram)
             padded, _ = pad_blocks(gram.to(z.device), pkt.counts)
             data += (padded,)
+            if args.group_factor_dir is not None:
+                data += (training_factors(args.group_factor_dir/scene.name/'factors.pt', scene.name,
+                                          hashes, spec, gram, live),)
             del gram
         scenes.append((scene.name, data))
     if sorted(n for n, _ in scenes) != sorted(TRAIN):
@@ -74,6 +78,9 @@ def training_data(args, hashes):
 
 
 def run(args):
+    joint = args.group_factor_dir is not None
+    if joint and not args.learn_power:
+        raise ValueError('组内联合响应实验需要启用动态倍率')
     if args.learn_power and not args.mean_direction:
         raise ValueError('分组功率实验需启用均值方向网络')
     if args.mean_direction and not args.per_point_gram:
@@ -115,6 +122,16 @@ def run(args):
         metrics = (*GRAM_METRICS[:-1], *GAIN_METRICS, 'grad_norm')
         plan.update(version=POWER_VERSION, gain='组均值和初始化使用原倍率，组内差异学习 1+softplus 相对幅度',
                     calibration='末步仅用两个训练场景的平均幅度作统一倍率回放')
+    if joint:
+        factors = {}
+        for name in TRAIN:
+            path = args.group_factor_dir/name/'factors.pt'
+            factors[name] = digest(path)
+            if factors[name] != read(path.with_suffix('.json'))['sha256']:
+                raise ValueError(f'{name} 训练响应校验失败')
+        metrics = (*metrics[:-1], *JOINT_METRICS, 'gain_grad_norm', 'direction_grad_norm', 'grad_norm')
+        plan.update(group_factors=factors,
+                    loss='逐点沿用原迹归一化，在每个物理块的 16 点组内累加同一探针响应后平方，两个场景等频')
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     if (out/'plan.json').exists():
@@ -136,13 +153,18 @@ def run(args):
             name = TRAIN[i % len(TRAIN)]
             src = data[name]
             ix = torch.randperm(len(src[0]), device=args.device, generator=rng)[:args.sample_blocks]
-            inputs = tuple(x[ix] for x in src)
+            inputs = tuple(x.index_select(0, ix) if joint else x[ix] for x in src)
             eps = torch.randn(inputs[0].shape, device=args.device, generator=rng)*SIGMA
             opt.zero_grad(set_to_none=True)
+            kwargs = {'factors': inputs[5]} if joint else {}
             loss, scores = objective(net, *inputs[:4], eps, SIGMA**2,
-                                     gram=inputs[4] if args.gram_dir is not None else None)
+                                     gram=inputs[4] if args.gram_dir is not None else None, **kwargs)
             loss.backward()
             norm = torch.linalg.vector_norm(torch.stack([p.grad.norm() for p in net.parameters()]))
+            if joint:
+                heads = [torch.linalg.vector_norm(torch.stack([p.grad.norm() for p in head.parameters()]))
+                         for head in (net.gain, net.local)]
+                scores = torch.cat((scores, torch.stack(heads)))
             sums.append(torch.cat((scores, norm[None])))
             step = i+1
             if step == 2 or step % 100 == 0 or step % args.save_every == 0 or step == args.steps:
@@ -177,5 +199,6 @@ if __name__ == '__main__':
     p.add_argument('--per-point-gram', action='store_true', help='对有响应的高斯等权，保留各自的方向强弱')
     p.add_argument('--mean-direction', action='store_true', help='用两端各自的组均值推断组内差异的保护方向')
     p.add_argument('--learn-power', action='store_true', help='同时学习每组差异的保护倍率')
+    p.add_argument('--group-factor-dir', type=Path, help='使用同一批训练探针的组内联合误差学习方向与倍率')
     with stable_rasterization(512*2**20):
         run(p.parse_args())

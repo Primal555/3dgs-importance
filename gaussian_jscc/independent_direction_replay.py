@@ -25,6 +25,7 @@ from .stable_raster import stable_rasterization
 
 
 NETWORKS = {VERSION: SharedDirection, MEAN_VERSION: MeanDirection, POWER_VERSION: MeanPowerDirection}
+PAIRED_RATIO = 1.45
 
 
 @torch.no_grad()
@@ -65,10 +66,10 @@ def receive_prefix(model, observation, segment, variance, chunk):
 
 
 @torch.no_grad()
-def signals(model, z, noise, variance, segment, chunk, calibrated=None):
+def signals(model, z, noise, variance, segment, chunk, calibrated=None, *, extra_ratios=None):
     """同发射波形。matched 仅把接收方向换成发送方向，仍按块估幅。"""
     if isinstance(model, MeanPowerDirection):
-        return power_signals(model, z, noise, variance, segment, chunk, calibrated)
+        return power_signals(model, z, noise, variance, segment, chunk, calibrated, extra_ratios=extra_ratios)
     tx = choose(model, z, segment.counts, None if isinstance(model, MeanDirection) else 0., chunk)
     adaptive = stretch(model, segment, tx)
     base = model.basis[:, :RANK].expand(len(z), -1, -1)
@@ -125,7 +126,15 @@ def previous_model(path, current):
     p = current['plan']
     old = prior['plan']
     power = p.get('version') == POWER_VERSION
-    if power or p.get('version') == MEAN_VERSION:
+    joint = power and 'group_factors' in p
+    if joint:
+        original = {k: v for k, v in p.items() if k not in ('group_factors', 'loss')}
+        if ('group_factors' in old or not p.get('per_point_gram') or 'grams' not in p
+                or set(p['group_factors']) != set(TRAIN) or prior['step'] != current['step']
+                or original != {k: v for k, v in old.items() if k != 'loss'}
+                or not torch.equal(prior['model']['basis'], current['model']['basis'])):
+            raise ValueError('组内联合监督需要相同底座、逐点权重和训练步数的动态倍率模型')
+    elif power or p.get('version') == MEAN_VERSION:
         changed = ({'version', 'gain', 'calibration'} if power else
                    {'version', 'condition', 'inputs', 'protection', 'diagnostics'})
         if (old.get('version') != (MEAN_VERSION if power else VERSION)
@@ -141,7 +150,7 @@ def previous_model(path, current):
             != {k: v for k, v in old.items() if k not in ('grams', 'loss')}
             or not torch.equal(prior['model']['basis'], current['model']['basis'])):
         raise ValueError('前一轮的初始化依据、训练条件或档案有变化')
-    model = (MeanDirection if power else SharedDirection)(torch.eye(WIDTH))
+    model = NETWORKS[old.get('version', VERSION)](torch.eye(WIDTH))
     model.load_state_dict(prior['model'])
     return model.eval().requires_grad_(False)
 
@@ -169,7 +178,10 @@ def report_models(folder, final, steps):
 @torch.no_grad()
 def predicted_signals(args, model, z, noise, variance, segment, name, spec, teacher, valid,
                       prior, reports, validation_plan, calibrated=None):
-    clean, noisy, audit, frame, sent = signals(model, z, noise, variance, segment, args.eval_chunk, calibrated)
+    paired_power = isinstance(prior, MeanPowerDirection)
+    controls = {'a145': PAIRED_RATIO} if paired_power else None
+    clean, noisy, audit, frame, sent = signals(model, z, noise, variance, segment, args.eval_chunk,
+                                             calibrated, extra_ratios=controls)
     audit.update(diagnose(model, teacher, valid, frame, sent, z, noise, noisy))
     mean_model = isinstance(model, MeanDirection)
     bases = dict(independent=frame, common=model.basis[:, :RANK], jacobian=teacher.to(z.device))
@@ -177,7 +189,10 @@ def predicted_signals(args, model, z, noise, variance, segment, name, spec, teac
         bases['available'] = model.basis[:, :FREE]
     if prior is not None:
         old_clean, old_noisy, old_audit, old_frame, _ = signals(
-            prior, z, noise, variance, segment, args.eval_chunk)
+            prior, z, noise, variance, segment, args.eval_chunk, PAIRED_RATIO if paired_power else None)
+        if paired_power:
+            clean['prior_a145'] = old_clean['uniform_ratio']
+            noisy['prior_a145'] = old_noisy['uniform_ratio']
         clean['prior'] = old_clean['independent']
         noisy['prior'] = old_noisy['independent']
         audit['prior_tx_rx'] = old_audit['tx_rx']
@@ -255,7 +270,11 @@ def evaluate(args, model, geometry, attr, scene, tx, rx, spec, archive, teacher,
         errors, finite = measure(noisy), measure(clean, True)
     else:
         data = Delivery(scene, tx, rx, views, noise, key)
-        errors = render_paths(attr, data, noisy, args.eval_chunk)
+        errors = {}
+        names = list(noisy)
+        for i in range(0, len(names), 9):
+            part = {k: noisy[k] for k in names[i:i+9]}
+            errors.update(render_paths(attr, data, part, args.eval_chunk))
         finite = render_paths(attr, replace(data, rx=replace(rx, power=0.), noise=noise[:1]),
                               clean, args.eval_chunk)
     current = torch.tensor(errors['natural'], dtype=torch.float64)
@@ -326,6 +345,9 @@ def run(args):
                     cost='按原 JSCC 实际复信道使用计费，局部基为离线诊断条件，未在信道中传输')
     if prior is not None:
         plan['prior_checkpoint'] = digest(args.prior_checkpoint)
+        if isinstance(prior, MeanPowerDirection):
+            plan['paired_ratio'] = PAIRED_RATIO
+            plan['prior_comparison'] = '相同收包比较联合与逐点监督。两版各自回放动态倍率及固定 1.45 倍'
     reports, hashes_by_step = report_models(args.checkpoint.parent, ck, args.report_steps)
     if reports:
         plan['report_checkpoints'] = hashes_by_step

@@ -94,6 +94,40 @@ def training_matrix(path, name, hashes, spec, points, blocks, *, per_point=False
     return gram*(blocks/total)
 
 
+@torch.no_grad()
+def training_factors(path, name, hashes, spec, gram, live):
+    """沿用原逐点矩阵的迹，保留各点对同一探针的响应符号。分块读入后常驻显存。"""
+    state = torch.load(path, map_location='cpu', mmap=True, weights_only=True)
+    plan = factor_plan(name, hashes, spec)
+    if state['plan'] != plan:
+        raise ValueError('训练响应的模型、相机、噪声或探针顺序不同')
+    raw = state['factors']
+    probes = len(plan['draws'])*plan['probes']
+    if (live.dtype != torch.bool or live.ndim != 2 or raw.dtype != torch.float32
+            or raw.shape != (len(gram), probes, WIDTH) or gram.shape != (len(raw), WIDTH, WIDTH)
+            or live.sum() != len(raw)):
+        raise ValueError('组内响应与交付块或训练矩阵不匹配')
+    packed = torch.zeros(*live.shape, probes, WIDTH, device=live.device, dtype=raw.dtype)
+    rows = live.flatten().nonzero().flatten()
+    sums = torch.zeros(3, dtype=torch.float64, device=live.device)
+    for j, g, ids in zip(raw.split(8192), gram.split(8192), rows.split(8192), strict=True):
+        j, g = j.to(live.device), g.to(live.device)
+        weight = g.diagonal(dim1=-2, dim2=-1).sum(-1, dtype=torch.float64)
+        # 归一化因子乘在雅可比上，因此取平方根。零响应行和物理块补齐行保持为零。
+        norm = j.double().square().sum((1, 2))
+        scale = torch.where(norm > 0., (weight/norm).sqrt(), 0.)
+        factors = (j*scale[:, None, None]).float()
+        packed.flatten(0, 1).index_copy_(0, ids, factors)
+        diff = factors.transpose(1, 2).bmm(factors)-g
+        sums += torch.stack((diff.double().square().sum(), g.double().square().sum(),
+                             weight.masked_fill(norm > 0., 0.).sum()))
+    diff, power, missing = sums.tolist()
+    if not power > 0 or not diff < 1.e-4*power or missing > 0:
+        raise ValueError(f'训练探针无法复现原逐点权重，残差平方和 {diff}，原能量 {power}，缺失权重 {missing}')
+    print(name, 'point Gram relative error', (diff/power)**.5, flush=True)
+    return packed
+
+
 def quadratic(error, gram):
     """逐高斯块对角近似，保留一个高斯内部所有实分量的交叉项。"""
     return (error*(gram @ error.unsqueeze(-1)).squeeze(-1)).sum(-1)

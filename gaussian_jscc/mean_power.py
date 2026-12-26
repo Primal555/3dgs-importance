@@ -7,12 +7,14 @@ from torch.nn import functional as F
 
 from .block_direction import RATIO
 from .directional_power import RANK
+from .independent_direction import LOCAL
 from .mean_direction_model import MeanDirection, grouped, recovery_loss
 from .paired_receiver import WIDTH
 
 
 VERSION = 'q1_mean_power_v1'
 GAIN_METRICS = ('tx_ratio', 'tx_ratio_std', 'rx_ratio_mae', 'scale_relative_rmse')
+JOINT_METRICS = ('joint_error_ratio', 'within_group_cross_ratio')
 
 
 def gain_map(x, mean, count, live, common, frame, ratio, variance):
@@ -74,10 +76,34 @@ class MeanPowerDirection(MeanDirection):
         return self.transfer(code, live, variance)[:2]
 
 
-def power_link_loss(model, code, live, target, visible, eps, variance, *, gram):
+def group_response_loss(residual, factors, variance):
+    """对每个探针先在物理块内分组累加，再平方。交叉项参与训练并单独记录。"""
+    b, n, width = residual.shape
+    if (width != WIDTH or n % LOCAL or factors.ndim != 4 or factors.shape[:2] != (b, n)
+            or factors.size(-1) != WIDTH or not factors.size(2)):
+        raise ValueError('组内响应和基础段收包不匹配')
+    projection = factors.flatten(0, 1).bmm(residual.reshape(-1, WIDTH, 1))
+    joint = projection.reshape(b, n//LOCAL, LOCAL, -1).sum(2)
+    loss = joint.square().sum()/(b*variance)
+    with torch.no_grad():
+        point = projection.square().sum()/(b*variance)
+        metrics = torch.stack((loss.detach(), loss-point))
+    return loss, metrics
+
+
+def power_link_loss(model, code, live, target, visible, eps, variance, *, gram, factors=None):
     sent, tx, tx_ratio, sent_scale = model.transfer(code, live)
     restored, rx, rx_ratio, inferred = model.transfer(sent+eps, live, variance)
-    loss, stats = recovery_loss(model, code, live, target, visible, restored, tx, rx, variance, gram)
+    extra = ()
+    if factors is None:
+        loss, stats = recovery_loss(model, code, live, target, visible, restored, tx, rx, variance, gram)
+    else:
+        # 旧逐点损失仅记录。联合目标中已经包含每个点自身的误差。
+        with torch.no_grad():
+            _, stats = recovery_loss(model, code, live, target, visible, restored, tx, rx, variance, gram)
+        residual = (restored-code).masked_fill(~live[..., None], 0.)
+        loss, joint_stats = group_response_loss(residual, factors, variance)
+        extra = (joint_stats,)
     with torch.no_grad():
         valid = live.unflatten(1, (tx_ratio.size(1), -1)).sum(2, keepdim=True) > 1
         weight = valid.float()/valid.sum().clamp_min(1)
@@ -85,7 +111,7 @@ def power_link_loss(model, code, live, target, visible, eps, variance, *, gram):
         spread = (weight*(tx_ratio-avg).square()).sum().sqrt()
         mae = (weight*(rx_ratio-tx_ratio).abs()).sum()
         rmse = ((inferred/sent_scale-1).square().mean()).sqrt()
-        return loss, torch.cat((stats, torch.stack((avg, spread, mae, rmse))))
+        return loss, torch.cat((stats, torch.stack((avg, spread, mae, rmse)), *extra))
 
 
 @torch.no_grad()
