@@ -10,6 +10,7 @@ from .value_experiment import save
 
 VERSION = 'q1_pilot_gram_v1'
 EVALUATION = 'q1_validation_gram_v1'
+FACTORS = 'q1_joint_probes_v1'
 
 
 def calibration(name, hashes, spec):
@@ -30,6 +31,26 @@ def validation(name, hashes, spec):
         raise ValueError('缺少独立验证视角或噪声')
     return dict(p, version=EVALUATION, cameras=list(spec['views']), draws=list(spec['attribute_draws']),
                 probes=spec['validation_probes_per_draw'], seed=spec['selection_seed']+3)
+
+
+def factor_plan(name, hashes, spec):
+    return dict(calibration(name, hashes, spec), version=FACTORS,
+                ordering='point, draw * probes + probe, q1 real component')
+
+
+def verify_factors(factors, gram):
+    """对全部行核对同一批探针还原出的逐点矩阵，限制主机临时内存。"""
+    if (factors.ndim != 3 or not factors.size(1) or factors.size(2) != WIDTH
+            or factors.dtype != torch.float32 or gram.shape != (len(factors), WIDTH, WIDTH)):
+        raise ValueError('训练探针的行数或维度错误')
+    diff, power = 0., 0.
+    for j, g in zip(factors.split(4096), gram.split(4096), strict=True):
+        diag = j.transpose(1, 2).bmm(j)/j.size(1)
+        diff += (diag-g).double().square().sum().item()
+        power += g.double().square().sum().item()
+    if not 0 < power or not diff < 1.e-10*power:
+        raise ValueError('探针与逐点渲染矩阵不一致')
+    return (diff/power)**.5
 
 
 @torch.no_grad()
@@ -99,6 +120,9 @@ def prepare(args):
     from .independent_direction_training import TRAIN, check_source
     if not args.validation and args.scene not in TRAIN:
         raise ValueError('留出场景只用于独立验证')
+    joint = getattr(args, 'group_factors', False)
+    if joint and args.validation:
+        raise ValueError('组内联合训练只能使用训练视角')
     names = (args.scene,)
     hashes = check_source(args, names)
     torch.manual_seed(42)
@@ -107,21 +131,27 @@ def prepare(args):
     if args.chunk < 1:
         raise ValueError('反传批量应为正')
     args.out.mkdir(parents=True, exist_ok=True)
-    path = args.out/args.scene/('validation_gram.pt' if args.validation else 'gram.pt')
+    path = args.out/args.scene/('factors.pt' if joint else 'validation_gram.pt' if args.validation else 'gram.pt')
     if path.exists():
         raise ValueError('此处已有训练矩阵')
     for _, attr, scene, tx, rx, spec, _, target, _ in frozen_deliveries(args, hashes, names=names):
-        plan = (validation if args.validation else calibration)(scene.name, hashes, spec)
+        protocol = factor_plan if joint else validation if args.validation else calibration
+        plan = protocol(scene.name, hashes, spec)
         if (not tx.clean.tiers.eq(1).all()
                 or not torch.equal(tx.ids.cpu(), torch.arange(len(target)))
                 or (not args.validation and not set(plan['cameras']).issubset(scene.record['train_view_names']))):
             raise ValueError('视角或全 q1 行序不一致')
         cameras, _ = scene.views(selected=plan['cameras'])
-        gram = estimate(attr, tx, rx, scene, [cameras[k] for k in plan['cameras']],
-                        plan['draws'], plan['probes'], args.chunk, plan['seed'], plan['version'])
+        result = estimate(attr, tx, rx, scene, [cameras[k] for k in plan['cameras']],
+                          plan['draws'], plan['probes'], args.chunk, plan['seed'], plan['version'],
+                          return_factors=joint)
+        gram = result[0] if joint else result
         stats = trace_stats(gram, target)
+        if joint:
+            stats['gram_relative_error'] = verify_factors(result[1], gram)
         print(scene.name, plan['version'], stats, flush=True)
-        save(path, dict(plan=plan, gram=gram))
+        payload = dict(factors=result[1]) if joint else dict(gram=gram)
+        save(path, dict(plan=plan, **payload))
         write(path.with_suffix('.json'), dict(plan=plan, chunk=args.chunk, stats=stats, sha256=digest(path)))
 
 
@@ -130,6 +160,7 @@ if __name__ == '__main__':
     parser = arguments()
     parser.add_argument('--scene', choices=NAMES, required=True)
     parser.add_argument('--validation', action='store_true', help='单独计算验证指标，存档与训练严格分开')
+    parser.add_argument('--group-factors', action='store_true', help='保存同一组像素探针下各点的有符号渲染响应')
     parser.add_argument('--chunk', type=int, default=128)
     with stable_rasterization(512*2**20):
         prepare(parser.parse_args())

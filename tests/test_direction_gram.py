@@ -2,7 +2,8 @@ import pytest
 import torch
 
 from gaussian_jscc.direction_gram import (
-    calibration, quadratic, response_scores, trace_stats, training_matrix, validation)
+    calibration, factor_plan, quadratic, response_scores, trace_stats, training_matrix, validation,
+    verify_factors)
 from gaussian_jscc.independent_direction import SharedDirection
 from gaussian_jscc.independent_direction_replay import previous_model, report_models
 
@@ -12,6 +13,19 @@ def example():
                 attribute_draws=[81], fit_probes_per_draw=8, selection_seed=42, geometry_draw=17)
     hashes = {'layer_01.pt': 'base', 'truck/directions.pt': 'direction', 'truck/plan.json': 'plan'}
     return hashes, spec
+
+
+def test_joint_probes_recover_pilot_gram_without_validation_views():
+    hashes, spec = example()
+    plan = factor_plan('truck', hashes, spec)
+    assert plan['cameras'] == ['a'] and plan['draws'] == list(range(8))
+    with pytest.raises(ValueError):
+        factor_plan('truck', hashes, dict(spec, pilot_views=spec['views']))
+    j = torch.randn(5, 64, 16)
+    gram = sum(part.transpose(1, 2).bmm(part) for part in j.split(8, dim=1))/64
+    assert verify_factors(j, gram) < 1.e-5
+    with pytest.raises(ValueError):
+        verify_factors(j.flip(0), gram)
 
 
 def test_gram_matches_image_linearization_and_gradients():

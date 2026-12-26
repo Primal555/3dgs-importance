@@ -60,11 +60,14 @@ def pullback(attr, z, scales, q, xyz, live, rx, geom, probes):
 
 
 @torch.no_grad()
-def estimate(attr, tx, rx, scene, cameras, draws, count, chunk, seed, label):
+def estimate(attr, tx, rx, scene, cameras, draws, count, chunk, seed, label, *, return_factors=False):
     device = tx.clean.received.device
     rng = torch.Generator(device=device).manual_seed(seed)
     geom = Geometry(rx.frame[:3], rx.frame[3:], 16)
     gram = tx.clean.received.new_zeros(len(tx.ids), WIDTH, WIDTH)
+    if return_factors:
+        # 同一列对应全场景同一份噪声和同一个像素探针。各点必须保留共同的符号。
+        factors = gram.new_empty(len(tx.ids), len(draws)*count, WIDTH)
     start = time.monotonic()
     for i, draw in enumerate(draws):
         packet = tx.draw(attr, draw)
@@ -73,11 +76,14 @@ def estimate(attr, tx, rx, scene, cameras, draws, count, chunk, seed, label):
         for rows, _, live, z, scales, q, xyz in receiver_batches(packet, rx, chunk, rx.unit):
             g = pullback(attr, z, scales, q, xyz, live, rx, geom, probes[:, rows])
             gram[rows].baddbmm_(g.transpose(1, 2), g)
+            if return_factors:
+                factors[rows, i*count:(i+1)*count] = g
         del points, probes, packet
         torch.cuda.synchronize(device)
         print(scene.name, label, i+1, '/', len(draws), round(time.monotonic()-start, 1), 'sec',
               torch.cuda.max_memory_reserved(device)//2**20, 'MiB', flush=True)
-    return gram.div_(len(draws)*count).cpu()
+    result = gram.div_(len(draws)*count).cpu()
+    return (result, factors.cpu()) if return_factors else result
 
 
 def leading(gram, *, batch=8192):
