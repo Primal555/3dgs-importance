@@ -3,6 +3,7 @@ import torch
 from torch import nn
 from .block_direction import RATIO
 from .direction_distillation import orthogonal_frame, overlap
+from .direction_gram import quadratic
 from .directional_power import RANK, project
 from .paired_receiver import WIDTH
 from .sibling_geometry import BLOCK
@@ -104,8 +105,8 @@ def block_map(code, frame, live, variance=None):
     return (high/RATIO+low)*scale
 
 
-def link_loss(model, code, live, target, visible, eps, variance):
-    """只以训练视角给出的敏感子空间衡量真实过信道后的误差。"""
+def link_loss(model, code, live, target, visible, eps, variance, *, gram=None):
+    """对同一份收包计算损失。完整矩阵保留跨高斯的相对权重和各方向强弱。"""
     tx = model(code, live, 0.)
     sent = block_map(code, tx, live)
     obs = sent+eps
@@ -113,11 +114,21 @@ def link_loss(model, code, live, target, visible, eps, variance):
     restored = block_map(obs, rx, live, variance)
     weight = (visible & live).float()
     weight = weight/weight.sum().clamp_min(1.)
-    error = ((restored-code).unsqueeze(-1)*target).sum(-2)
-    loss = (weight*error.square().sum(-1)).sum()/(RANK*variance)
+    residual = restored-code
+    with torch.set_grad_enabled(gram is None and torch.is_grad_enabled()):
+        error = (residual.unsqueeze(-1)*target).sum(-2)
+        flat = (weight*error.square().sum(-1)).sum()/(RANK*variance)
+    loss = flat
+    if gram is not None:
+        # 总迹在抽块前固定，不能在当前批次重新分配高斯间的权重。
+        loss = quadratic(residual, gram).sum()/(len(code)*variance)
     with torch.no_grad():
         def similarity(a, b):
             return (weight*overlap(a, b)).sum()
         stats = torch.stack((loss.detach(), similarity(tx, target), similarity(rx, target),
                              similarity(tx, rx), similarity(tx, model.basis[:, :RANK])))
+        if gram is not None:
+            mass = gram.diagonal(dim1=-2, dim2=-1).sum()
+            captured = ((gram @ tx)*tx).sum()/mass.clamp_min(1.e-20)
+            stats = torch.cat((stats, torch.stack((flat, mass/len(code), captured))))
     return loss, stats

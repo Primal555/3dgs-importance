@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from gaussian_jscc.direction_gram import calibration, quadratic, trace_stats, training_matrix
+from gaussian_jscc.direction_gram import calibration, quadratic, trace_stats, training_matrix, validation
 
 
 def example():
@@ -37,3 +37,14 @@ def test_gram_preserves_point_mass_and_rejects_other_cameras(tmp_path):
         calibration('truck', hashes, dict(spec, attribute_draws=[3]))
     with pytest.raises(ValueError):
         calibration('truck', hashes, dict(spec, views=['a']))
+
+
+def test_training_rejects_validation_matrix_even_if_renamed(tmp_path):
+    hashes, spec = example()
+    spec['validation_probes_per_draw'] = 4
+    plan = validation('truck', hashes, spec)
+    assert plan['cameras'] == ['b'] and plan['draws'] == [81]
+    path = tmp_path/'gram.pt'
+    torch.save(dict(gram=torch.eye(16)[None], plan=plan), path)
+    with pytest.raises(ValueError):
+        training_matrix(path, 'truck', hashes, spec, 1, 1)

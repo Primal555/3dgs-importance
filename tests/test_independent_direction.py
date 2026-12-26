@@ -66,6 +66,27 @@ def test_noisy_loss_reaches_both_local_and_point_heads():
         assert all(torch.isfinite(p.grad).all() and p.grad.abs().max() > 0 for p in head.parameters())
 
 
+def test_full_gram_preserves_old_projector_and_trains_on_remaining_directions():
+    model, x, live, target, visible = example()
+    eps = torch.randn_like(x)*.22
+    before, _ = link_loss(model, x, live, target, visible, eps, .22**2)
+    gram = target @ target.transpose(-1, -2)
+    gram = gram*visible[..., None, None]*(len(x)/(4*visible.sum()))
+    same, stats = link_loss(model, x, live, target, visible, eps, .22**2, gram=gram)
+    torch.testing.assert_close(same, before)
+    torch.testing.assert_close(stats[5], before)
+    torch.testing.assert_close(stats[6], torch.tensor(1.))
+    for grad in (before, same):
+        assert torch.isfinite(grad)
+    # 只监督与旧四方向正交的十二维，训练梯度仍需经过两端。
+    complement = (torch.eye(16)-target @ target.transpose(-1, -2))*live[..., None, None]
+    loss, _ = link_loss(model, x, live, target, visible, eps, .22**2, gram=complement)
+    loss.backward()
+    assert torch.isfinite(loss) and loss > 0
+    for head in (model.local, model.point):
+        assert head[-1].weight.grad.norm() > 0
+
+
 def test_replay_receiver_needs_one_observation_and_no_teacher():
     model, x, live, target, visible = example()
     z = x[live]

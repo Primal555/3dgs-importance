@@ -2,13 +2,14 @@
 import torch
 
 from .codeword_sensitivity import WIDTH, estimate
-from .direction_distill_replay import frozen_deliveries
+from .direction_distill_replay import NAMES, frozen_deliveries
 from .online_geometry_training import digest, write
 from .stable_raster import stable_rasterization
 from .value_experiment import save
 
 
 VERSION = 'q1_pilot_gram_v1'
+EVALUATION = 'q1_validation_gram_v1'
 
 
 def calibration(name, hashes, spec):
@@ -21,6 +22,14 @@ def calibration(name, hashes, spec):
                 teacher=hashes[name+'/directions.pt'], source=hashes[name+'/plan.json'],
                 cameras=list(cameras), draws=list(draws), probes=spec['fit_probes_per_draw'],
                 seed=spec['selection_seed']+1, geometry_draw=spec['geometry_draw'])
+
+
+def validation(name, hashes, spec):
+    p = calibration(name, hashes, spec)
+    if not spec['views'] or not spec['attribute_draws'] or spec['validation_probes_per_draw'] < 1:
+        raise ValueError('缺少独立验证视角或噪声')
+    return dict(p, version=EVALUATION, cameras=list(spec['views']), draws=list(spec['attribute_draws']),
+                probes=spec['validation_probes_per_draw'], seed=spec['selection_seed']+3)
 
 
 @torch.no_grad()
@@ -60,7 +69,9 @@ def quadratic(error, gram):
 
 @torch.no_grad()
 def prepare(args):
-    from .independent_direction_training import check_source
+    from .independent_direction_training import TRAIN, check_source
+    if not args.validation and args.scene not in TRAIN:
+        raise ValueError('留出场景只用于独立验证')
     names = (args.scene,)
     hashes = check_source(args, names)
     torch.manual_seed(42)
@@ -69,28 +80,29 @@ def prepare(args):
     if args.chunk < 1:
         raise ValueError('反传批量应为正')
     args.out.mkdir(parents=True, exist_ok=True)
-    path = args.out/args.scene/'gram.pt'
+    path = args.out/args.scene/('validation_gram.pt' if args.validation else 'gram.pt')
     if path.exists():
         raise ValueError('此处已有训练矩阵')
     for _, attr, scene, tx, rx, spec, _, target, _ in frozen_deliveries(args, hashes, names=names):
-        plan = calibration(scene.name, hashes, spec)
+        plan = (validation if args.validation else calibration)(scene.name, hashes, spec)
         if (not tx.clean.tiers.eq(1).all()
                 or not torch.equal(tx.ids.cpu(), torch.arange(len(target)))
-                or not set(plan['cameras']).issubset(scene.record['train_view_names'])):
-            raise ValueError('必须使用训练视角和全 q1 的原始行序')
+                or (not args.validation and not set(plan['cameras']).issubset(scene.record['train_view_names']))):
+            raise ValueError('视角或全 q1 行序不一致')
         cameras, _ = scene.views(selected=plan['cameras'])
         gram = estimate(attr, tx, rx, scene, [cameras[k] for k in plan['cameras']],
-                        plan['draws'], plan['probes'], args.chunk, plan['seed'], 'pilot')
+                        plan['draws'], plan['probes'], args.chunk, plan['seed'], plan['version'])
         stats = trace_stats(gram, target)
-        print(scene.name, 'pilot stats', stats, flush=True)
+        print(scene.name, plan['version'], stats, flush=True)
         save(path, dict(plan=plan, gram=gram))
         write(path.with_suffix('.json'), dict(plan=plan, chunk=args.chunk, stats=stats, sha256=digest(path)))
 
 
 if __name__ == '__main__':
-    from .independent_direction_training import TRAIN, arguments
+    from .independent_direction_training import arguments
     parser = arguments()
-    parser.add_argument('--scene', choices=TRAIN, required=True)
+    parser.add_argument('--scene', choices=NAMES, required=True)
+    parser.add_argument('--validation', action='store_true', help='单独计算验证指标，存档与训练严格分开')
     parser.add_argument('--chunk', type=int, default=128)
     with stable_rasterization(512*2**20):
         prepare(parser.parse_args())

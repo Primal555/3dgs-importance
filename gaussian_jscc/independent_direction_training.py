@@ -9,6 +9,7 @@ import torch
 
 from .block_direction import RATIO
 from .direction_distill_replay import frozen_deliveries
+from .direction_gram import training_matrix
 from .displacement_experiment import base_args
 from .independent_direction import (
     CONDITION, LOCAL, SharedDirection, average_projector, common_basis, link_loss, pad_blocks)
@@ -21,6 +22,8 @@ from .value_experiment import save
 TRAIN = ('truck', 'playroom')
 VERSION = 'q1_independent_direction_v1'
 METRICS = ('sensitive_error_ratio', 'tx_teacher', 'rx_teacher', 'tx_rx', 'tx_common', 'grad_norm')
+GRAM_METRICS = ('gram_error_ratio', *METRICS[1:-1], 'sensitive_error_ratio', 'mass_ratio',
+                'sensitivity_coverage', 'grad_norm')
 
 
 def arguments():
@@ -45,7 +48,7 @@ def check_source(args, names):
 @torch.no_grad()
 def training_data(args, hashes):
     scenes, matrices = [], []
-    for _, _, scene, tx, _, _, _, teacher, valid in frozen_deliveries(args, hashes, names=TRAIN):
+    for _, _, scene, tx, _, spec, _, teacher, valid in frozen_deliveries(args, hashes, names=TRAIN):
         z, pkt = tx.clean.received, tx.clean
         if (scene.name not in TRAIN or not pkt.tiers.eq(1).all()
                 or not torch.equal(tx.ids, torch.arange(len(z), device=z.device))):
@@ -55,7 +58,14 @@ def training_data(args, hashes):
         code, live = pad_blocks(z, pkt.counts)
         target, _ = pad_blocks(u, pkt.counts)
         mask, _ = pad_blocks(visible, pkt.counts)
-        scenes.append((scene.name, (code, live, target, mask)))
+        data = (code, live, target, mask)
+        if args.gram_dir is not None:
+            gram = training_matrix(args.gram_dir/scene.name/'gram.pt', scene.name, hashes, spec,
+                                   len(z), len(code))
+            padded, _ = pad_blocks(gram.to(z.device), pkt.counts)
+            data += (padded,)
+            del gram
+        scenes.append((scene.name, data))
     if sorted(n for n, _ in scenes) != sorted(TRAIN):
         raise ValueError('训练场景不全')
     return dict(scenes), common_basis(matrices)
@@ -75,6 +85,16 @@ def run(args):
                 inputs='本端 q1 码字，实际块长，本端噪声方差',
                 loss='各有效点的带噪恢复误差投影到训练雅可比前四方向，以未保护噪声期望归一化',
                 selection='预定末步，验证相机和留出场景不参与方向训练')
+    metrics = METRICS
+    if args.gram_dir is not None:
+        metrics = GRAM_METRICS
+        grams = {}
+        for name in TRAIN:
+            path = args.gram_dir/name/'gram.pt'
+            grams[name] = digest(path)
+            if grams[name] != read(path.with_suffix('.json'))['sha256']:
+                raise ValueError(f'{name} 训练矩阵校验失败')
+        plan.update(grams=grams, loss='逐高斯 16×16 渲染二次误差，固定场景总迹归一化，两个场景等频')
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     if (out/'plan.json').exists():
@@ -96,7 +116,8 @@ def run(args):
             inputs = tuple(x[ix] for x in src)
             eps = torch.randn(inputs[0].shape, device=args.device, generator=rng)*SIGMA
             opt.zero_grad(set_to_none=True)
-            loss, scores = link_loss(net, *inputs, eps, SIGMA**2)
+            loss, scores = link_loss(net, *inputs[:4], eps, SIGMA**2,
+                                     gram=inputs[4] if args.gram_dir is not None else None)
             loss.backward()
             norm = torch.linalg.vector_norm(torch.stack([p.grad.norm() for p in net.parameters()]))
             sums.append(torch.cat((scores, norm[None])))
@@ -107,9 +128,12 @@ def run(args):
                     raise FloatingPointError(f'第 {step} 步前出现非有限损失或梯度')
                 row = dict(step=step, mean_of=len(sums), seconds=round(time.monotonic()-start, 2),
                            peak_mib=torch.cuda.max_memory_allocated()//2**20,
-                           **dict(zip(METRICS, stats.mean(0).tolist())))
+                           **dict(zip(metrics, stats.mean(0).tolist(), strict=True)))
+                if args.gram_dir is not None:
+                    row.update(max_grad_norm=float(stats[:, -1].max()), max_mass_ratio=float(stats[:, 6].max()),
+                               min_mass_ratio=float(stats[:, 6].min()))
                 print(json.dumps(row), file=fp, flush=True)
-                print(step, row['seconds'], row['peak_mib'], *(round(row[m], 5) for m in METRICS), flush=True)
+                print(step, row['seconds'], row['peak_mib'], *(round(row[m], 5) for m in metrics), flush=True)
                 sums.clear()
             opt.step()
             if step % args.save_every == 0 or step == args.steps:
@@ -124,5 +148,6 @@ if __name__ == '__main__':
     p.add_argument('--save-every', type=int, default=600)
     p.add_argument('--sample-blocks', type=int, default=384)
     p.add_argument('--lr', type=float, default=.0008)
+    p.add_argument('--gram-dir', type=Path, help='使用训练视角的逐点完整渲染矩阵')
     with stable_rasterization(512*2**20):
         run(p.parse_args())
