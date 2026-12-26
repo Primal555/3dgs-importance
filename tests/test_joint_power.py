@@ -33,6 +33,29 @@ def test_packed_responses_keep_normalized_point_blocks_and_signs(tmp_path):
         training_factors(path, 'truck', hashes, spec, gram, mask)
 
 
+def test_subnormal_gram_checks_storage_precision_but_retains_signed_response(tmp_path):
+    hashes = {'layer_01.pt': 'base', 'truck/directions.pt': 'labels', 'truck/plan.json': 'scene'}
+    spec = dict(pilot_views=['train'], views=['val'], pilot_draws=list(range(8)),
+                attribute_draws=[98], fit_probes_per_draw=8, selection_seed=42, geometry_draw=17)
+    path = tmp_path/'factors.pt'
+    raw = torch.zeros(2, 64, 16)
+    raw[0, :, 0] = 4.e-23
+    raw[0, :, 1] = -1.e-23
+    raw[1] = 1.e-26
+    torch.save(dict(plan=factor_plan('truck', hashes, spec), factors=raw), path)
+    gram = torch.zeros(2, 16, 16)
+    for part in raw.split(8, dim=1):
+        gram.baddbmm_(part.transpose(1, 2), part)
+    gram /= 64
+    gram[0] = gram[0].double()/gram[0].double().trace()
+    _, live = pad_blocks(torch.zeros(2), [2])
+    out = training_factors(path, 'truck', hashes, spec, gram, live)
+    expected = raw[0].double()/raw[0].double().norm()
+    torch.testing.assert_close(out[0, 0], expected.float())
+    assert not out[0, 1:].any()
+    assert (out[0, 0, :, 1] < 0.).all()
+
+
 def test_same_sign_adds_and_opposite_cancels_only_within_group():
     eps = torch.zeros(2, 32, 16)
     eps[0, 0, 0] = eps[0, 1, 0] = 1.

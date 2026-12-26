@@ -109,7 +109,7 @@ def training_factors(path, name, hashes, spec, gram, live):
         raise ValueError('组内响应与交付块或训练矩阵不匹配')
     packed = torch.zeros(*live.shape, probes, WIDTH, device=live.device, dtype=raw.dtype)
     rows = live.flatten().nonzero().flatten()
-    sums = torch.zeros(3, dtype=torch.float64, device=live.device)
+    sums = torch.zeros(5, dtype=torch.float64, device=live.device)
     for j, g, ids in zip(raw.split(8192), gram.split(8192), rows.split(8192), strict=True):
         j, g = j.to(live.device), g.to(live.device)
         weight = g.diagonal(dim1=-2, dim2=-1).sum(-1, dtype=torch.float64)
@@ -118,13 +118,26 @@ def training_factors(path, name, hashes, spec, gram, live):
         scale = torch.where(norm > 0., (weight/norm).sqrt(), 0.)
         factors = (j*scale[:, None, None]).float()
         packed.flatten(0, 1).index_copy_(0, ids, factors)
-        diff = factors.transpose(1, 2).bmm(factors)-g
-        sums += torch.stack((diff.double().square().sum(), g.double().square().sum(),
-                             weight.masked_fill(norm > 0., 0.).sum()))
-    diff, power, missing = sums.tolist()
+        # 旧归档先以 float32 累积外积再归一化。极弱响应的外积可能进入非正规数区间。
+        # 核对时复现旧运算顺序。训练仍直接使用上面的有符号响应，避免先求平方再放大舍入误差。
+        stored = torch.zeros_like(g)
+        for part in j.split(plan['probes'], dim=1):
+            stored.baddbmm_(part.transpose(1, 2), part)
+        stored.div_(probes)
+        trace = stored.diagonal(dim1=-2, dim2=-1).sum(-1, dtype=torch.float64)
+        stored = stored.double()*torch.where(trace > 0., weight/trace, 0.)[:, None, None]
+        accurate = factors.transpose(1, 2).bmm(factors)
+        tiny = (weight > 0.) & (norm < probes*torch.finfo(raw.dtype).tiny)
+        sums += torch.stack(((stored-g).square().sum(), g.double().square().sum(),
+                             weight.masked_fill(norm > 0., 0.).sum(),
+                             (accurate-g).double().square().sum(), tiny.sum()))
+    diff, power, missing, actual, weak = sums.tolist()
     if not power > 0 or not diff < 1.e-4*power or missing > 0:
         raise ValueError(f'训练探针无法复现原逐点权重，残差平方和 {diff}，原能量 {power}，缺失权重 {missing}')
-    print(name, 'point Gram relative error', (diff/power)**.5, flush=True)
+    if not torch.isfinite(sums).all():
+        raise ValueError('组内响应校验出现非有限值')
+    print(name, 'point Gram relative error', (diff/power)**.5, 'normalized factors',
+          (actual/power)**.5, 'subnormal traces', int(weak), flush=True)
     return packed
 
 
