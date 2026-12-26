@@ -14,6 +14,7 @@ from .directional_power import RANK, project
 from .independent_direction import CONDITION, FREE, LOCAL, SharedDirection, pad_blocks
 from .independent_direction_training import TRAIN, VERSION, arguments, check_source
 from .known_direction_replay import Delivery
+from .mean_direction import split_signals
 from .online_geometry_training import digest, load, read, write
 from .paired_receiver import SNR, WIDTH
 from .paired_receiver_experiment import REFS, measured
@@ -123,6 +124,38 @@ def report_models(folder, final, steps):
 
 
 @torch.no_grad()
+def predicted_signals(args, model, z, noise, variance, segment, name, spec, teacher, valid,
+                      prior, reports, validation_plan):
+    clean, noisy, audit, frame, sent = signals(model, z, noise, variance, segment, args.eval_chunk)
+    audit.update(diagnose(model, teacher, valid, frame, sent, z, noise, noisy))
+    bases = dict(independent=frame, common=model.basis[:, :RANK], jacobian=teacher.to(z.device),
+                 available=model.basis[:, :FREE])
+    if prior is not None:
+        old_clean, old_noisy, old_audit, old_frame, _ = signals(
+            prior, z, noise, variance, segment, args.eval_chunk)
+        clean['prior'] = old_clean['independent']
+        noisy['prior'] = old_noisy['independent']
+        audit['prior_tx_rx'] = old_audit['tx_rx']
+        bases['prior'] = old_frame
+        del old_clean, old_noisy, old_frame
+    for label, net in (reports or {}).items():
+        partial_clean, partial_noisy, partial_audit, bases[label], _ = signals(
+            net.to(z.device), z, noise, variance, segment, args.eval_chunk)
+        clean[label] = partial_clean['independent']
+        noisy[label] = partial_noisy['independent']
+        audit[label] = partial_audit
+        del partial_clean, partial_noisy
+    if validation_plan is not None:
+        path, hashes = validation_plan
+        state = torch.load(path, map_location='cpu', mmap=True, weights_only=True)
+        if args.mixed_checkpoint is not None or state['plan'] != validation(name, hashes, spec):
+            raise ValueError('仅可对同一份全 q1 验证布局计算敏感度覆盖率')
+        audit['validation'] = response_scores(state['gram'].to(z.device), bases, z, noisy)
+        del state
+    return clean, noisy, audit
+
+
+@torch.no_grad()
 def evaluate(args, model, geometry, attr, scene, tx, rx, spec, archive, teacher, valid,
              *, prior=None, validation_plan=None, reports=None):
     mixed = args.mixed_checkpoint is not None
@@ -146,34 +179,13 @@ def evaluate(args, model, geometry, attr, scene, tx, rx, spec, archive, teacher,
             or fields != previous['fields'] or previous['uses'] != sum(fields.values())
             or (mixed and (previous['tier_sha256'] != tier_hash(q) or previous['step'] != step))):
         raise ValueError('历史回放的档位、视角、试次或交付开销有变化')
-    clean, noisy, audit, frame, sent = signals(model, z, noise, float(rx.power)*.5, segment, args.eval_chunk)
-    audit.update(diagnose(model, teacher, valid, frame, sent, z, noise, noisy))
-    bases = dict(independent=frame, common=model.basis[:, :RANK], jacobian=teacher.to(z.device),
-                 available=model.basis[:, :FREE])
-    if prior is not None:
-        old_clean, old_noisy, old_audit, old_frame, _ = signals(
-            prior, z, noise, float(rx.power)*.5, segment, args.eval_chunk)
-        clean['prior'] = old_clean['independent']
-        noisy['prior'] = old_noisy['independent']
-        audit['prior_tx_rx'] = old_audit['tx_rx']
-        bases['prior'] = old_frame
-        del old_clean, old_noisy, old_frame
-    for label, net in (reports or {}).items():
-        partial_clean, partial_noisy, partial_audit, bases[label], _ = signals(
-            net.to(z.device), z, noise, float(rx.power)*.5, segment, args.eval_chunk)
-        clean[label] = partial_clean['independent']
-        noisy[label] = partial_noisy['independent']
-        audit[label] = partial_audit
-        del partial_clean, partial_noisy
-    if validation_plan is not None:
-        path, hashes = validation_plan
-        state = torch.load(path, map_location='cpu', mmap=True, weights_only=True)
-        if mixed or state['plan'] != validation(scene.name, hashes, spec):
-            raise ValueError('仅可对同一份全 q1 验证布局计算敏感度覆盖率')
-        audit['validation'] = response_scores(state['gram'].to(z.device), bases, z, noisy)
-        del state
+    if args.mean_split:
+        clean, noisy, audit = split_signals(model.basis[:, :RANK], z, noise, float(rx.power)*.5,
+                                             segment, teacher, valid)
+    else:
+        clean, noisy, audit = predicted_signals(args, model, z, noise, float(rx.power)*.5, segment,
+                                                scene.name, spec, teacher, valid, prior, reports, validation_plan)
     print(scene.name, 'same packet', previous['packet_hash'] == key, 'audit', audit, flush=True)
-    del frame, sent, bases
     views = real_views(scene, spec['views'], args.device)
     if mixed:
         views = [(c, s.to(z.device), p.to(z.device)) for c, s, p in views]
@@ -191,7 +203,7 @@ def evaluate(args, model, geometry, attr, scene, tx, rx, spec, archive, teacher,
     reference = dict(natural=errors['natural'], finite=finite['natural'])
     scores = {k: measured(v, finite[k], reference) for k, v in errors.items() if k != 'matched'}
     # matched 只在有噪声时作方向归因，有限无噪声单独检查独立推断。
-    matched = measured(errors['matched'], finite['natural'], reference)
+    matched = measured(errors['matched'], finite['natural'], reference) if 'matched' in errors else {}
     return dict(scene=scene.name, views=spec['views'], draws=draws, packet_hash=key,
                 same_packet=previous['packet_hash'] == key, references=REFS, noise_power=float(rx.power),
                 previous_max_abs_db=float((10*(current/past).log10()).abs().max()),
@@ -202,6 +214,8 @@ def evaluate(args, model, geometry, attr, scene, tx, rx, spec, archive, teacher,
 
 def run(args):
     mixed = args.mixed_checkpoint is not None
+    if args.mean_split and (args.prior_checkpoint or args.report_steps or args.validation_dir):
+        raise ValueError('均值拆分检查只读取存档中的固定公共基，需单独回放')
     if (mixed != (args.reference is not None) or (mixed and args.scene not in TRAIN)
             or args.eval_chunk < 1):
         raise ValueError('混档回放需要 B80 布局和三档检查点，批量为正')
@@ -229,6 +243,12 @@ def run(args):
                 mixed_checkpoint=digest(args.mixed_checkpoint) if mixed else None, eval_chunk=args.eval_chunk,
                 cost='按实际 JSCC 复信道使用次数，沿用已知块长与正档序列，方向无新增传输',
                 matched='仅用于归因，接收端使用发送端预测的方向，仍独立估计功率')
+    if args.mean_split:
+        plan.pop('matched')
+        plan.update(version='q1_mean_split_v1', group_size=LOCAL, scene_hashes=hashes,
+                    directions='公共基取自双场景训练存档，局部基来自全 q1 训练视角，在实际保留行上按组汇总',
+                    receiver='诊断中两端已知同一局部基，按收包独立估计每个原始块的尺度',
+                    cost='按原 JSCC 实际复信道使用计费，局部基为离线诊断条件，未在信道中传输')
     if prior is not None:
         plan['prior_checkpoint'] = digest(args.prior_checkpoint)
     reports, hashes_by_step = report_models(args.checkpoint.parent, ck, args.report_steps)
@@ -248,12 +268,14 @@ def run(args):
         write(out/'complete.json', result)
         for key, row in result['scores'].items():
             print(args.scene, key, *(round(row[r]['delta_db'], 6) for r in REFS), flush=True)
-        print(args.scene, 'matched', result['matched_delta_db'], flush=True)
+        if result['matched_delta_db']:
+            print(args.scene, 'matched', result['matched_delta_db'], flush=True)
 
 
 if __name__ == '__main__':
     parser = arguments()
     parser.add_argument('--checkpoint', required=True, type=Path)
+    parser.add_argument('--mean-split', action='store_true', help='比较公共方向、16 点共享方向及均值与差异分开保护')
     parser.add_argument('--prior-checkpoint', type=Path, help='在同一份收包中验证上一版方向模型')
     parser.add_argument('--report-steps', type=int, nargs='+', default=(),
                         help='在相同收包上同步记录本轮指定中间步的表现')
