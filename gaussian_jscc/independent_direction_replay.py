@@ -9,6 +9,7 @@ from .block_direction_replay import energy_by_group, mixed_delivery, render_mixe
 from .budgeted_allocation_evaluation import tier_hash
 from .direction_distill_replay import NAMES, frozen_deliveries, packet_digest, real_views, render_paths
 from .direction_distillation import overlap
+from .direction_gram import response_scores, validation
 from .directional_power import RANK, project
 from .independent_direction import CONDITION, FREE, LOCAL, SharedDirection, pad_blocks
 from .independent_direction_training import TRAIN, VERSION, arguments, check_source
@@ -86,8 +87,23 @@ def diagnose(model, teacher, valid, tx, sent, z, noise, noisy):
                                  for k, trials in noisy.items()})
 
 
+def previous_model(path, current):
+    """复用前一轮的等权监督末步权重，核对除损失以外的训练条件。"""
+    prior = load(path)
+    p = current['plan']
+    if ('grams' not in p or prior['step'] != current['step'] or 'grams' in prior['plan']
+            or {k: v for k, v in p.items() if k not in ('grams', 'loss')}
+            != {k: v for k, v in prior['plan'].items() if k != 'loss'}
+            or not torch.equal(prior['model']['basis'], current['model']['basis'])):
+        raise ValueError('前一轮的初始化依据、训练条件或档案有变化')
+    model = SharedDirection(torch.eye(WIDTH))
+    model.load_state_dict(prior['model'])
+    return model.eval().requires_grad_(False)
+
+
 @torch.no_grad()
-def evaluate(args, model, geometry, attr, scene, tx, rx, spec, archive, teacher, valid):
+def evaluate(args, model, geometry, attr, scene, tx, rx, spec, archive, teacher, valid,
+             *, prior=None, validation_plan=None):
     mixed = args.mixed_checkpoint is not None
     fields = archive['fields']
     if mixed:
@@ -111,8 +127,25 @@ def evaluate(args, model, geometry, attr, scene, tx, rx, spec, archive, teacher,
         raise ValueError('历史回放的档位、视角、试次或交付开销有变化')
     clean, noisy, audit, frame, sent = signals(model, z, noise, float(rx.power)*.5, segment, args.eval_chunk)
     audit.update(diagnose(model, teacher, valid, frame, sent, z, noise, noisy))
+    bases = dict(independent=frame, common=model.basis[:, :RANK], jacobian=teacher.to(z.device),
+                 available=model.basis[:, :FREE])
+    if prior is not None:
+        old_clean, old_noisy, old_audit, old_frame, _ = signals(
+            prior, z, noise, float(rx.power)*.5, segment, args.eval_chunk)
+        clean['prior'] = old_clean['independent']
+        noisy['prior'] = old_noisy['independent']
+        audit['prior_tx_rx'] = old_audit['tx_rx']
+        bases['prior'] = old_frame
+        del old_clean, old_noisy, old_frame
+    if validation_plan is not None:
+        path, hashes = validation_plan
+        state = torch.load(path, map_location='cpu', mmap=True, weights_only=True)
+        if mixed or state['plan'] != validation(scene.name, hashes, spec):
+            raise ValueError('仅可对同一份全 q1 验证布局计算敏感度覆盖率')
+        audit['validation'] = response_scores(state['gram'].to(z.device), bases, z, noisy)
+        del state
     print(scene.name, 'same packet', previous['packet_hash'] == key, 'audit', audit, flush=True)
-    del frame, sent
+    del frame, sent, bases
     views = real_views(scene, spec['views'], args.device)
     if mixed:
         views = [(c, s.to(z.device), p.to(z.device)) for c, s, p in views]
@@ -158,6 +191,9 @@ def run(args):
     model = SharedDirection(torch.eye(WIDTH))
     model.load_state_dict(ck['model'])
     model.to(args.device).eval().requires_grad_(False)
+    prior = validation_plan = None
+    if args.prior_checkpoint:
+        prior = previous_model(args.prior_checkpoint, ck).to(args.device)
     out = args.out/args.scene
     out.mkdir(parents=True, exist_ok=True)
     plan = dict(version=VERSION, training=p, checkpoint=digest(args.checkpoint), scene=args.scene,
@@ -165,11 +201,19 @@ def run(args):
                 mixed_checkpoint=digest(args.mixed_checkpoint) if mixed else None, eval_chunk=args.eval_chunk,
                 cost='按实际 JSCC 复信道使用次数，沿用已知块长与正档序列，方向无新增传输',
                 matched='仅用于归因，接收端使用发送端预测的方向，仍独立估计功率')
+    if prior is not None:
+        plan['prior_checkpoint'] = digest(args.prior_checkpoint)
+    if args.validation_dir:
+        path = args.validation_dir/args.scene/'validation_gram.pt'
+        plan['validation_gram'] = digest(path)
+        if mixed or read(path.with_suffix('.json'))['sha256'] != plan['validation_gram']:
+            raise ValueError('验证敏感度矩阵与布局或存档不符')
+        validation_plan = (path, hashes)
     if (out/'plan.json').exists() and read(out/'plan.json') != plan:
         raise ValueError('验证输出目录已占用')
     write(out/'plan.json', plan)
     for data in frozen_deliveries(args, hashes, names=(args.scene,)):
-        result = evaluate(args, model, *data)
+        result = evaluate(args, model, *data, prior=prior, validation_plan=validation_plan)
         write(out/'complete.json', result)
         for key, row in result['scores'].items():
             print(args.scene, key, *(round(row[r]['delta_db'], 6) for r in REFS), flush=True)
@@ -179,6 +223,8 @@ def run(args):
 if __name__ == '__main__':
     parser = arguments()
     parser.add_argument('--checkpoint', required=True, type=Path)
+    parser.add_argument('--prior-checkpoint', type=Path, help='把原四方向等权权重放在同一份收包中验证')
+    parser.add_argument('--validation-dir', type=Path, help='全 q1 独立验证视角的渲染矩阵，仅用于评分')
     parser.add_argument('--baseline', required=True, type=Path)
     parser.add_argument('--mixed-checkpoint', type=Path)
     parser.add_argument('--reference', type=Path)

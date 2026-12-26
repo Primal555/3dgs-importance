@@ -1,7 +1,10 @@
 import pytest
 import torch
 
-from gaussian_jscc.direction_gram import calibration, quadratic, trace_stats, training_matrix, validation
+from gaussian_jscc.direction_gram import (
+    calibration, quadratic, response_scores, trace_stats, training_matrix, validation)
+from gaussian_jscc.independent_direction import SharedDirection
+from gaussian_jscc.independent_direction_replay import previous_model
 
 
 def example():
@@ -48,3 +51,29 @@ def test_training_rejects_validation_matrix_even_if_renamed(tmp_path):
     torch.save(dict(gram=torch.eye(16)[None], plan=plan), path)
     with pytest.raises(ValueError):
         training_matrix(path, 'truck', hashes, spec, 1, 1)
+
+
+def test_score_weights_points_according_to_their_visibility():
+    gram = torch.zeros(2, 16, 16)
+    gram[0, 0, 0] = 9.
+    gram[1, 1, 1] = 1.
+    u = torch.eye(16)[:, :1]
+    original = torch.ones(4, 2, 16)
+    reduced = original.clone()
+    reduced[:, 0] = 0.
+    scores = response_scores(gram, dict(first=u), torch.zeros(2, 16),
+                             dict(natural=original, reduced=reduced))
+    assert scores['coverage']['first'] == pytest.approx(.9)
+    assert scores['noise_ratio']['reduced'] == pytest.approx(.1)
+
+
+def test_paired_model_rejects_a_changed_training_seed_or_basis(tmp_path):
+    prior = dict(plan=dict(seed=42, loss='projector'), step=2, model=SharedDirection(torch.eye(16)).state_dict())
+    path = tmp_path/'old.pt'
+    torch.save(prior, path)
+    now = dict(prior, plan=dict(seed=42, loss='quadratic', grams={}))
+    assert not previous_model(path, now).training
+    with pytest.raises(ValueError):
+        previous_model(path, dict(now, plan=dict(now['plan'], seed=7)))
+    with pytest.raises(ValueError):
+        previous_model(path, dict(now, model=dict(now['model'], basis=-torch.eye(16))))

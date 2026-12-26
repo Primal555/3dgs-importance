@@ -68,6 +68,22 @@ def quadratic(error, gram):
 
 
 @torch.no_grad()
+def response_scores(gram, bases, clean, signals):
+    """模型完成推理后，比较各发送方向的敏感度覆盖率和同噪声下的二次误差。"""
+    if gram.shape != (len(clean), WIDTH, WIDTH) or clean.shape != (len(gram), WIDTH):
+        raise ValueError('验证敏感度矩阵与收包不匹配')
+    trace = gram.diagonal(dim1=-2, dim2=-1).sum(dtype=torch.float64)
+    if not torch.isfinite(trace) or trace <= 0:
+        raise ValueError('验证敏感度总量无效')
+    coverage = {key: float(((gram @ u)*u).sum(dtype=torch.float64)/trace) for key, u in bases.items()}
+    energies = {key: sum(quadratic(x-clean, gram).sum(dtype=torch.float64) for x in trials)
+                for key, trials in signals.items()}
+    if not energies['natural'] > 0:
+        raise ValueError('验证需要同一份未保护噪声')
+    return dict(coverage=coverage, noise_ratio={k: float(e/energies['natural']) for k, e in energies.items()})
+
+
+@torch.no_grad()
 def prepare(args):
     from .independent_direction_training import TRAIN, check_source
     if not args.validation and args.scene not in TRAIN:
