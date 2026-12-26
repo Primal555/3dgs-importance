@@ -103,9 +103,28 @@ def previous_model(path, current):
     return model.eval().requires_grad_(False)
 
 
+def report_models(folder, final, steps):
+    """预先指定的中间步与末步共用一次交付和噪声采样，末步仍是正式结果。"""
+    models, hashes = {}, {}
+    for step in steps:
+        key = f'step_{step:06}'
+        if not 0 < step < final['step'] or key in models:
+            raise ValueError('中间检查点需互异且早于末步')
+        path = folder/(key+'.pt')
+        state = load(path)
+        if (state['step'] != step or state['plan'] != final['plan']
+                or not torch.equal(state['model']['basis'], final['model']['basis'])):
+            raise ValueError('中间检查点与本次训练不一致')
+        net = SharedDirection(torch.eye(WIDTH))
+        net.load_state_dict(state['model'])
+        models[key] = net.eval().requires_grad_(False)
+        hashes[key] = digest(path)
+    return models, hashes
+
+
 @torch.no_grad()
 def evaluate(args, model, geometry, attr, scene, tx, rx, spec, archive, teacher, valid,
-             *, prior=None, validation_plan=None):
+             *, prior=None, validation_plan=None, reports=None):
     mixed = args.mixed_checkpoint is not None
     fields = archive['fields']
     if mixed:
@@ -139,6 +158,13 @@ def evaluate(args, model, geometry, attr, scene, tx, rx, spec, archive, teacher,
         audit['prior_tx_rx'] = old_audit['tx_rx']
         bases['prior'] = old_frame
         del old_clean, old_noisy, old_frame
+    for label, net in (reports or {}).items():
+        partial_clean, partial_noisy, partial_audit, bases[label], _ = signals(
+            net.to(z.device), z, noise, float(rx.power)*.5, segment, args.eval_chunk)
+        clean[label] = partial_clean['independent']
+        noisy[label] = partial_noisy['independent']
+        audit[label] = partial_audit
+        del partial_clean, partial_noisy
     if validation_plan is not None:
         path, hashes = validation_plan
         state = torch.load(path, map_location='cpu', mmap=True, weights_only=True)
@@ -205,6 +231,9 @@ def run(args):
                 matched='仅用于归因，接收端使用发送端预测的方向，仍独立估计功率')
     if prior is not None:
         plan['prior_checkpoint'] = digest(args.prior_checkpoint)
+    reports, hashes_by_step = report_models(args.checkpoint.parent, ck, args.report_steps)
+    if reports:
+        plan['report_checkpoints'] = hashes_by_step
     if args.validation_dir:
         path = args.validation_dir/args.scene/'validation_gram.pt'
         plan['validation_gram'] = digest(path)
@@ -215,7 +244,7 @@ def run(args):
         raise ValueError('验证输出目录已占用')
     write(out/'plan.json', plan)
     for data in frozen_deliveries(args, hashes, names=(args.scene,)):
-        result = evaluate(args, model, *data, prior=prior, validation_plan=validation_plan)
+        result = evaluate(args, model, *data, prior=prior, validation_plan=validation_plan, reports=reports)
         write(out/'complete.json', result)
         for key, row in result['scores'].items():
             print(args.scene, key, *(round(row[r]['delta_db'], 6) for r in REFS), flush=True)
@@ -226,6 +255,8 @@ if __name__ == '__main__':
     parser = arguments()
     parser.add_argument('--checkpoint', required=True, type=Path)
     parser.add_argument('--prior-checkpoint', type=Path, help='在同一份收包中验证上一版方向模型')
+    parser.add_argument('--report-steps', type=int, nargs='+', default=(),
+                        help='在相同收包上同步记录本轮指定中间步的表现')
     parser.add_argument('--validation-dir', type=Path, help='全 q1 独立验证视角的渲染矩阵，仅用于评分')
     parser.add_argument('--baseline', required=True, type=Path)
     parser.add_argument('--mixed-checkpoint', type=Path)

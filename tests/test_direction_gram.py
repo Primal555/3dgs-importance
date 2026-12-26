@@ -4,7 +4,7 @@ import torch
 from gaussian_jscc.direction_gram import (
     calibration, quadratic, response_scores, trace_stats, training_matrix, validation)
 from gaussian_jscc.independent_direction import SharedDirection
-from gaussian_jscc.independent_direction_replay import previous_model
+from gaussian_jscc.independent_direction_replay import previous_model, report_models
 
 
 def example():
@@ -120,3 +120,19 @@ def test_point_comparison_requires_matching_training_matrices(tmp_path):
         previous_model(path, dict(current, plan=dict(current['plan'], grams={'truck': 'b'})))
     with pytest.raises(ValueError):
         previous_model(path, old)
+
+
+def test_report_steps_require_the_same_run_and_correct_step(tmp_path):
+    final = dict(plan=dict(seed=42, steps=4), step=4, model=SharedDirection(torch.eye(16)).state_dict())
+    path = tmp_path/'step_000002.pt'
+    torch.save(dict(final, step=2), path)
+    models, hashes = report_models(tmp_path, final, [2])
+    assert hashes.keys() == models.keys() == {'step_000002'}
+    assert not models['step_000002'].training
+    for steps in ([2, 2], [4], [0]):
+        with pytest.raises(ValueError):
+            report_models(tmp_path, final, steps)
+    for other in (dict(final, step=1), dict(final, step=2, plan=dict(final['plan'], seed=99))):
+        torch.save(other, path)
+        with pytest.raises(ValueError):
+            report_models(tmp_path, final, [2])
