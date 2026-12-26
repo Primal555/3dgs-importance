@@ -35,11 +35,12 @@ def gain_map(x, mean, count, live, common, frame, ratio, variance):
         # n 行的高增益空间有 r 个均值维度和 (n-1)r 个差异维度。
         # 逐组撤销不同的倍率，再在物理块层面合并扣噪。小组内不单独截断负估计。
         active = (count > 0).to(x.dtype)
-        m = mean_mass-variance*RANK*active
-        d = diff_mass-variance*RANK*(count-active)
+        width, rank = common.shape
+        m = mean_mass-variance*rank*active
+        d = diff_mass-variance*rank*(count-active)
         high = (m+d).sum(1, keepdim=True).clamp_min(0.)
         low = (total-(mean_mass+diff_mass).sum(1, keepdim=True)
-               -variance*(WIDTH-RANK)*count.sum(1, keepdim=True)).clamp_min(0.)
+               -variance*(width-rank)*count.sum(1, keepdim=True)).clamp_min(0.)
         inverse_high = (m/RATIO**2+d/ratio.square()).sum(1, keepdim=True)
         # 低能量尾块可能扣噪过量。逆变换后能量必在本块最强和最弱倍率对应的界内。
         active_ratio = torch.where(count > 1, ratio, RATIO)
@@ -55,8 +56,8 @@ def gain_map(x, mean, count, live, common, frame, ratio, variance):
 class MeanPowerDirection(MeanDirection):
     """均值变换固定，倍率头和方向头在两端各自只读本端均值。"""
 
-    def __init__(self, basis):
-        super().__init__(basis)
+    def __init__(self, basis, *, width=WIDTH, rank=RANK):
+        super().__init__(basis, width=width, rank=rank)
         self.gain = nn.Linear(self.local[0].in_features, 1)
         nn.init.zeros_(self.gain.weight)
         nn.init.constant_(self.gain.bias, math.log(math.expm1(RATIO-1)))
@@ -66,10 +67,14 @@ class MeanPowerDirection(MeanDirection):
         ratio = 1+F.softplus(self.gain(h))
         return self.frame(h), torch.where(count > 1, ratio, RATIO)
 
-    def transfer(self, code, live, variance=None):
+    def transfer(self, code, live, variance=None, *, fixed=None):
         x, mean, count = grouped(code, live)
         frame, ratio = self.decide(mean, count, variance)
-        restored, scale = gain_map(x, mean, count, live, self.basis[:, :RANK], frame, ratio, variance)
+        if fixed is not None:
+            if not 1 <= fixed < math.inf:
+                raise ValueError('固定倍率需要不小于 1 的有限值')
+            ratio = torch.full_like(ratio, fixed)
+        restored, scale = gain_map(x, mean, count, live, self.basis[:, :self.rank], frame, ratio, variance)
         return restored, frame, ratio, scale
 
     def transform(self, code, live, variance=None):

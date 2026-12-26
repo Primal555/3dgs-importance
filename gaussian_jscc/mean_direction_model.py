@@ -16,7 +16,8 @@ VERSION = 'q1_mean_direction_v1'
 
 def grouped(code, live):
     """先按物理块补齐，再分组。尾组均值只用实际收到的行。"""
-    if code.shape != (*live.shape, WIDTH) or live.ndim != 2 or live.size(1) != BLOCK:
+    if (live.ndim != 2 or live.size(1) != BLOCK or code.ndim != 3 or code.shape[:2] != live.shape
+            or code.size(-1) not in (16, 32, 48)):
         raise ValueError('均值方向网络需要按交付块排列的基础段')
     x = code.masked_fill(~live[..., None], 0.).unflatten(1, (-1, LOCAL))
     count = live.unflatten(1, (-1, LOCAL)).sum(2, keepdim=True).to(code.dtype)
@@ -26,17 +27,18 @@ def grouped(code, live):
 class MeanDirection(nn.Module):
     """两端共享权重。variance=None 表示发送，0 表示有限符号无噪声接收。"""
 
-    def __init__(self, basis):
+    def __init__(self, basis, *, width=WIDTH, rank=RANK):
         super().__init__()
-        if basis.shape != (WIDTH, WIDTH):
+        if basis.shape != (width, width) or width not in (16, 32, 48) or rank*4 != width:
             raise ValueError('需要完整公共正交基')
+        self.width, self.rank = width, rank
         self.register_buffer('basis', basis.detach().clone())
-        self.register_buffer('axes', torch.eye(WIDTH)[:RANK].contiguous(), persistent=False)
-        inverse = torch.ones(WIDTH)
-        inverse[:RANK] = 1/RATIO
+        self.register_buffer('axes', torch.eye(width)[:rank].contiguous(), persistent=False)
+        inverse = torch.ones(width)
+        inverse[:rank] = 1/RATIO
         self.register_buffer('inverse', inverse, persistent=False)
-        self.stem = nn.Sequential(nn.Linear(WIDTH, 64), nn.SiLU(), nn.Linear(64, 64), nn.SiLU())
-        self.local = nn.Sequential(nn.Linear(128, 96), nn.SiLU(), nn.Linear(96, WIDTH*RANK))
+        self.stem = nn.Sequential(nn.Linear(width, 64), nn.SiLU(), nn.Linear(64, 64), nn.SiLU())
+        self.local = nn.Sequential(nn.Linear(128, 96), nn.SiLU(), nn.Linear(96, width*rank))
         nn.init.normal_(self.local[-1].weight, std=.002)
         nn.init.zeros_(self.local[-1].bias)
 
@@ -48,9 +50,9 @@ class MeanDirection(nn.Module):
         energy = (count*cue.square().sum(-1, keepdim=True)).sum(1, keepdim=True)
         if variance is not None:
             # n 点均值的噪声方差按 1/n 缩小。乘回 n 后每个非空组只扣一次噪声迹。
-            trace = WIDTH-RANK+RANK/RATIO**2
+            trace = self.width-self.rank+self.rank/RATIO**2
             energy = energy-variance*trace*(count > 0).sum(1, keepdim=True)
-        rms = (energy/(WIDTH*count.sum(1, keepdim=True).clamp_min(1))).clamp_min(1.e-10).sqrt()
+        rms = (energy/(self.width*count.sum(1, keepdim=True).clamp_min(1))).clamp_min(1.e-10).sqrt()
         return (cue/rms).asinh()
 
     def context(self, mean, count, variance):
@@ -60,7 +62,7 @@ class MeanDirection(nn.Module):
 
     def frame(self, context):
         rotations = self.local(context)
-        return self.basis @ orthogonal_frame(rotations.unflatten(-1, (RANK, WIDTH)), self.axes)
+        return self.basis @ orthogonal_frame(rotations.unflatten(-1, (self.rank, self.width)), self.axes)
 
     def predict(self, mean, count, variance):
         return self.frame(self.context(mean, count, variance))
@@ -73,7 +75,7 @@ class MeanDirection(nn.Module):
         """前向和反向都在每组上做批量矩阵乘法，无需逐点复制方向。"""
         x, mean, count = grouped(code, live)
         frame = self.predict(mean, count, variance)
-        common = self.basis[:, :RANK]
+        common = self.basis[:, :self.rank]
         high_mean = (mean @ common) @ common.T
         diff = x-mean.unsqueeze(2)
         high = high_mean.unsqueeze(2)+(diff @ frame) @ frame.transpose(-1, -2)
