@@ -1,0 +1,195 @@
+"""在冻结的 G2 编解码器上，按场景和布局轮换，逐段训练方向与动态倍率。"""
+import argparse
+import json
+from pathlib import Path
+import time
+
+import torch
+
+from .independent_direction import LOCAL
+from .mean_power import training_ratio
+from .online_geometry_training import digest, load, read, write
+from .paired_receiver import SIGMA, SNR
+from .progressive_power import ENDS, METRICS, MODES, STAGES, TRAIN, VERSION, network, train_loss
+from .progressive_power_cache import base_state, cache_dir, frozen_prefix
+from .sibling_geometry import BLOCK
+from .value_experiment import save
+
+
+CYCLE = len(TRAIN)*5
+
+
+def schedule(index):
+    """每个场景先后轮到四次整档、一次混档。每五步一次混档，三个场景错开。"""
+    return TRAIN[index % len(TRAIN)], MODES[int(index % 5 == 4)]
+
+
+def inventory(out, stage, hashes, prefix):
+    inputs, records = {}, {}
+    for layout in MODES:
+        for name in TRAIN:
+            folder = cache_dir(out, stage, name, layout)
+            path = folder/'response.pt'
+            entry = read(folder/'ready.json')
+            p = entry['plan']
+            if (p['version'] != VERSION or p['stage'] != stage or p['scene'] != name
+                    or p['base'] != hashes or p['prefix'] != prefix or p['layout'] != layout
+                    or p['snr_db'] != SNR or p['split'] != 'validation'
+                    or set(p['training_views']).intersection(p['views'])
+                    or set(p['training_draws']).intersection(p['draws'])
+                    or len(p['training_draws'])*p['probes'] != 64 or entry['sha256'] != digest(path)):
+                raise ValueError(f'q{stage} {name} {layout} 响应与底座、前缀或训练样本不匹配')
+            state = torch.load(path, weights_only=True, map_location='cpu', mmap=True)
+            if state['plan'] != p:
+                raise ValueError('缓存身份与记录不同')
+            inputs[name, layout] = state
+            records[f'{name}/{layout}'] = entry['sha256']
+    return inputs, records
+
+
+def common_basis(inputs, stage):
+    """只用三个训练场景的整档投影，每个场景权重相同。"""
+    matrix = torch.stack([inputs[n, 'uniform']['projector'] for n in TRAIN]).mean(0)
+    width = ENDS[stage]-ENDS[stage-1]
+    if matrix.shape != (width, width) or not torch.isfinite(matrix).all():
+        raise ValueError('增量段公共投影无效')
+    return torch.linalg.eigh(matrix.double()).eigenvectors.flip(1).float().contiguous()
+
+
+class Samples:
+    """优先让整档响应常驻 GPU。其余响应保留主机映射，按实际抽到的块搬运。"""
+
+    def __init__(self, state, batch, device):
+        self.batch = batch
+        self.code, self.live, self.prefix = (state[k].to(device) for k in ('code', 'live', 'prefix'))
+        f = state['factors']
+        self.scale = state['scale']
+        if (len(self.code) < batch or self.code.shape[:2] != self.live.shape
+                or f.shape != (*self.live.shape, 64, self.code.size(-1)) or f.dtype != torch.float16
+                or self.prefix.shape != (len(f), BLOCK//LOCAL, 64) or not 0 < self.scale < float('inf')):
+            raise ValueError('缓存批量或维度不匹配')
+        if self.code.is_cuda:
+            free = torch.cuda.mem_get_info(self.code.device)[0]
+            # 为批量读取、float32 乘积与反向图留出按实际张量大小计算的工作区。
+            workspace = 2*2**30 + 7*batch*f[0].numel()*f.element_size()
+            if free > f.numel()*f.element_size()+workspace:
+                f = f.to(device)
+        self.factors = f
+
+    def draw(self, cpu_rng):
+        ids = torch.randperm(len(self.code), generator=cpu_rng)[:self.batch]
+        here = ids.to(self.code.device)
+        x, live, offset = (a.index_select(0, here) for a in (self.code, self.live, self.prefix))
+        j = self.factors.index_select(0, here if self.factors.is_cuda else ids)
+        return x, live, j.to(device=x.device, dtype=torch.float32).mul_(self.scale), offset
+
+
+def start_plan(stage, hashes, prefix, records, steps, batch, seed, lr):
+    if steps < CYCLE or steps % CYCLE or batch < 1 or not 0 < lr < float('inf'):
+        raise ValueError('训练步数需覆盖完整的场景和混档周期，批量与学习率必须为正')
+    width = ENDS[stage]-ENDS[stage-1]
+    return dict(version=VERSION, stage=stage, base=hashes, prefix=prefix, responses=records,
+                training=list(TRAIN), steps=steps, sample_blocks=batch, seed=seed, lr=lr, snr_db=SNR,
+                uniform_per_scene=4*steps//CYCLE, mixed_per_scene=steps//CYCLE,
+                width=width, rank=width//4, group_size=LOCAL,
+                target='组内累加前缀误差与增量误差的带符号渲染响应后平方，反传时减去冻结项',
+                power='每段每个物理块独立守恒，均值固定 4/3，差异倍率由两端根据各自观测独立推断',
+                selection='预定末步。每档独立训练，仅更新本段，低档权重固定')
+
+
+def restore(folder, plan, model, opt, cpu_rng, noise_rng):
+    path = folder/'latest.pt'
+    if not path.exists():
+        return 0
+    state = load(path)
+    if state['plan'] != plan or not 0 < state['step'] <= plan['steps']:
+        raise ValueError('续训检查点与本次计划不一致')
+    model.load_state_dict(state['model'])
+    opt.load_state_dict(state['optimizer'])
+    cpu_rng.set_state(state['sampling'])
+    noise_rng.set_state(state['noise'])
+    return state['step']
+
+
+def train(args):
+    stage, out = args.stage, args.out
+    device = torch.device(args.device)
+    torch.manual_seed(args.seed)
+    torch.set_num_threads(5)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    _, hashes = base_state(args.base, stage)
+    _, prefix = frozen_prefix(out, hashes, stage-1, 'cpu')
+    inputs, records = inventory(out, stage, hashes, prefix)
+    plan = start_plan(stage, hashes, prefix, records, args.steps, args.batch, args.seed, args.lr)
+    folder = out/f'q{stage}'/'train'
+    folder.mkdir(parents=True, exist_ok=True)
+    if (folder/'plan.json').exists() and read(folder/'plan.json') != plan:
+        raise ValueError('已有其他训练计划')
+    if (folder/'final.pt').exists():
+        raise ValueError('该档已保存正式权重')
+    write(folder/'plan.json', plan)
+    model = network(stage, common_basis(inputs, stage)).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=.001, fused=device.type == 'cuda')
+    cpu_rng = torch.Generator().manual_seed(80600000+args.seed+stage)
+    noise_rng = torch.Generator(device=device).manual_seed(81920000+args.seed+stage)
+    start = restore(folder, plan, model, opt, cpu_rng, noise_rng)
+    sources = {key: Samples(v, args.batch, device) for key, v in inputs.items()}
+    for key, sample in sources.items():
+        print(key, sample.factors.device, tuple(sample.factors.shape), flush=True)
+    # 每条记录按场景和布局拆分，续训只读最新检查点之前的完整记录。
+    t0 = time.monotonic()
+    report = []
+    for i in range(start, plan['steps']):
+        key = schedule(i)
+        x, live, factors, offset = sources[key].draw(cpu_rng)
+        eps = torch.randn(x.shape, device=device, generator=noise_rng)*SIGMA
+        opt.zero_grad(set_to_none=True)
+        loss, stats = train_loss(model, x, live, factors, offset, eps, SIGMA**2)
+        loss.backward()
+        heads = [torch.linalg.vector_norm(torch.stack([p.grad.norm() for p in module.parameters()]))
+                 for module in (model.gain, model.local, model)]
+        report.append(torch.cat((stats, torch.stack(heads))))
+        opt.step()
+        del factors, loss, offset, x, live, eps
+        step = i+1
+        if step == start+CYCLE or step % 150 == 0 or step == plan['steps']:
+            a = torch.stack(report).cpu()
+            if not torch.isfinite(a).all():
+                raise FloatingPointError(f'q{stage} 第 {step} 步前出现非有限损失或梯度')
+            by_key = {}
+            for k in sources:
+                ix = [i for i in range(len(a)) if schedule(step-len(a)+i) == k]
+                if ix:
+                    by_key['/'.join(k)] = dict(n=len(ix), **dict(zip(METRICS, a[ix].mean(0).tolist(), strict=True)))
+            row = dict(step=step, mean_of=len(a), previous_step=start, seconds=round(time.monotonic()-t0, 3),
+                       peak_mib=torch.cuda.max_memory_allocated()//2**20 if device.type == 'cuda' else 0,
+                       max_grad=float(a[:, -1].max()), by_scene_layout=by_key,
+                       **dict(zip(METRICS, a.mean(0).tolist(), strict=True)))
+            with (folder/f'metrics_from_{start:06}.jsonl').open('a', encoding='utf-8') as fp:
+                fp.write(json.dumps(row, allow_nan=False)+'\n')
+            print('q', stage, step, row['seconds'], 'sec', row['peak_mib'], 'MiB',
+                  *(round(row[m], 5) for m in METRICS), flush=True)
+            report.clear()
+        if step % 1500 == 0 or step == plan['steps']:
+            state = dict(plan=plan, step=step, model=model.state_dict())
+            save(folder/'latest.pt', dict(state, optimizer=opt.state_dict(),
+                                          sampling=cpu_rng.get_state(), noise=noise_rng.get_state()))
+            if step % 4500 == 0:
+                save(folder/f'step_{step:06}.pt', state)
+    uniform = {name: (v.code, v.live) for (name, mode), v in sources.items() if mode == 'uniform'}
+    ratio = training_ratio(model, uniform, args.batch)
+    save(folder/'final.pt', dict(plan=plan, step=plan['steps'], model=model.state_dict(), training_ratio=ratio))
+    print('q', stage, 'complete', ratio, flush=True)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--base', type=Path, required=True)
+    parser.add_argument('--stage', type=int, choices=STAGES, required=True)
+    parser.add_argument('--steps', type=int, default=45000)
+    parser.add_argument('--batch', type=int, default=384)
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--lr', type=float, default=.0008)
+    parser.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
+    train(parser.parse_args())

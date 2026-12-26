@@ -1,0 +1,105 @@
+"""用同一 G2 场景、坐标收包和四次属性噪声，分离前缀与新增段的画质贡献。"""
+from dataclasses import replace
+import time
+
+import torch
+
+from .direction_distill_replay import packet_digest, real_views
+from .online_geometry_scene import decoded_scene
+from .online_geometry_training import write
+from .progressive_power import transform
+from .progressive_power_cache import arguments, delivery, freeze
+from .spatial_protection import render_errors
+from .stable_raster import stable_rasterization
+
+
+TARGETS = ('source', 'photo')
+
+
+def scores(errors):
+    """每个视角、每次噪声先各自转为 PSNR，再对视角和试次平均。"""
+    if errors.ndim != 3 or errors.shape[2] != 2 or not torch.isfinite(errors).all() or (errors < 0).any():
+        raise ValueError('渲染误差维度或数值错误')
+    db = -10*errors.double().clamp_min(1.e-15).log10()
+    return dict(mean=dict(zip(TARGETS, db.mean((0, 1)).tolist())),
+                draws=[dict(zip(TARGETS, r)) for r in db.mean(0).tolist()], mse=errors.tolist())
+
+
+def difference(a, b):
+    return {k: a['mean'][k]-b['mean'][k] for k in TARGETS}
+
+
+def variants(bank):
+    # 所有比较都复用同一份末步权重，prefix 仅关闭当前增量段。
+    yield 'base', [], None
+    if len(bank) > 1:
+        yield 'prefix', bank[:-1], None
+    yield 'fixed145', bank, 1.45
+    yield 'protected', bank, None
+
+
+@torch.no_grad()
+def evaluate(args):
+    folder = args.out/f'q{args.stage}'/'eval'/args.scene/args.layout
+    folder.mkdir(parents=True, exist_ok=True)
+    if (folder/'complete.json').exists():
+        raise ValueError('该场景已通过评估')
+    start = time.monotonic()
+    geo, attr, scene, config, specs, bank, plan = freeze(args, False)
+    tx, rx, _ = delivery(args, geo, attr, scene, config, specs, plan)
+    z = tx.clean.received
+    # DrJohnson 全 q3 的四次噪声合计超过 5 GB。逐次生成，按场景大小决定是否常驻 GPU。
+    store = 'cpu' if z.numel()*z.element_size()*len(specs) > 2**30 else z.device
+    noise = [tx.draw(attr, seed).received.sub_(z).to(store) for seed in plan['draws']]
+    plan.update(packet_digests=[packet_digest(z, eps, rx) for eps in noise], chunk=args.chunk,
+                comparison='同一坐标和增益收包。finite 仅关闭属性噪声。每个条件使用同一档位表和各段总能量。')
+    write(folder/'plan.json', plan)
+    views = real_views(scene, plan['views'], args.device)
+
+    def errors(observed, channel):
+        points = decoded_scene(attr, replace(tx.clean, received=observed), channel, args.chunk)
+        rows = []
+        # 逐组搬运相机和目标图。留出场景使用完整测试集，显存无须随视角数增长。
+        for j in range(0, len(views), 8):
+            part = [(cam, src.to(z.device), photo.to(z.device)) for cam, src, photo in views[j:j+8]]
+            rows.append(render_errors([points], scene, part))
+        return torch.cat(rows)
+
+    awgn, finite = {}, {}
+    for key, layers, fixed in variants(bank):
+        def link(x, var):
+            if not layers:
+                return x
+            return transform(x, tx.clean.tiers, tx.clean.counts, layers, var, args.chunk, fixed=fixed)
+
+        sent = link(z, None)
+        if key in ('base', 'protected'):
+            clean = link(sent, 0.)
+            finite[key] = scores(errors(clean, replace(rx, power=0.)))
+            finite[key]['inverse_max_abs'] = float((clean-z).abs().max())
+            del clean
+        rows = []
+        for eps in noise:
+            recovered = link(sent+eps.to(z.device), float(rx.power)*.5)
+            rows.append(errors(recovered, rx))
+            del recovered
+        awgn[key] = scores(torch.cat(rows, 1))
+        print(scene.name, args.layout, args.stage, key, awgn[key]['mean'],
+              round(time.monotonic()-start, 1), 'sec', flush=True)
+        del sent
+    full = awgn['protected']
+    delta = dict(awgn=difference(full, awgn['base']),
+                 increment=difference(full, awgn.get('prefix', awgn['base'])),
+                 dynamic_vs_fixed145=difference(full, awgn['fixed145']),
+                 finite=difference(finite['protected'], finite['base']))
+    write(folder/'complete.json', dict(plan=plan, awgn=awgn, finite=finite, delta=delta,
+                                       seconds=time.monotonic()-start,
+                                       peak_mib=torch.cuda.max_memory_reserved()//2**20))
+    print('complete', delta, flush=True)
+
+
+if __name__ == '__main__':
+    parser = arguments()
+    parser.add_argument('--layout', choices=('uniform', 'b80'), required=True)
+    with stable_rasterization(512*2**20):
+        evaluate(parser.parse_args())
