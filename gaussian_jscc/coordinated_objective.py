@@ -86,9 +86,10 @@ def step_gradients(model, source, cpu_rng, noise_rng):
     # 只比较同时接收两项监督的局部方向网络。公共正交基改变不会影响投影重合度。
     g, h = norm(main), norm(extra)
     weight = torch.where(h > 1.e-12, CONSISTENCY*g/h.clamp_min(1.e-12), 0.)
-    model.rotation.grad = shared
+    # solve_ex 的梯度可能为列主序。手工写入 .grad 时需按参数布局交给融合 AdamW。
+    model.rotation.grad = shared.contiguous()
     for p, a, b in zip(local, main, extra, strict=True):
-        p.grad = a+weight*b
+        p.grad = (a+weight*b).contiguous()
     cosine = sum((a*b).sum() for a, b in zip(main, extra, strict=True))/(g*h).clamp_min(1.e-20)
     norms = torch.stack((penalty.detach(), weight, g, h, weight*h/g.clamp_min(1.e-12), cosine,
                          shared.norm(), norm([p.grad for p in model.parameters()])))

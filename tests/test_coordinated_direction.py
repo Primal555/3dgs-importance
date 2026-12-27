@@ -146,6 +146,7 @@ def test_packed_objective_and_per_update_calibration(k):
         assert data['local_main_grad'] > 0 and data['shared_grad'] > 0
         assert data['direction_overlap'] > .25
         assert all(w.grad is not None and w.grad.isfinite().all() for w in m.parameters())
+        assert all(w.grad.stride() == w.stride() for w in m.parameters())
         opt.step()
 
 
