@@ -1,4 +1,4 @@
-"""在冻结的 G2 编解码器上，按场景和布局轮换，逐段训练方向与动态倍率。"""
+"""在冻结的 G2 编解码器上，按场景和布局轮换，逐段训练保护方向。"""
 import argparse
 import json
 from pathlib import Path
@@ -6,6 +6,9 @@ import time
 
 import torch
 
+from . import coordinated_objective
+from .coordinated_direction import (CONSISTENCY, FIXED, MAX_SINE, VERSION as COORDINATED,
+                                    CoordinatedDirection)
 from .independent_direction import LOCAL
 from .mean_power import training_ratio
 from .online_geometry_training import digest, load, read, write
@@ -24,7 +27,7 @@ def schedule(index):
     return TRAIN[index % len(TRAIN)], MODES[int(index % 5 == 4)]
 
 
-def inventory(out, stage, hashes, prefix):
+def inventory(out, stage, hashes, prefix, *, version=VERSION):
     inputs, records = {}, {}
     for layout in MODES:
         for name in TRAIN:
@@ -32,7 +35,7 @@ def inventory(out, stage, hashes, prefix):
             path = folder/'response.pt'
             entry = read(folder/'ready.json')
             p = entry['plan']
-            if (p['version'] != VERSION or p['stage'] != stage or p['scene'] != name
+            if (p['version'] != version or p['stage'] != stage or p['scene'] != name
                     or p['base'] != hashes or p['prefix'] != prefix or p['layout'] != layout
                     or p['snr_db'] != SNR or p['split'] != 'validation'
                     or set(p['training_views']).intersection(p['views'])
@@ -84,17 +87,26 @@ class Samples:
         return x, live, j.to(device=x.device, dtype=torch.float32).mul_(self.scale), offset
 
 
-def start_plan(stage, hashes, prefix, records, steps, batch, seed, lr):
+def start_plan(stage, hashes, prefix, records, steps, batch, seed, lr, *, coordinated=False):
     if steps < CYCLE or steps % CYCLE or batch < 1 or not 0 < lr < float('inf'):
         raise ValueError('训练步数需覆盖完整的场景和混档周期，批量与学习率必须为正')
     width = ENDS[stage]-ENDS[stage-1]
-    return dict(version=VERSION, stage=stage, base=hashes, prefix=prefix, responses=records,
+    plan = dict(version=VERSION, stage=stage, base=hashes, prefix=prefix, responses=records,
                 training=list(TRAIN), steps=steps, sample_blocks=batch, seed=seed, lr=lr, snr_db=SNR,
                 uniform_per_scene=4*steps//CYCLE, mixed_per_scene=steps//CYCLE,
                 width=width, rank=width//4, group_size=LOCAL,
                 target='组内累加前缀误差与增量误差的带符号渲染响应后平方，反传时减去冻结项',
                 power='每段每个物理块独立守恒，均值固定 4/3，差异倍率由两端根据各自观测独立推断',
                 selection='预定末步。每档独立训练，仅更新本段，低档权重固定')
+    if coordinated:
+        if stage not in (2, 3):
+            raise ValueError('协调方向训练从已冻结的 q1 开始')
+        plan.update(version=COORDINATED, target='仅对本段组内联合渲染响应求导，前档波形仅作输入',
+                    power='冻结原 q1。增强段按物理块独立守恒，均值固定 4/3，差异固定倍率',
+                    fixed_ratio=FIXED, max_sine=MAX_SINE, consistency_relative_grad=CONSISTENCY,
+                    calibration='逐步对局部方向参数校准梯度范数', observations=2,
+                    context='按本段实际行序分组，发送端取已发前档均值，接收端取独立带噪前档均值')
+    return plan
 
 
 def restore(folder, plan, model, opt, cpu_rng, noise_rng):
@@ -117,10 +129,13 @@ def train(args):
     torch.manual_seed(args.seed)
     torch.set_num_threads(5)
     torch.backends.cuda.matmul.allow_tf32 = False
+    coordinated = getattr(args, 'coordinated', False)
+    metrics = coordinated_objective.METRICS if coordinated else METRICS
     _, hashes = base_state(args.base, stage)
-    _, prefix = frozen_prefix(out, hashes, stage-1, 'cpu')
-    inputs, records = inventory(out, stage, hashes, prefix)
-    plan = start_plan(stage, hashes, prefix, records, args.steps, args.batch, args.seed, args.lr)
+    _, prefix = frozen_prefix(out, hashes, stage-1, 'cpu', coordinated=coordinated)
+    inputs, records = inventory(out, stage, hashes, prefix, version=COORDINATED if coordinated else VERSION)
+    plan = start_plan(stage, hashes, prefix, records, args.steps, args.batch, args.seed, args.lr,
+                      coordinated=coordinated)
     folder = out/f'q{stage}'/'train'
     folder.mkdir(parents=True, exist_ok=True)
     if (folder/'plan.json').exists() and read(folder/'plan.json') != plan:
@@ -128,12 +143,15 @@ def train(args):
     if (folder/'final.pt').exists():
         raise ValueError('该档已保存正式权重')
     write(folder/'plan.json', plan)
-    model = network(stage, common_basis(inputs, stage)).to(device)
+    build = CoordinatedDirection if coordinated else network
+    model = build(stage, common_basis(inputs, stage)).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=.001, fused=device.type == 'cuda')
     cpu_rng = torch.Generator().manual_seed(80600000+args.seed+stage)
     noise_rng = torch.Generator(device=device).manual_seed(81920000+args.seed+stage)
     start = restore(folder, plan, model, opt, cpu_rng, noise_rng)
-    sources = {key: Samples(v, args.batch, device) for key, v in inputs.items()}
+    storage = coordinated_objective.PackedSamples if coordinated else Samples
+    sources = {key: storage(v, args.batch, device) for key, v in inputs.items()}
+    del inputs
     for key, sample in sources.items():
         print(key, sample.factors.device, tuple(sample.factors.shape), flush=True)
     # 每条记录按场景和布局拆分，续训只读最新检查点之前的完整记录。
@@ -141,16 +159,19 @@ def train(args):
     report = []
     for i in range(start, plan['steps']):
         key = schedule(i)
-        x, live, factors, offset = sources[key].draw(cpu_rng)
-        eps = torch.randn(x.shape, device=device, generator=noise_rng)*SIGMA
         opt.zero_grad(set_to_none=True)
-        loss, stats = train_loss(model, x, live, factors, offset, eps, SIGMA**2)
-        loss.backward()
-        heads = [torch.linalg.vector_norm(torch.stack([p.grad.norm() for p in module.parameters()]))
-                 for module in (model.gain, model.local, model)]
-        report.append(torch.cat((stats, torch.stack(heads))))
+        if coordinated:
+            report.append(coordinated_objective.step_gradients(model, sources[key], cpu_rng, noise_rng))
+        else:
+            x, live, factors, offset = sources[key].draw(cpu_rng)
+            eps = torch.randn(x.shape, device=device, generator=noise_rng)*SIGMA
+            loss, stats = train_loss(model, x, live, factors, offset, eps, SIGMA**2)
+            loss.backward()
+            heads = [torch.linalg.vector_norm(torch.stack([p.grad.norm() for p in module.parameters()]))
+                     for module in (model.gain, model.local, model)]
+            report.append(torch.cat((stats, torch.stack(heads))))
+            del factors, loss, offset, x, live, eps
         opt.step()
-        del factors, loss, offset, x, live, eps
         step = i+1
         if step == start+CYCLE or step % 150 == 0 or step == plan['steps']:
             a = torch.stack(report).cpu()
@@ -160,15 +181,15 @@ def train(args):
             for k in sources:
                 ix = [i for i in range(len(a)) if schedule(step-len(a)+i) == k]
                 if ix:
-                    by_key['/'.join(k)] = dict(n=len(ix), **dict(zip(METRICS, a[ix].mean(0).tolist(), strict=True)))
+                    by_key['/'.join(k)] = dict(n=len(ix), **dict(zip(metrics, a[ix].mean(0).tolist(), strict=True)))
             row = dict(step=step, mean_of=len(a), previous_step=start, seconds=round(time.monotonic()-t0, 3),
                        peak_mib=torch.cuda.max_memory_allocated()//2**20 if device.type == 'cuda' else 0,
                        max_grad=float(a[:, -1].max()), by_scene_layout=by_key,
-                       **dict(zip(METRICS, a.mean(0).tolist(), strict=True)))
+                       **dict(zip(metrics, a.mean(0).tolist(), strict=True)))
             with (folder/f'metrics_from_{start:06}.jsonl').open('a', encoding='utf-8') as fp:
                 fp.write(json.dumps(row, allow_nan=False)+'\n')
             print('q', stage, step, row['seconds'], 'sec', row['peak_mib'], 'MiB',
-                  *(round(row[m], 5) for m in METRICS), flush=True)
+                  *(round(row[m], 5) for m in metrics), flush=True)
             report.clear()
         if step % 1500 == 0 or step == plan['steps']:
             state = dict(plan=plan, step=step, model=model.state_dict())
@@ -177,7 +198,7 @@ def train(args):
             if step % 4500 == 0:
                 save(folder/f'step_{step:06}.pt', state)
     uniform = {name: (v.code, v.live) for (name, mode), v in sources.items() if mode == 'uniform'}
-    ratio = training_ratio(model, uniform, args.batch)
+    ratio = FIXED if coordinated else training_ratio(model, uniform, args.batch)
     save(folder/'final.pt', dict(plan=plan, step=plan['steps'], model=model.state_dict(), training_ratio=ratio))
     print('q', stage, 'complete', ratio, flush=True)
 
@@ -192,4 +213,5 @@ if __name__ == '__main__':
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--lr', type=float, default=.0008)
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
+    parser.add_argument('--coordinated', action='store_true')
     train(parser.parse_args())

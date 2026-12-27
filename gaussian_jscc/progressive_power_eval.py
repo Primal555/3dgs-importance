@@ -1,9 +1,11 @@
 """用同一 G2 场景、坐标收包和四次属性噪声，分离前缀与新增段的画质贡献。"""
 from dataclasses import replace
+from itertools import combinations
 import time
 
 import torch
 
+from .coordinated_direction import CoordinatedDirection, similarity
 from .direction_distill_replay import packet_digest, real_views
 from .online_geometry_scene import decoded_scene
 from .online_geometry_training import write
@@ -34,8 +36,34 @@ def variants(bank):
     yield 'base', [], None
     if len(bank) > 1:
         yield 'prefix', bank[:-1], None
-    yield 'fixed145', bank, 1.45
+    if isinstance(bank[-1], CoordinatedDirection):
+        if len(bank) == 3:
+            yield 'q1_only', bank[:1], None
+    else:
+        yield 'fixed145', bank, 1.45
     yield 'protected', bank, None
+
+
+def direction_summary(frames):
+    """在同一增量段中，按真实交付顺序比较四次独立接收。单点小组没有差异分量。"""
+    tx, *rx = frames
+    if not len(tx):
+        return dict(groups=0)
+
+    def mean_map(x):
+        return torch.einsum('nri,nrj->rij', x, x)/len(x)
+
+    def overlaps(pairs):
+        return float(torch.stack([similarity(a, b).mean() for a, b in pairs]).mean())
+
+    aligned = overlaps((tx, r) for r in rx)
+    repeat = overlaps(combinations(rx, 2))
+    result = dict(groups=len(tx), direction_overlap=aligned, receiver_repeat=repeat)
+    if len(tx) > 1:
+        product = mean_map(tx)*torch.stack([mean_map(r) for r in rx]).mean(0)
+        unmatched = (float(product.sum()/tx.size(1))*len(tx)-aligned)/(len(tx)-1)
+        result.update(cross_group=unmatched, paired_advantage=aligned-unmatched)
+    return result
 
 
 @torch.no_grad()
@@ -65,12 +93,20 @@ def evaluate(args):
             rows.append(render_errors([points], scene, part))
         return torch.cat(rows)
 
-    awgn, finite = {}, {}
+    awgn, finite, alignment = {}, {}, {}
     for key, layers, fixed in variants(bank):
+        track = key == 'protected' and isinstance(layers[-1], CoordinatedDirection)
+        frames = []
+
         def link(x, var):
             if not layers:
                 return x
-            return transform(x, tx.clean.tiers, tx.clean.counts, layers, var, args.chunk, fixed=fixed)
+            audit = [] if track and var != 0. else None
+            result = transform(x, tx.clean.tiers, tx.clean.counts, layers, var, args.chunk, fixed=fixed,
+                               directions=audit)
+            if audit is not None:
+                frames.append(torch.cat(audit))
+            return result
 
         sent = link(z, None)
         if key in ('base', 'protected'):
@@ -84,15 +120,21 @@ def evaluate(args):
             rows.append(errors(recovered, rx))
             del recovered
         awgn[key] = scores(torch.cat(rows, 1))
+        if track:
+            alignment = direction_summary(frames)
         print(scene.name, args.layout, args.stage, key, awgn[key]['mean'],
               round(time.monotonic()-start, 1), 'sec', flush=True)
         del sent
     full = awgn['protected']
     delta = dict(awgn=difference(full, awgn['base']),
                  increment=difference(full, awgn.get('prefix', awgn['base'])),
-                 dynamic_vs_fixed145=difference(full, awgn['fixed145']),
                  finite=difference(finite['protected'], finite['base']))
+    if 'fixed145' in awgn:
+        delta['dynamic_vs_fixed145'] = difference(full, awgn['fixed145'])
+    if 'q1_only' in awgn:
+        delta['q2_on_q3'] = difference(awgn['prefix'], awgn['q1_only'])
     write(folder/'complete.json', dict(plan=plan, awgn=awgn, finite=finite, delta=delta,
+                                       alignment=alignment,
                                        seconds=time.monotonic()-start,
                                        peak_mib=torch.cuda.max_memory_reserved()//2**20))
     print('complete', delta, flush=True)

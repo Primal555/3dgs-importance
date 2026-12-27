@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
 # 在实验目录提供 env.sh（exp、proj、top、PYTHON_BIN）、scenes.json 和 base 下的 G2 权重与校验值。
 # bash scripts/run_progressive_power.sh "$exp" 0 1
+# bash scripts/run_progressive_power.sh "$exp" --coordinated "$previous" 0 1
 set -euo pipefail
 root=$(realpath "${1:?需要实验目录}")
 shift
+stages=(1 2 3)
+opts=()
+if [[ ${1:-} == --coordinated ]]; then
+    previous=$(realpath "${2:?需要原 G2 保护组目录}")
+    shift 2
+    [[ ! "$root" -ef "$previous" ]] || { echo '需要独立的实验目录' >&2; exit 1; }
+    stages=(2 3)
+    opts=(--coordinated)
+fi
 (( $# > 0 )) || { echo '需要指定可用卡号' >&2; exit 1; }
 gpus=("$@")
 source "$root/env.sh"
@@ -11,6 +21,15 @@ source "$root/env.sh"
 mkdir -p "$exp/logs"
 exec 9>"$exp/queue.lock"
 flock -n 9 || { echo '本次实验已经启动' >&2; exit 1; }
+if (( ${#opts[@]} )); then
+    mkdir -p "$exp/q1/train"
+    first="$previous/q1/train/final.pt"
+    if [[ ! -e "$exp/q1/train/final.pt" ]]; then
+        cp "$first" "$exp/q1/train/final.pt"
+    fi
+    cmp "$first" "$exp/q1/train/final.pt"
+    echo "$previous" > "$exp/source_dir.txt"
+fi
 echo "$$" > "$exp/queue.pid"
 trap 'rc=$?; if (( rc )); then echo "$(date -Is) $rc" > "$exp/queue.failed"; fi' EXIT
 rm -f -- "$exp/queue.failed"
@@ -19,10 +38,14 @@ stamp() { printf '%s %s\n' "$(date +%F_%T)" "$*"; }
 
 task() {
     local gpu=$1 kind=$2 stage=$3 scene=$4 layout=$5 chunk=$6
+    local -a flags=("${opts[@]}")
+    if [[ $stage == 2 && $kind == cache && ${#opts[@]} -gt 0 ]]; then
+        flags+=(--reuse-q2 "$previous")
+    fi
     export CUDA_VISIBLE_DEVICES="$gpu"
     if [[ $kind == train ]]; then
         "$PYTHON_BIN" -u -m gaussian_jscc.progressive_power_training \
-            --stage "$stage" --out "$exp" --base "$exp/base" --batch 384 --steps 45000
+            --stage "$stage" --out "$exp" --base "$exp/base" --batch 384 --steps 45000 "${flags[@]}"
     else
         "$PYTHON_BIN" -u -m "gaussian_jscc.progressive_power_$kind" \
          --stage "$stage" --scene "$scene" --layout "$layout" --chunk "$chunk" \
@@ -33,7 +56,7 @@ task() {
          --attribute "$top/attribute_context_alternating_gpu0_20261211_131712/checkpoints/q3_pass_2_end.pt" \
          --gain-checkpoint "$top/context_gain_gpu2_20261215_Efvsmd/fit/selected.pt" \
          --center-run "$top/context_center_tail_gpu2_20261216_Yhyseu/run" \
-         --reference "$top/context_threshold_gpu2_20261215_VY0Aof"
+         --reference "$top/context_threshold_gpu2_20261215_VY0Aof" "${flags[@]}"
     fi
 }
 
@@ -116,7 +139,7 @@ batch() {
 }
 
 stamp "queue GPUs ${gpus[*]}"
-for stage in 1 2 3; do
+for stage in "${stages[@]}"; do
     base="$exp/base/layer_0$stage"
     if ! [[ -s "$base.pt" && -s "$base.sha256" ]]; then
         stamp "waiting q$stage G2"

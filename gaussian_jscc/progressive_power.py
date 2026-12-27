@@ -50,7 +50,7 @@ def energy_error(before, after):
 
 
 @torch.no_grad()
-def transform(values, tiers, counts, models, variance, chunk, *, fixed=None):
+def transform(values, tiers, counts, models, variance, chunk, *, fixed=None, directions=None):
     """发送取 variance=None，接收只用本次观测和本地噪声估计。不传递发送端的估幅、倍率或方向。"""
     if (chunk < 1 or len(models) > len(STAGES) or values.ndim != 2 or len(values) != len(tiers)
             or values.size(1) < ENDS[len(models)] or (variance is not None and variance < 0)):
@@ -72,7 +72,10 @@ def transform(values, tiers, counts, models, variance, chunk, *, fixed=None):
         for i, (raw, valid, dest) in enumerate(zip(x.split(chunk), live.split(chunk), output.split(chunk),
                                                    strict=True)):
             if coordinated:
-                z, _ = model.transfer(raw, valid, cue[i*chunk:(i+1)*chunk], variance, base=base)
+                z, axes = model.transfer(raw, valid, cue[i*chunk:(i+1)*chunk], variance, base=base)
+                if directions is not None and stage == len(models):
+                    mask = valid.unflatten(1, (-1, LOCAL)).sum(-1) > 1
+                    directions.append(axes[mask].cpu())
             else:
                 z, _, _, _ = model.transfer(raw, valid, variance, fixed=fixed)
             dest.copy_(z)

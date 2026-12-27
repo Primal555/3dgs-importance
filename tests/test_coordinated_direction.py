@@ -109,3 +109,115 @@ def test_q2_cache_identity(tmp_path):
         existing_q2(tmp_path, p, x+1, valid)
     state, _ = existing_q2(tmp_path, p, x, valid)
     assert torch.equal(state['code'], x) and p['reused_q2'] == digest(path)
+
+
+@pytest.mark.parametrize('k', [2, 3])
+def test_packed_objective_and_per_update_calibration(k):
+    from gaussian_jscc.coordinated_objective import PackedSamples, step_gradients, METRICS
+    from gaussian_jscc.coordinated_direction import CONSISTENCY
+    from gaussian_jscc.progressive_power import response_loss
+
+    m = bank_for_test()[k-1]
+    d = m.width
+    valid = torch.arange(256)[None] < torch.tensor([2, 1, 21, 256])[:, None]
+    code = torch.randn(4, 256, d)*valid[..., None]
+    f = torch.randn(4, 256, 64, d).half()*valid[..., None, None]
+    state = dict(code=code, live=valid, factors=f, scale=.002,
+                 wire_mean=wire_mean(torch.randn(4, 256, m.prefix_width), valid))
+    src = PackedSamples(state, 4, 'cpu')
+    assert len(src.factors) == 1+int(valid.sum())
+    r = torch.randn_like(code).requires_grad_()
+    order = torch.tensor([1, 0, 3, 2])
+    stats, deriv = src.response(src.rows[order], r, .05, chunk=3)
+    loss, ref = response_loss(r, f[order].float()*.002, torch.zeros(4, 16, 64), .05)
+    torch.testing.assert_close(stats, ref[:3])
+    torch.testing.assert_close(deriv, torch.autograd.grad(loss, r)[0])
+    with pytest.raises(ValueError):
+        PackedSamples(dict(state, prefix=torch.ones(1)), 4, 'cpu')
+
+    rng = torch.Generator().manual_seed(74)
+    opt = torch.optim.AdamW(m.parameters(), lr=.001)
+    for _ in range(3):
+        opt.zero_grad(set_to_none=True)
+        record = step_gradients(m, src, rng, rng)
+        data = dict(zip(METRICS, record.tolist(), strict=True))
+        assert torch.isfinite(record).all() and not record.requires_grad
+        assert data['relative_grad'] == pytest.approx(CONSISTENCY, abs=1.e-6)
+        assert data['local_main_grad'] > 0 and data['shared_grad'] > 0
+        assert data['direction_overlap'] > .25
+        assert all(w.grad is not None and w.grad.isfinite().all() for w in m.parameters())
+        opt.step()
+
+
+def test_enhancement_training_and_replay_compatibility(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from gaussian_jscc import progressive_power_training as training
+    from gaussian_jscc.progressive_power import TRAIN, MODES
+    from gaussian_jscc.progressive_power_cache import cache_dir, frozen_prefix
+    from gaussian_jscc.progressive_power_eval import variants, direction_summary
+    from gaussian_jscc.online_geometry_training import load
+
+    hashes = ['test1', 'test2', 'test3']
+    monkeypatch.setattr(training, 'base_state', lambda path, level: (None, hashes[:level]))
+    first = tmp_path/'q1/train/final.pt'
+    first.parent.mkdir(parents=True)
+    torch.manual_seed(600)
+    torch.save(dict(plan=dict(version=LEGACY, stage=1, base=hashes[:1], prefix=[], steps=45000),
+                    step=45000, model=network(1).state_dict()), first)
+    prefix = [digest(first)]
+    for level in (2, 3):
+        d = level*16
+        for layout in MODES:
+            for name in TRAIN:
+                folder = cache_dir(tmp_path, level, name, layout)
+                folder.mkdir(parents=True)
+                p = dict(version=VERSION, stage=level, scene=name, base=hashes[:level], prefix=prefix,
+                         layout=layout, snr_db=10., split='validation', views=['a'], training_views=['b'],
+                         draws=[1], training_draws=[2, 3, 4, 5, 6, 7, 8, 9], probes=8)
+                live = torch.arange(256)[None] < torch.tensor([23, 17])[:, None]
+                path = folder/'response.pt'
+                torch.save(dict(plan=p, code=torch.randn(2, 256, d)*live[..., None], live=live,
+                                factors=torch.randn(2, 256, 64, d).half(), scale=.01,
+                                wire_mean=torch.randn(2, 16, ENDS[level-1]),
+                                projector=torch.diag(torch.arange(d).float())), path)
+                write(folder/'ready.json', dict(plan=p, sha256=digest(path)))
+        args = SimpleNamespace(out=tmp_path, base=tmp_path, stage=level, steps=15, batch=1,
+                               device='cpu', lr=.0008, seed=42, coordinated=True)
+        training.train(args)
+        folder = tmp_path/f'q{level}'/'train'
+        row = json.loads((folder/'metrics_from_000000.jsonl').read_text())
+        assert row['step'] == 15 and len(row['by_scene_layout']) == 6
+        assert row['relative_grad'] == pytest.approx(.2)
+        assert 'prefix_cross' not in row
+        path = folder/'final.pt'
+        target = load(path)
+        assert target['training_ratio'] == 1.45 and 'gain.weight' not in target['model']
+        path.unlink()
+        training.train(args)
+        actual = load(path)
+        for key, v in actual['model'].items():
+            torch.testing.assert_close(v, target['model'][key], atol=0, rtol=0)
+        bank, ids = frozen_prefix(tmp_path, hashes, level, 'cpu', coordinated=True)
+        assert ids == prefix+[digest(path)] and ids[0] == digest(first)
+        prefix = ids
+        with pytest.raises(ValueError):
+            frozen_prefix(tmp_path, hashes, level, 'cpu')
+        assert not any(w.requires_grad for layer in bank for w in layer.parameters())
+        assert [x[0] for x in variants(bank)] == (['base', 'prefix']+
+                                                 (['q1_only'] if level == 3 else [])+['protected'])
+        x = torch.randn(48, ENDS[level])
+        q = torch.full((48,), level)
+        dirs = []
+        sent = transform(x, q, [1, 32, 15], bank, None, 2, directions=dirs)
+        t = torch.cat(dirs)
+        assert t.shape == (3, level*4, 4)
+        scores = []
+        for i in range(4):
+            dirs = []
+            transform(sent+.2*torch.randn_like(sent), q, [1, 32, 15], bank, .04, 1, directions=dirs)
+            scores.append(torch.cat(dirs))
+        summary = direction_summary([t]+scores)
+        truth = torch.stack([similarity(t[i], obs[j]) for i in range(3) for j in range(3) if j != i
+                             for obs in scores]).mean()
+        assert summary['cross_group'] == pytest.approx(truth.item(), abs=2e-6)
