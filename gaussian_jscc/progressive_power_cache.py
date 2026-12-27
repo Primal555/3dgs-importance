@@ -16,6 +16,7 @@ from .context_allocation_cost import AllocationUses
 from .context_curve_experiment import SCENES, specs_for
 from .context_wire_calibration import Transmission
 from .context_wire_experiment import receive, tiers
+from .coordinated_direction import VERSION as COORDINATED, CoordinatedDirection
 from .data import Geometry
 from .displacement_evaluation import restore_context
 from .displacement_experiment import base_args
@@ -25,7 +26,7 @@ from .online_geometry_training import digest, load, read, write
 from .paired_receiver import SNR
 from .progressive_power import (
     ENDS, HOLDOUT, MODES, STAGES, TRAIN, VERSION, dense_segment, network, normalized_response,
-    section, transform)
+    prefix_cue, section, transform)
 from .spatial_protection import calibration
 from .stable_raster import stable_rasterization
 from .value_experiment import codec, save
@@ -39,6 +40,7 @@ def arguments():
     parser.add_argument('--stage', type=int, choices=STAGES, required=True)
     parser.add_argument('--scene', choices=(*TRAIN, HOLDOUT), required=True)
     parser.add_argument('--chunk', type=int, required=True)
+    parser.add_argument('--coordinated', action='store_true')
     return parser
 
 
@@ -69,16 +71,17 @@ def base_state(folder, stage):
     return state, hashes
 
 
-def frozen_prefix(out, hashes, through, device):
+def frozen_prefix(out, hashes, through, device, *, coordinated=False):
     bank, ids = [], []
     for stage in range(1, through+1):
         path = out/f'q{stage}'/'train'/'final.pt'
         ck = load(path)
         p = ck['plan']
-        if (p['version'] != VERSION or p['stage'] != stage or p['base'] != hashes[:stage]
+        new = coordinated and stage > 1
+        if (p['version'] != (COORDINATED if new else VERSION) or p['stage'] != stage or p['base'] != hashes[:stage]
                 or p['prefix'] != ids or ck['step'] != p['steps']):
             raise ValueError('保护前缀与当前 G2 底座或训练阶段不一致')
-        layer = network(stage)
+        layer = CoordinatedDirection(stage) if new else network(stage)
         layer.load_state_dict(ck['model'])
         bank.append(layer.to(device).eval().requires_grad_(False))
         ids.append(digest(path))
@@ -92,7 +95,10 @@ def freeze(args, training):
     torch.set_num_threads(4)
     torch.backends.cuda.matmul.allow_tf32 = False
     state, hashes = base_state(args.base, args.stage)
-    bank, ids = frozen_prefix(args.out, hashes, args.stage-int(training), args.device)
+    if args.coordinated and args.stage == 1:
+        raise ValueError('新实验沿用已训练好的 q1')
+    bank, ids = frozen_prefix(args.out, hashes, args.stage-int(training), args.device,
+                              coordinated=args.coordinated)
     args.phase = 'check'
     geo, _, records, config, _, identity = codec(args, SCENES[:2])
     name = args.scene
@@ -107,7 +113,8 @@ def freeze(args, training):
         raise ValueError('输入 PLY 与 G2 版本不同')
     split = 'test' if name == HOLDOUT else 'validation'
     specs = specs_for(scene, split, config, 4, scenes=(*SCENES, 'bonsai'))
-    plan = dict(version=VERSION, stage=args.stage, scene=name, base=hashes, prefix=ids, geometry=identity,
+    plan = dict(version=COORDINATED if args.coordinated else VERSION, stage=args.stage,
+                scene=name, base=hashes, prefix=ids, geometry=identity,
                 checkpoint_step=state['progress']['step'], ply=record['ply_sha256'], snr_db=SNR,
                 split=split, views=list(specs[0].views), draws=[v.draw for v in specs], batch=96,
                 layout=args.layout, cost='按实际 JSCC 复信道使用次数，已知正档顺序和块长，保护参数零旁传')
@@ -235,6 +242,21 @@ def cache_dir(out, stage, scene, layout):
     return out/f'q{stage}'/'cache'/scene/layout
 
 
+def existing_q2(folder, plan, code, live):
+    """q1 未变时仅复用经校验的 q2 渲染探针。q3 需要在新 q2 上重新求导。"""
+    entry = read(folder/'ready.json')
+    path = folder/'response.pt'
+    if (plan['stage'] != 2 or plan['version'] != COORDINATED or entry['plan'] != dict(plan, version=VERSION)
+            or entry['sha256'] != digest(path)):
+        raise ValueError('旧 q2 的前档、场景、信道或渲染探针不匹配')
+    state = torch.load(path, weights_only=True, map_location='cpu', mmap=True)
+    if (state.pop('plan') != entry['plan'] or not torch.equal(state['live'], live.cpu())
+            or not torch.equal(state['code'], code.cpu())):
+        raise ValueError('旧 q2 的布局或码字不匹配')
+    plan['reused_q2'] = entry['sha256']
+    return state, entry['stats']
+
+
 @torch.no_grad()
 def prepare(args):
     folder = cache_dir(args.out, args.stage, args.scene, args.layout)
@@ -253,13 +275,22 @@ def prepare(args):
         raise ValueError('训练和评估必须独立')
     plan.update(training_views=agenda, training_draws=draws, projection_seed=pilot['selection_seed']+1,
                 probes=8, chunk=args.chunk)
-    write(folder/'plan.json', plan)
     print(args.scene, args.layout, 'q', args.stage, 'points', len(segment.rows),
           'uses', plan['uses'], 'per segment', plan['segments'], flush=True)
     code, live = dense_segment(tx.clean.received, segment, args.stage)
-    panels = training_probes(attr, tx, rx, scene, bank, segment, plan, args.chunk)
-    payload, stats = compile_response(code, live, *panels, need_basis=args.layout == 'uniform')
-    del panels
+    if args.reuse_q2:
+        old = cache_dir(args.reuse_q2, args.stage, args.scene, args.layout)
+        payload, stats = existing_q2(old, plan, code, live)
+    else:
+        panels = training_probes(attr, tx, rx, scene, bank, segment, plan, args.chunk)
+        payload, stats = compile_response(code, live, *panels, need_basis=args.layout == 'uniform')
+        del panels
+    if args.coordinated:
+        raw = tx.clean
+        sent = transform(raw.received, raw.tiers, raw.counts, bank, None, args.chunk)
+        payload['wire_mean'] = prefix_cue(sent, segment, args.stage, live).cpu()
+        del payload['prefix']  # 训练缓存不保留前档误差。
+    write(folder/'plan.json', plan)
     save(path, dict(plan=plan, **payload))
     write(folder/'ready.json', dict(plan=plan, stats=stats, sha256=digest(path)))
     print('saved', stats, flush=True)
@@ -267,6 +298,7 @@ def prepare(args):
 
 if __name__ == '__main__':
     parser = arguments()
+    parser.add_argument('--reuse-q2', type=Path)
     parser.add_argument('--layout', choices=MODES, required=True)
     with stable_rasterization(512*2**20):
         prepare(parser.parse_args())

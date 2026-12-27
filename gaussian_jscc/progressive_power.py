@@ -1,7 +1,8 @@
-"""在三档属性码流的独立增量段上保护方向。各段只读本段和公开的正档顺序。"""
+"""对三档属性码流分别保护方向，增强段可读取已经交付的前档波形。"""
 import torch
 
 from .block_direction import Segment
+from .coordinated_direction import CoordinatedDirection, wire_mean
 from .independent_direction import LOCAL, pad_blocks
 from .mean_power import MeanPowerDirection
 from .sibling_geometry import BLOCK
@@ -33,6 +34,15 @@ def dense_segment(values, segment, stage):
     return pad_blocks(values[segment.rows, section(stage)], counts)
 
 
+def prefix_cue(wave, segment, stage, live):
+    """使用本段的高斯行和块边界重新分组，不能沿用低档的组号。"""
+    counts = segment.counts[segment.counts > 0]
+    packed, mask = pad_blocks(wave[segment.rows, :section(stage).start], counts)
+    if not torch.equal(mask, live):
+        raise ValueError('前档与本段掩码不同')
+    return wire_mean(packed, live)
+
+
 def energy_error(before, after):
     a = before.double().square().sum((1, 2))
     b = after.double().square().sum((1, 2))
@@ -51,10 +61,20 @@ def transform(values, tiers, counts, models, variance, chunk, *, fixed=None):
         if not len(segment.rows):
             continue
         x, live = dense_segment(values, segment, stage)
+        coordinated = isinstance(model, CoordinatedDirection)
+        if coordinated:
+            if model.stage != stage or fixed is not None:
+                raise ValueError('协调增强层的阶段或倍率设置无效')
+            cue = prefix_cue(result if variance is None else values, segment, stage, live)
+            base = model.shared()
         output = torch.empty_like(x)
         drift = []
-        for raw, valid, dest in zip(x.split(chunk), live.split(chunk), output.split(chunk), strict=True):
-            z, _, _, _ = model.transfer(raw, valid, variance, fixed=fixed)
+        for i, (raw, valid, dest) in enumerate(zip(x.split(chunk), live.split(chunk), output.split(chunk),
+                                                   strict=True)):
+            if coordinated:
+                z, _ = model.transfer(raw, valid, cue[i*chunk:(i+1)*chunk], variance, base=base)
+            else:
+                z, _, _, _ = model.transfer(raw, valid, variance, fixed=fixed)
             dest.copy_(z)
             if variance is None:
                 drift.append(energy_error(raw, z))
