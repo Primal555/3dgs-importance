@@ -20,6 +20,18 @@ def bank_for_test():
     return models
 
 
+def test_identical_projection_statistic_at_full_batch_size():
+    from gaussian_jscc.coordinated_direction import average_projection
+    coefs = torch.zeros(384, 16, 8, 4)
+    coefs[..., 0] = 1.
+    valid = torch.ones(384, 16, dtype=torch.bool)
+    for skipped in (0, 37):
+        valid[:skipped] = False
+        coefs[:skipped] = 0.
+        p = average_projection(coefs, valid)
+        assert float(p.square().sum()/8) == 1.
+
+
 def test_uniform_and_mixed_causality_and_inverse():
     models = bank_for_test()
     counts = [32, 1, 13, 256, 39, 2]

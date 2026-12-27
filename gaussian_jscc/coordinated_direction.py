@@ -24,6 +24,15 @@ def similarity(a, b):
     return (a*b).sum(-1).square().mean(-1)
 
 
+@torch.no_grad()
+def average_projection(coefs, valid):
+    """先以双精度累加投影矩阵，再按有效组数归一，避免大量近似相同的方向产生累加偏差。"""
+    f = coefs.flatten(0, 1)
+    outer = f.unsqueeze(-1)*f.unsqueeze(-2)
+    total = (outer*valid.reshape(-1, 1, 1, 1)).sum(0, dtype=torch.float64)
+    return total/valid.sum().clamp_min(1)
+
+
 class CoordinatedDirection(nn.Module):
     """每条公共轴及其三个正交补方向构成一组。两端共享基，只读取各自收到或发出的波形。"""
 
@@ -102,17 +111,15 @@ def paired_directions(model, code, live, prefix, eps, variance, generator):
 
     recovered, v = model.transfer(sent+eps, live, noisy_mean(prefix), variance, base=base)
     v2 = model.choose(noisy_mean(prefix), noisy_mean(mu), count, variance)
-    w = (count.squeeze(-1) > 1).to(code.dtype)
+    valid = count.squeeze(-1) > 1
+    w = valid.to(code.dtype)
     w = w/w.sum().clamp_min(1.)
     alignment = .5*(similarity(u, v)+similarity(u, v2))
     penalty = (w*(1.-alignment)).sum()
     with torch.no_grad():
         # 比较随机配对和同组配对，避免把所有组都输出同一方向误判成内容协调。
-        def average_map(a):
-            f = a.reshape(-1, model.rank, 4)
-            return torch.einsum('n,nri,nrj->rij', w.flatten(), f, f)
-
-        unrelated = (average_map(u)*average_map(v)).sum()/model.rank
+        product = average_projection(u, valid)*average_projection(v, valid)
+        unrelated = (product.sum()/model.rank).to(code.dtype)
         rx_pair = (w*similarity(v, v2)).sum()
         anchor = (w*u[..., 0].square().mean(-1)).sum()
         stats = torch.stack(((w*alignment).sum(), rx_pair, unrelated, anchor))
