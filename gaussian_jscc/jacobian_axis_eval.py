@@ -11,7 +11,7 @@ from .enhancement_energy_eval import tune_decoder
 from .execution_chunks import profile_chunks
 from .independent_direction import pad_blocks
 from .jacobian_axis import known_map
-from .jacobian_axis_probe import VERSION, fingerprint, settings
+from .jacobian_axis_probe import VERSION, fingerprint, pin_packet, replay_packet, settings
 from .mean_direction_model import grouped
 from .online_geometry_scene import _decode_batches, decoded_scene
 from .online_geometry_training import digest, read, write
@@ -135,6 +135,20 @@ def evaluate(args):
     other_packet, second = receive(geo, attr, scene, tx, seed, plan['fields'])
     del geo, other_packet
     frames, checksum, prior = bundle(args.results, plan, z, device)
+    path = args.results/'probe'/args.scene/f'q{args.stage}'/'packet.pt'
+    if 'packet_file' not in prior:
+        raise ValueError('需要先固化验证收包并重新检查独立视角的响应')
+    current_unit = rx.unit
+    rx = replay_packet(path, rx, prior['packet_file'])
+    plan['packet_file'] = prior['packet_file']
+    plan['coordinate_replay_max'] = float((rx.unit-current_unit).abs().amax())
+    del current_unit
+    path = folder/'second.pt'
+    if (folder/'progress.json').exists():
+        plan['second_file'] = read(folder/'progress.json')['plan']['second_file']
+        second = replay_packet(path, second, plan['second_file'])
+    else:
+        plan['second_file'] = pin_packet(path, second)
     noise = [tx.draw(attr, draw).received.sub_(z) for draw in plan['draws']]
     packets = [packet_digest(z, eps, rx) for eps in noise]
     if packets[:2] != prior['test_packets'] or fingerprint(tx.ids) != prior['ids']:

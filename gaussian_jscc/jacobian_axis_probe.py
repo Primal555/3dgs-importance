@@ -12,7 +12,7 @@ from .direction_distill_replay import packet_digest
 from .execution_chunks import profile_chunks
 from .independent_direction import LOCAL, pad_blocks
 from .online_geometry_scene import BLOCK, _decode_batches, decoded_scene, receiver_batches
-from .online_geometry_training import write
+from .online_geometry_training import digest, load, read, write
 from .power_cross_probe import compare_slice, options
 from .progressive_power import TRAIN, section, transform
 from .progressive_power_cache import delivery, freeze
@@ -27,6 +27,28 @@ PROBES = 4
 
 def fingerprint(tensor):
     return sha256(tensor.detach().contiguous().cpu().numpy()).hexdigest()
+
+
+def pin_packet(path, rx):
+    """坐标树的 GPU 浮点归约会有尾数差异，跨进程直接重用第一次的接收结果。"""
+    stored = {k: getattr(rx, k).detach().cpu() for k in ('unit', 'frame', 'gains')}
+    save(path, dict(**stored, power=float(rx.power)))
+    return digest(path)
+
+
+def replay_packet(path, rx, checksum):
+    if digest(path) != checksum:
+        raise ValueError('坐标收包摘要校验失败')
+    stored = load(path)
+    if stored['power'] != float(rx.power):
+        raise ValueError('收包噪声估计不一致')
+    data = {}
+    for key in ('unit', 'frame', 'gains'):
+        x = getattr(rx, key)
+        val = stored[key].to(x.device)
+        torch.testing.assert_close(x, val, atol=1e-6 if key == 'unit' else 0., rtol=0.)
+        data[key] = val
+    return replace(rx, **data)
 
 
 def group_response(g, live, common):
@@ -74,8 +96,12 @@ def collect(args):
     device = z.device
     n, w = len(raw.counts), z.size(-1)
     seed = specs[0].draw+20000000
-    _, fit_rx = receive(geo, attr, scene, tx, seed, plan['fields'])
-    del geo, _
+    previous = read(folder/'complete.json') if (folder/'complete.json').exists() else None
+    fit_rx = None
+    if previous is None:
+        _, fit_rx = receive(geo, attr, scene, tx, seed, plan['fields'])
+        del _
+    del geo
     if (set(pilot['pilot_views']) & set(plan['views']) or set(pilot['pilot_draws']) & set(plan['draws'])
             or not torch.all(raw.tiers == stage) or seed in plan['draws']):
         raise ValueError('探针与回放未分离或布局有误')
@@ -102,10 +128,24 @@ def collect(args):
     choose('send', args.chunk, send)
     sent = transform(z, raw.tiers, raw.counts, bank, None, sizes['send'])
     plan.update(sent_hashes=[fingerprint(sent[:, section(k)]) for k in range(1, stage+1)])
-    save(folder/'clean.pt', dict(code=z.cpu(), counts=torch.as_tensor(raw.counts), common=common[-1].cpu()))
+    if previous is None:
+        save(folder/'clean.pt', dict(code=z.cpu(), counts=torch.as_tensor(raw.counts), common=common[-1].cpu()))
+    else:
+        # 旧采样只有摘要。保留校准响应，重新生成并固化独立验证收包及其响应。
+        keys = ('ids', 'hashes', 'geometry_draw', 'fit_geometry', 'stage', 'prefix', 'base',
+                'tier_hash', 'training_views', 'training_draws', 'views', 'draws', 'probes', 'check')
+        if any(plan[k] != previous[k] for k in keys):
+            raise ValueError('不能复用不匹配的校准响应')
+        profiles['fit'] = previous['times']['fit']
+        sizes.update(previous['chunks'])
+        plan['fit_reused'] = True
+        plan['previous_test_packets'] = previous['test_packets']
+    plan['packet_file'] = pin_packet(folder/'packet.pt', rx)
     sets = [('fit', pilot['pilot_views'], pilot['pilot_draws'], fit_rx, pilot['selection_seed']),
             ('test', plan['views'], plan['draws'][:2], rx, pilot['selection_seed']+123456)]
     for key, names, draws, rec, select in sets:
+        if rec is None:
+            continue
         cameras, _ = scene.views(selected=names)
         views = [cameras[name] for name in names]
         rng = torch.Generator(device=device).manual_seed(select)

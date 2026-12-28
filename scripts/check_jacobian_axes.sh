@@ -22,7 +22,11 @@ nvidia-smi --id="$gpu" --query-gpu=index,name,memory.free,utilization.gpu --form
 free -h
 for stage in 3 2 1; do
     marker=$dir/$mode/$scene/q$stage/complete.json
-    [[ ! -s "$marker" ]] || continue
+    if [[ -s "$marker" ]]; then
+        if [[ "$mode" != probe ]] || grep -q '"packet_file"' "$marker"; then
+            continue
+        fi
+    fi
     size=$((192/stage))
     for attempt in 1 2 3 4; do
         log=$dir/logs/${mode}_${scene}_q${stage}_$(date +%Y%m%d_%H%M%S).log

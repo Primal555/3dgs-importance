@@ -124,3 +124,24 @@ def test_check_plan_rejects_leakage_and_different_prefix():
     shared['views'].append('train')
     with pytest.raises(ValueError):
         check_plans(p)
+
+
+def test_packet_roundoff_is_removed_before_replay(tmp_path):
+    from dataclasses import replace
+    from gaussian_jscc.jacobian_axis_probe import pin_packet, replay_packet
+    from gaussian_jscc.online_geometry import ReceptionResult
+    from gaussian_jscc.direction_distill_replay import packet_digest
+    old = ReceptionResult(torch.full((17, 3), .5), torch.ones(6), torch.ones(1, 3),
+                          .1, .1, {}, None, None, None)
+    sample = torch.randn(17, 96)
+    eps = torch.randn_like(sample)
+    path = tmp_path/'rx.pt'
+    checksum = pin_packet(path, old)
+    new = replace(old, unit=old.unit+2.**-24)
+    assert packet_digest(sample, eps, old) != packet_digest(sample, eps, new)
+    fixed = replay_packet(path, new, checksum)
+    assert packet_digest(sample, eps, old) == packet_digest(sample, eps, fixed)
+    with pytest.raises(AssertionError):
+        replay_packet(path, replace(old, unit=old.unit+.0001), checksum)
+    with pytest.raises(ValueError):
+        replay_packet(path, old, 'bad')
