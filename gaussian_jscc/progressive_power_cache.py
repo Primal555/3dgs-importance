@@ -52,6 +52,8 @@ def arguments():
     parser.add_argument('--chunk', type=int, required=True)
     parser.add_argument('--coordinated', action='store_true')
     parser.add_argument('--partial-normalization', action='store_true')
+    parser.add_argument('--anchored', action='store_true',
+                        help='保存冻结前档的逐点波形和实际坐标收包，用于公共方向起点的配对渲染')
     parser.add_argument('--profile-chunks', action='store_true',
                         help='以指定分片为起点，分别测量解码和求导吞吐')
     return parser
@@ -109,6 +111,8 @@ def frozen_prefix(out, hashes, through, device, *, coordinated=False, partial=No
 
 def freeze(args, training):
     partial = getattr(args, 'partial_normalization', False)
+    if getattr(args, 'anchored', False) and not (partial and args.coordinated):
+        raise ValueError('公共方向起点实验使用协调增强层和半归一化')
     weighting = check_weighting(args.stage, args.coordinated, partial)
     if args.chunk < 1 or (training and args.scene not in TRAIN):
         raise ValueError('批量无效或试图使用留出场景训练')
@@ -140,6 +144,8 @@ def freeze(args, training):
                 split=split, views=list(specs[0].views), draws=[v.draw for v in specs], batch=96,
                 layout=args.layout, cost='按实际 JSCC 复信道使用次数，已知正档顺序和块长，保护参数零旁传')
     plan.update(weighting)
+    if getattr(args, 'anchored', False):
+        plan['anchored'] = True
     return geo, attr, scene, config, specs, bank, plan
 
 
@@ -298,6 +304,18 @@ def existing_q2(folder, plan, code, live):
     return state, entry['stats']
 
 
+def replay_fields(tx, rx, sent):
+    """发送张量保留已经保护的前档与本段原码字。坐标和块增益只缓存实际接收结果。"""
+    raw = tx.clean
+    fields = dict(sent=sent, tiers=raw.tiers, counts=torch.as_tensor(raw.counts),
+                  unit=rx.unit, gains=rx.gains, frame=rx.frame, power=torch.as_tensor(rx.power))
+    if (sent.shape != raw.received.shape or sent.size(0) != len(raw.tiers)
+            or sum(raw.counts) != len(raw.tiers) or len(rx.unit) != len(raw.tiers)
+            or len(rx.gains) != len(raw.counts)):
+        raise ValueError('配对渲染的波形、坐标或块增益行数不一致')
+    return {key: v.detach().cpu().contiguous() for key, v in fields.items()}
+
+
 @torch.no_grad()
 def prepare(args):
     if args.reuse_q2 and args.partial_normalization:
@@ -334,6 +352,8 @@ def prepare(args):
         raw = tx.clean
         sent = transform(raw.received, raw.tiers, raw.counts, bank, None, args.chunk)
         payload['wire_mean'] = prefix_cue(sent, segment, args.stage, live).cpu()
+        if plan.get('anchored'):
+            payload['replay'] = replay_fields(tx, rx, sent)
         del payload['prefix']  # 训练缓存不保留前档误差。
     write(folder/'plan.json', plan)
     save(path, dict(plan=plan, **payload))
