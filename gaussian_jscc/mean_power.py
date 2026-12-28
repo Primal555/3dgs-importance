@@ -17,7 +17,7 @@ GAIN_METRICS = ('tx_ratio', 'tx_ratio_std', 'rx_ratio_mae', 'scale_relative_rmse
 JOINT_METRICS = ('joint_error_ratio', 'within_group_cross_ratio')
 
 
-def gain_map(x, mean, count, live, common, frame, ratio, variance):
+def gain_map(x, mean, count, live, common, frame, ratio, variance, *, detail_rank=None):
     """每个实际组用同一倍率放大差异的选中分量。补齐行没有能量，也没有噪声自由度。"""
     mask = live.unflatten(1, x.shape[1:3]).unsqueeze(-1)
     high_mean = (mean @ common) @ common.T
@@ -37,10 +37,14 @@ def gain_map(x, mean, count, live, common, frame, ratio, variance):
         active = (count > 0).to(x.dtype)
         width, rank = common.shape
         m = mean_mass-variance*rank*active
-        d = diff_mass-variance*rank*(count-active)
+        # 分带检查可以只启用部分差异方向。公共均值的受保护维数保持不变。
+        detail = rank if detail_rank is None else detail_rank
+        d = diff_mass-variance*detail*(count-active)
         high = (m+d).sum(1, keepdim=True).clamp_min(0.)
-        low = (total-(mean_mass+diff_mass).sum(1, keepdim=True)
-               -variance*(width-rank)*count.sum(1, keepdim=True)).clamp_min(0.)
+        low_bias = variance*(width-rank)*count.sum(1, keepdim=True)
+        if detail_rank is not None:
+            low_bias = low_bias+variance*((rank-detail_rank)*(count-active)).sum(1, keepdim=True)
+        low = (total-(mean_mass+diff_mass).sum(1, keepdim=True)-low_bias).clamp_min(0.)
         inverse_high = (m/RATIO**2+d/ratio.square()).sum(1, keepdim=True)
         # 低能量尾块可能扣噪过量。逆变换后能量必在本块最强和最弱倍率对应的界内。
         active_ratio = torch.where(count > 1, ratio, RATIO)
