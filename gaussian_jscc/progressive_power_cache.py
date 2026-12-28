@@ -31,6 +31,7 @@ from .progressive_power import (
     prefix_cue, section, transform)
 from .spatial_protection import calibration
 from .stable_raster import stable_rasterization
+from .efficient_direction import EfficientDirection, VERSION as EFFICIENCY
 from .value_experiment import codec, save
 
 
@@ -108,7 +109,12 @@ def frozen_prefix(out, hashes, through, device, *, coordinated=False, partial=No
         if (p['version'] != (COORDINATED if new else VERSION) or p['stage'] != stage or p['base'] != hashes[:stage]
                 or p['prefix'] != ids or ck['step'] != p['steps']):
             raise ValueError('保护前缀与当前 G2 底座或训练阶段不一致')
+        if p.get('efficiency') and (p['efficiency'] != EFFICIENCY or p.get('anchored')
+                                    or (stage > 1 and not new)):
+            raise ValueError('保护效率目标与增强层结构不符')
         layer = (AnchoredDirection(stage) if anchored else CoordinatedDirection(stage)) if new else network(stage)
+        if new and p.get('efficiency'):
+            layer = EfficientDirection(stage)
         layer.load_state_dict(ck['model'])
         bank.append(layer.to(device).eval().requires_grad_(False))
         ids.append(digest(path))

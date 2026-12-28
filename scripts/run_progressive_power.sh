@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 在实验目录提供 env.sh（exp、proj、top、PYTHON_BIN）、scenes.json 和 base 下的 G2 权重与校验值。
 # bash scripts/run_progressive_power.sh "$exp" 0 1
+# bash scripts/run_progressive_power.sh "$exp" --efficiency 0
 # bash scripts/run_progressive_power.sh "$exp" --coordinated "$previous" 0 1
 # bash scripts/run_progressive_power.sh "$exp" --coordinated "$previous" --partial-normalization 0 1
 # bash scripts/run_progressive_power.sh "$exp" --coordinated "$previous" --partial-normalization --anchored 0 1
@@ -9,7 +10,11 @@ root=$(realpath "${1:?需要实验目录}")
 shift
 stages=(1 2 3)
 opts=()
-if [[ ${1:-} == --coordinated ]]; then
+efficiency=0
+if [[ ${1:-} == --efficiency ]]; then
+    efficiency=1
+    shift
+elif [[ ${1:-} == --coordinated ]]; then
     previous=$(realpath "${2:?需要原 G2 保护组目录}")
     shift 2
     [[ ! "$root" -ef "$previous" ]] || { echo '需要独立的实验目录' >&2; exit 1; }
@@ -49,6 +54,10 @@ stamp() { printf '%s %s\n' "$(date +%F_%T)" "$*"; }
 task() {
     local gpu=$1 kind=$2 stage=$3 scene=$4 layout=$5 chunk=$6
     local -a flags=("${opts[@]}")
+    if (( efficiency )); then
+        if (( stage > 1 )); then flags+=(--coordinated --partial-normalization); fi
+        if [[ $kind == train ]]; then flags+=(--efficiency); fi
+    fi
     if [[ $stage == 2 && $kind == cache && ${#opts[@]} -eq 1 ]]; then
         flags+=(--reuse-q2 "$previous")
     fi

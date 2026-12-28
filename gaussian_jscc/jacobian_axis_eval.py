@@ -24,8 +24,14 @@ from .spatial_protection import render_errors
 from .stable_raster import stable_rasterization
 
 
-def designs(stage):
+def designs(stage, *, capacity=False):
     """以逐段自身选向为中心，单次只替换一段。所有组合沿用同一组倍率。"""
+    if capacity:
+        if stage not in (2, 3):
+            raise ValueError('选向范围检查仅针对增强层')
+        return dict(protected=None, matched=['network']*stage,
+                    **{label: ['network']+[label]*(stage-1)
+                       for label in ('cap30', 'cap60', 'cap90', 'energy')})
     own = [f'q{k}' for k in range(1, stage+1)]
     modes = dict(protected=None, matched=['network']*stage, own=own)
     if stage > 1:
@@ -123,7 +129,7 @@ def report(rows, stage):
 
 
 @torch.no_grad()
-def evaluate(args):
+def evaluate(args, *, capacity=False):
     folder = args.results/'eval'/args.scene/f'q{args.stage}'
     folder.mkdir(exist_ok=True, parents=True)
     start = time.monotonic()
@@ -144,7 +150,12 @@ def evaluate(args):
     plan['coordinate_replay_max'] = float((rx.unit-current_unit).abs().amax())
     del current_unit
     path = folder/'second.pt'
-    if (folder/'progress.json').exists():
+    if capacity:
+        history = args.results/'source'/'eval'/args.scene/f'q{args.stage}'
+        prev = read(history/'complete.json')
+        plan['second_file'] = prev['plan']['second_file']
+        second = replay_packet(history/'second.pt', second, plan['second_file'])
+    elif (folder/'progress.json').exists():
         plan['second_file'] = read(folder/'progress.json')['plan']['second_file']
         second = replay_packet(path, second, plan['second_file'])
     else:
@@ -153,7 +164,7 @@ def evaluate(args):
     packets = [packet_digest(z, eps, rx) for eps in noise]
     if packets[:2] != prior['test_packets'] or fingerprint(tx.ids) != prior['ids']:
         raise ValueError('实际噪声、坐标收包或高斯顺序发生变化')
-    modes = designs(args.stage)
+    modes = designs(args.stage, capacity=capacity)
     plan.update(check=VERSION, fitted=checksum, packet_digests=packets,
                 second_geometry_draw=seed, second_attribute_draw=plan['draws'][0],
                 second_digest=packet_digest(z, noise[0], second), choices=modes,
@@ -205,6 +216,14 @@ def evaluate(args):
         return torch.cat(parts)
 
     rows = {}
+    if capacity:
+        plan['capacity'] = 'q1 保持原网络。只改变增强段的方向，接收端已知收发方向和倍率。'
+        if (read(args.results/'fit'/args.scene/'complete.json')['source'] != prev['plan']['fitted']
+                or any(prev['plan'][k] != plan[k] for k in ('check', 'packet_digests', 'second_digest',
+                                                            'base', 'prefix', 'views', 'uses', 'tier_hash'))
+                or any(prev['plan']['choices'][k] != modes[k] for k in ('protected', 'matched'))):
+            raise ValueError('容量检查的参照与当前回放不匹配')
+        rows = {name: prev['results'][name] for name in ('protected', 'matched')}
     if (folder/'progress.json').is_file():
         last = read(folder/'progress.json')
         if any(last['plan'][k] != plan[k] for k in ('check', 'fitted', 'choices', 'packet_digests', 'second_digest')):
@@ -255,4 +274,5 @@ def evaluate(args):
 
 if __name__ == '__main__':
     with stable_rasterization(512*2**20):
-        evaluate(options())
+        args = options(allow_capacity=True)
+        evaluate(args, capacity=args.capacity)

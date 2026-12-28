@@ -18,17 +18,24 @@ ANCHORED_METRICS = METRICS[:7]+('scale_squared', 'scale_rmse', 'tx_direction_rms
 class PackedSamples:
     """只为实际发送行存储 64 份响应。补齐行读取同一份零响应，保持原块的分组。"""
 
-    def __init__(self, state, batch, device):
+    def __init__(self, state, batch, device, *, foundation=False, reserve=1536*2**20):
         self.batch = batch
         self.response_chunk = None
         self.label = 'response'
-        self.code, self.live, self.mean = (state[k].to(device) for k in ('code', 'live', 'wire_mean'))
+        self.code, self.live = (state[k].to(device) for k in ('code', 'live'))
         f = state['factors']
         self.scale = state['scale']
         n, b, d = self.code.shape
-        if (n < batch or b != BLOCK or d not in (32, 48) or self.live.shape != (n, b)
-                or f.shape != (n, b, 64, d) or f.dtype != torch.float16 or 'prefix' in state
-                or self.mean.shape != (n, b//LOCAL, 16 if d == 32 else 48)
+        if foundation:
+            if (d != 16 or state['prefix'].shape != (n, b//LOCAL, 64) or state['prefix'].count_nonzero()
+                    or 'wire_mean' in state or 'wire' in state):
+                raise ValueError('基础段不能有前档信息')
+            self.mean = self.code.new_empty(n, b//LOCAL, 0)
+        else:
+            self.mean = state['wire_mean'].to(device)
+        if (n < batch or b != BLOCK or (not foundation and d not in (32, 48)) or self.live.shape != (n, b)
+                or f.shape != (n, b, 64, d) or f.dtype != torch.float16 or (not foundation and 'prefix' in state)
+                or self.mean.shape != (n, b//LOCAL, {16: 0, 32: 16, 48: 48}[d])
                 or not torch.isfinite(self.mean).all() or not 0 < self.scale < float('inf')):
             raise ValueError('新增段缓存的前档、布局或响应维度无效')
         if 'wire' in state:
@@ -42,7 +49,7 @@ class PackedSamples:
         if self.code.is_cuda:
             free = torch.cuda.mem_get_info(target)[0]
             # 保留一批反向图和逐块展开的 float32 探针工作区，超出显存的场景留在主机。
-            if free < size + 1536*2**20:
+            if free < size + reserve:
                 target = torch.device('cpu')
         self.rows = (live.flatten().cumsum(0).view_as(live)*live).to(target)
         self.factors = torch.empty(total+1, 64, d, dtype=f.dtype, device=target)
@@ -53,11 +60,13 @@ class PackedSamples:
             self.factors[cursor:cursor+len(batch_f)].copy_(batch_f)
             cursor += len(batch_f)
 
-    def draw(self, cpu_rng):
+    def draw(self, cpu_rng, *, indices=False):
         ids = torch.randperm(len(self.code), generator=cpu_rng)[:self.batch]
         here = ids.to(self.code.device)
         x, live, cue = (a.index_select(0, here) for a in (self.code, self.live, self.mean))
         rows = self.rows.index_select(0, here if self.factors.is_cuda else ids)
+        if indices:
+            return x, live, cue, rows, here
         return x, live, cue, rows
 
     @torch.no_grad()

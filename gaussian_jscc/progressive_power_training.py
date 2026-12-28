@@ -7,12 +7,13 @@ import time
 
 import torch
 
-from . import coordinated_objective
+from . import coordinated_objective, efficiency_objective
 from .anchored_direction import AnchoredDirection, projection_cost
 from .block_direction import Segment
 from .coordinated_direction import (CONSISTENCY, FIXED, MAX_SINE, VERSION as COORDINATED,
                                     CoordinatedDirection)
 from .independent_direction import LOCAL
+from .efficient_direction import EfficientDirection, MAX_ANGLE, VERSION as EFFICIENCY
 from .mean_power import training_ratio
 from .online_geometry_training import digest, load, read, write
 from .paired_receiver import SIGMA, SNR
@@ -105,7 +106,7 @@ class Samples:
 
 
 def start_plan(stage, hashes, prefix, records, steps, batch, seed, lr, *, coordinated=False, partial=False,
-               anchored=False):
+               anchored=False, efficiency=False):
     if steps < CYCLE or steps % CYCLE or batch < 1 or not 0 < lr < float('inf'):
         raise ValueError('训练步数需覆盖完整的场景和混档周期，批量与学习率必须为正')
     width = ENDS[stage]-ENDS[stage-1]
@@ -125,6 +126,16 @@ def start_plan(stage, hashes, prefix, records, steps, batch, seed, lr, *, coordi
                     calibration='逐步对局部方向参数校准梯度范数', observations=2,
                     context='按本段实际行序分组，发送端取已发前档均值，接收端取独立带噪前档均值')
     plan.update(check_weighting(stage, coordinated, partial))
+    if efficiency:
+        if anchored or coordinated != (stage > 1) or partial != (stage > 1):
+            raise ValueError('效率组从基础段开始，增强段采用固定倍率和半归一化')
+        plan.update(efficiency=EFFICIENCY,
+                    target='0.5 × 实际带噪误差 + 0.5 ×（收发完全匹配的能量风险 + 带噪逆变换对干净波形的损伤）',
+                    scale_for_damage='沿用带噪接收的方向、倍率和整块尺度')
+        if coordinated:
+            plan.pop('max_sine')
+            plan.update(max_principal_angle=MAX_ANGLE, consistency_formula='subspace_residual_v1',
+                        directions='每组在本段完整正交补空间联合选向')
     if anchored:
         if not (coordinated and partial):
             raise ValueError('固定公共方向需要半归一化的增强层')
@@ -160,16 +171,19 @@ def train_response(args):
     coordinated = getattr(args, 'coordinated', False)
     partial = getattr(args, 'partial_normalization', False)
     anchored = getattr(args, 'anchored', False)
+    efficiency = getattr(args, 'efficiency', False)
     metrics = coordinated_objective.METRICS if coordinated else METRICS
     if anchored:
         metrics = coordinated_objective.ANCHORED_METRICS
+    if efficiency:
+        metrics = efficiency_objective.METRICS
     _, hashes = base_state(args.base, stage)
     _, prefix = frozen_prefix(out, hashes, stage-1, 'cpu', coordinated=coordinated, partial=partial,
                               anchored=anchored)
     inputs, records = inventory(out, stage, hashes, prefix, version=COORDINATED if coordinated else VERSION,
                                 partial=partial, anchored=anchored)
     plan = start_plan(stage, hashes, prefix, records, args.steps, args.batch, args.seed, args.lr,
-                      coordinated=coordinated, partial=partial, anchored=anchored)
+                      coordinated=coordinated, partial=partial, anchored=anchored, efficiency=efficiency)
     folder = out/f'q{stage}'/'train'
     folder.mkdir(parents=True, exist_ok=True)
     if (folder/'plan.json').exists() and read(folder/'plan.json') != plan:
@@ -182,25 +196,35 @@ def train_response(args):
     build = CoordinatedDirection if coordinated else network
     if anchored:
         build = AnchoredDirection
+    if efficiency and coordinated:
+        build = EfficientDirection
     model = build(stage, common_basis(inputs, stage)).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=.001, fused=device.type == 'cuda')
     cpu_rng = torch.Generator().manual_seed(80600000+args.seed+stage)
     noise_rng = torch.Generator(device=device).manual_seed(81920000+args.seed+stage)
     start = restore(folder, plan, model, opt, cpu_rng, noise_rng)
     storage = coordinated_objective.PackedSamples if coordinated else Samples
-    sources = {key: storage(v, args.batch, device) for key, v in inputs.items()}
+    if efficiency:
+        common = model.basis[:, :model.rank]
+        sources = {key: efficiency_objective.EfficiencySamples(v, args.batch, device, common)
+                   for key, v in inputs.items()}
+    else:
+        sources = {key: storage(v, args.batch, device) for key, v in inputs.items()}
     del inputs
     for key, sample in sources.items():
-        if coordinated:
+        if coordinated or efficiency:
             sample.label = f'q{stage} {key[0]}/{key[1]} response'
-        print(key, sample.factors.device, tuple(sample.factors.shape), flush=True)
+        detail = ('Gram chunk', sample.gram_chunk) if efficiency else ()
+        print(key, sample.factors.device, tuple(sample.factors.shape), *detail, flush=True)
     # 每条记录按场景和布局拆分，续训只读最新检查点之前的完整记录。
     t0 = time.monotonic()
     report = []
     for i in range(start, args.steps):
         key = schedule(i)
         opt.zero_grad(set_to_none=True)
-        if coordinated:
+        if efficiency:
+            report.append(efficiency_objective.step_gradients(model, sources[key], cpu_rng, noise_rng))
+        elif coordinated:
             report.append(coordinated_objective.step_gradients(model, sources[key], cpu_rng, noise_rng))
         else:
             x, live, factors, offset = sources[key].draw(cpu_rng)
@@ -226,7 +250,7 @@ def train_response(args):
                        peak_mib=torch.cuda.max_memory_allocated()//2**20 if device.type == 'cuda' else 0,
                        max_grad=float(a[:, -1].max()), by_scene_layout=by_key,
                        **dict(zip(metrics, a.mean(0).tolist(), strict=True)))
-            if coordinated:
+            if coordinated or efficiency:
                 row['response_chunks'] = {'/'.join(key): src.response_chunk for key, src in sources.items()}
             if anchored:
                 # 使用独立、固定的诊断样本，不消耗训练的随机数。六种布局逐次轮换。
@@ -274,6 +298,7 @@ if __name__ == '__main__':
     parser.add_argument('--coordinated', action='store_true')
     parser.add_argument('--partial-normalization', action='store_true')
     parser.add_argument('--anchored', action='store_true')
+    parser.add_argument('--efficiency', action='store_true')
     parser.add_argument('--manifest', type=Path)
     parser.add_argument('--root', type=Path)
     train(parser.parse_args())

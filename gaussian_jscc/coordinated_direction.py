@@ -66,7 +66,7 @@ class CoordinatedDirection(nn.Module):
         rotation = torch.linalg.solve_ex(self.eye-k, self.eye+k).result
         return self.basis @ rotation
 
-    def choose(self, prefix, mean, count, variance):
+    def evidence(self, prefix, mean, count, variance):
         if prefix.shape != (*mean.shape[:-1], self.prefix_width):
             raise ValueError('前档组均值与当前档不匹配')
         # 撤销均值的公共投影。只在本段需要消去尚未确定的整块倍率。
@@ -81,7 +81,10 @@ class CoordinatedDirection(nn.Module):
         # 先平均再做非线性映射，避免把一整块内的噪声强度作为分辨收发端的特征。
         x = torch.cat((prefix, cue/rms), -1).masked_fill(count == 0, 0.)
         block = (x*count).sum(1, keepdim=True)/size
-        raw = self.local(torch.cat((x, block.expand_as(x)), -1).asinh()).unflatten(-1, (self.rank, 3))
+        return torch.cat((x, block.expand_as(x)), -1).asinh()
+
+    def choose(self, prefix, mean, count, variance):
+        raw = self.local(self.evidence(prefix, mean, count, variance)).unflatten(-1, (self.rank, 3))
         tail = MAX_SINE*raw*torch.rsqrt(1+raw.square().sum(-1, keepdim=True))
         first = (1-tail.square().sum(-1, keepdim=True)).sqrt()
         return torch.cat((first, tail), -1)

@@ -21,8 +21,10 @@ from .stable_raster import stable_rasterization
 from .value_experiment import save
 
 
-def options():
+def options(*, allow_capacity=False):
     parser = arguments()
+    if allow_capacity:
+        parser.add_argument('--capacity', action='store_true', help='仅改变增强段的选向约束')
     parser.add_argument('--layout', choices=('uniform', 'mixed', 'b80'), required=True)
     parser.add_argument('--results', type=Path, required=True)
     args = parser.parse_args()

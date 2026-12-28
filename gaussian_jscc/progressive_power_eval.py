@@ -58,11 +58,17 @@ def direction_summary(frames):
     tx, *rx = frames
     if not len(tx):
         return dict(groups=0)
+    full = tx.size(-2) == 4*tx.size(-1)
+    rank = tx.size(-1) if full else tx.size(1)
 
     def mean_map(x):
+        if full:
+            return torch.einsum('nir,njr->ij', x, x)/len(x)
         return torch.einsum('nri,nrj->rij', x, x)/len(x)
 
     def overlaps(pairs):
+        if full:
+            return float(torch.stack([(a.mT @ b).square().sum((-1, -2)).mean()/rank for a, b in pairs]).mean())
         return float(torch.stack([similarity(a, b).mean() for a, b in pairs]).mean())
 
     aligned = overlaps((tx, r) for r in rx)
@@ -70,7 +76,7 @@ def direction_summary(frames):
     result = dict(groups=len(tx), direction_overlap=aligned, receiver_repeat=repeat)
     if len(tx) > 1:
         product = mean_map(tx)*torch.stack([mean_map(r) for r in rx]).mean(0)
-        unmatched = (float(product.sum()/tx.size(1))*len(tx)-aligned)/(len(tx)-1)
+        unmatched = (float(product.sum()/rank)*len(tx)-aligned)/(len(tx)-1)
         result.update(cross_group=unmatched, paired_advantage=aligned-unmatched)
     return result
 

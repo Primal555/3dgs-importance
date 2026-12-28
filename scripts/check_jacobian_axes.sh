@@ -7,7 +7,7 @@ dir=$(realpath "${1:?结果目录}")
 gpu=${2:?显卡号}
 mode=${3:?检查阶段}
 scene=${4:?场景}
-[[ "$gpu" =~ ^[0-9]+$ && "$scene" =~ ^(truck|playroom|bonsai)$ && "$mode" =~ ^(probe|fit|eval)$ ]] || exit 2
+[[ "$gpu" =~ ^[0-9]+$ && "$scene" =~ ^(truck|playroom|bonsai)$ && "$mode" =~ ^(probe|fit|eval|capacity)$ ]] || exit 2
 source "$dir/env.sh"
 cd "$code"
 export PYTHONPATH="$code:${PYTHONPATH:-}" CUDA_VISIBLE_DEVICES="$gpu"
@@ -18,9 +18,17 @@ flock -n 9 || exit 3
 if [[ $mode == fit ]]; then
     exec "$PYTHON_BIN" -u -m gaussian_jscc.jacobian_axis_fit "$dir" "$scene"
 fi
+flags=()
+stages=(3 2 1)
+if [[ $mode == capacity ]]; then
+    [[ -s "$dir/source/eval/$scene/q3/complete.json" && -s "$dir/fit/$scene/complete.json" ]] || exit 2
+    flags=(--capacity)
+    stages=(3 2)
+    mode=eval
+fi
 nvidia-smi --id="$gpu" --query-gpu=index,name,memory.free,utilization.gpu --format=csv
 free -h
-for stage in 3 2 1; do
+for stage in "${stages[@]}"; do
     marker=$dir/$mode/$scene/q$stage/complete.json
     if [[ -s "$marker" ]]; then
         if [[ "$mode" != probe ]] || grep -q '"packet_file"' "$marker"; then
@@ -32,7 +40,7 @@ for stage in 3 2 1; do
         log=$dir/logs/${mode}_${scene}_q${stage}_$(date +%Y%m%d_%H%M%S).log
         echo "$(date -Is) $mode $scene q$stage $log"
         if "$PYTHON_BIN" -u -m "gaussian_jscc.jacobian_axis_$mode" \
-           --scene "$scene" --stage "$stage" --layout uniform --chunk "$size" \
+           --scene "$scene" --stage "$stage" --layout uniform --chunk "$size" "${flags[@]}" \
            --root "$proj" --manifest "$dir/scenes.json" --results "$dir" \
            --out "$dir/partial" --base "$dir/partial/base" \
            --initial "$top/online_geometry_start_20261213/online_initial.pt" \
