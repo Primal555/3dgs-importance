@@ -50,8 +50,7 @@ def energy_error(before, after):
     return ((a-b).abs()/a.clamp_min(1.e-24)).max()
 
 
-@torch.no_grad()
-def transform(values, tiers, counts, models, variance, chunk, *, fixed=None, directions=None):
+def differentiable_transform(values, tiers, counts, models, variance, chunk, *, fixed=None, directions=None):
     """发送取 variance=None，接收只用本次观测和本地噪声估计。不传递发送端的估幅、倍率或方向。"""
     if (chunk < 1 or len(models) > len(STAGES) or values.ndim != 2 or len(values) != len(tiers)
             or values.size(1) < ENDS[len(models)] or (variance is not None and variance < 0)):
@@ -71,8 +70,7 @@ def transform(values, tiers, counts, models, variance, chunk, *, fixed=None, dir
             base = model.shared()
         output = torch.empty_like(x)
         drift = []
-        for i, (raw, valid, dest) in enumerate(zip(x.split(chunk), live.split(chunk), output.split(chunk),
-                                                   strict=True)):
+        for i, (raw, valid) in enumerate(zip(x.split(chunk), live.split(chunk), strict=True)):
             if coordinated:
                 z, axes = model.transfer(raw, valid, cue[i*chunk:(i+1)*chunk], variance, base=base)
                 if directions is not None and stage == len(models):
@@ -80,7 +78,7 @@ def transform(values, tiers, counts, models, variance, chunk, *, fixed=None, dir
                     directions.append(axes[mask].cpu())
             else:
                 z, _, _, _ = model.transfer(raw, valid, variance, fixed=fixed)
-            dest.copy_(z)
+            output[i*chunk:(i+1)*chunk] = z
             if variance is None:
                 drift.append(energy_error(raw, z))
         if drift and not torch.stack(drift).amax() < 3.e-6:
@@ -89,6 +87,10 @@ def transform(values, tiers, counts, models, variance, chunk, *, fixed=None, dir
     if not result.isfinite().all():
         raise FloatingPointError('非有限值出现在保护后的属性码流')
     return result
+
+
+# 训练缓存和常规评估保持原有的无梯度路径。跨档检查复用同一实现反传至 q1。
+transform = torch.no_grad()(differentiable_transform)
 
 
 def normalized_response(current, prefix, trace):
