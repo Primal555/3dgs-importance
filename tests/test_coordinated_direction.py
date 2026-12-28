@@ -162,7 +162,33 @@ def test_packed_objective_and_per_update_calibration(k):
         opt.step()
 
 
-def test_enhancement_training_and_replay_compatibility(tmp_path, monkeypatch):
+@pytest.mark.parametrize('width', [32, 48])
+def test_partial_normalization_uses_full_trace_and_keeps_basis(width):
+    from gaussian_jscc.progressive_power_cache import compile_response
+    torch.manual_seed(701)
+    live = torch.arange(256)[None] < torch.tensor([3, 5])[:, None]
+    code = torch.randn(2, 256, width)*live[..., None]
+    current = torch.randn(8, 64, width)
+    current[0].zero_()
+    current[1] *= 1.e-23
+    current[2] *= 12.
+    prefix = torch.zeros(8, 64)
+    trace = current.double().square().sum((1, 2))
+    trace[3] *= 100  # 前档贡献也必须计入分母
+    baseline, _ = compile_response(code, live, current, prefix, trace, need_basis=True)
+    partial, stats = compile_response(code, live, current, prefix, trace, need_basis=True, partial=True)
+    assert stats['point_alpha'] == .5 and stats['responsive'] == 7
+    torch.testing.assert_close(partial['projector'], baseline['projector'], rtol=0., atol=0.)
+    expected = current.double()*torch.where(trace > 0, trace.pow(-.25), 0.)[:, None, None]
+    expected *= (2/expected.square().sum()).sqrt()
+    actual = partial['factors'][live].double()*partial['scale']
+    assert not actual[0].any() and not partial['factors'][~live].any()
+    assert float((actual-expected).norm()/expected.norm()) < .001
+    assert float(actual.square().sum()) == pytest.approx(2, abs=1.e-6)
+
+
+@pytest.mark.parametrize('partial', [False, True])
+def test_enhancement_training_and_replay_compatibility(tmp_path, monkeypatch, partial):
     import json
     from types import SimpleNamespace
     from gaussian_jscc import progressive_power_training as training
@@ -188,6 +214,8 @@ def test_enhancement_training_and_replay_compatibility(tmp_path, monkeypatch):
                 p = dict(version=VERSION, stage=level, scene=name, base=hashes[:level], prefix=prefix,
                          layout=layout, snr_db=10., split='validation', views=['a'], training_views=['b'],
                          draws=[1], training_draws=[2, 3, 4, 5, 6, 7, 8, 9], probes=8)
+                if partial:
+                    p['point_alpha'] = .5
                 live = torch.arange(256)[None] < torch.tensor([23, 17])[:, None]
                 path = folder/'response.pt'
                 torch.save(dict(plan=p, code=torch.randn(2, 256, d)*live[..., None], live=live,
@@ -196,7 +224,9 @@ def test_enhancement_training_and_replay_compatibility(tmp_path, monkeypatch):
                                 projector=torch.diag(torch.arange(d).float())), path)
                 write(folder/'ready.json', dict(plan=p, sha256=digest(path)))
         args = SimpleNamespace(out=tmp_path, base=tmp_path, stage=level, steps=15, batch=1,
-                               device='cpu', lr=.0008, seed=42, coordinated=True)
+                               device='cpu', lr=.0008, seed=42, coordinated=True, partial_normalization=partial)
+        with pytest.raises(ValueError):
+            training.inventory(tmp_path, level, hashes[:level], prefix, version=VERSION, partial=not partial)
         training.train(args)
         folder = tmp_path/f'q{level}'/'train'
         row = json.loads((folder/'metrics_from_000000.jsonl').read_text())
@@ -205,6 +235,9 @@ def test_enhancement_training_and_replay_compatibility(tmp_path, monkeypatch):
         assert 'prefix_cross' not in row
         path = folder/'final.pt'
         target = load(path)
+        assert target['plan'].get('point_alpha', 1.) == (.5 if partial else 1.)
+        with pytest.raises(ValueError):
+            frozen_prefix(tmp_path, hashes, level, 'cpu', coordinated=True, partial=not partial)
         assert target['training_ratio'] == 1.45 and 'gain.weight' not in target['model']
         path.unlink()
         training.train(args)

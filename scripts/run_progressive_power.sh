@@ -2,6 +2,7 @@
 # 在实验目录提供 env.sh（exp、proj、top、PYTHON_BIN）、scenes.json 和 base 下的 G2 权重与校验值。
 # bash scripts/run_progressive_power.sh "$exp" 0 1
 # bash scripts/run_progressive_power.sh "$exp" --coordinated "$previous" 0 1
+# bash scripts/run_progressive_power.sh "$exp" --coordinated "$previous" --partial-normalization 0 1
 set -euo pipefail
 root=$(realpath "${1:?需要实验目录}")
 shift
@@ -13,6 +14,10 @@ if [[ ${1:-} == --coordinated ]]; then
     [[ ! "$root" -ef "$previous" ]] || { echo '需要独立的实验目录' >&2; exit 1; }
     stages=(2 3)
     opts=(--coordinated)
+    if [[ ${1:-} == --partial-normalization ]]; then
+        opts+=(--partial-normalization)
+        shift
+    fi
 fi
 (( $# > 0 )) || { echo '需要指定可用卡号' >&2; exit 1; }
 gpus=("$@")
@@ -39,7 +44,7 @@ stamp() { printf '%s %s\n' "$(date +%F_%T)" "$*"; }
 task() {
     local gpu=$1 kind=$2 stage=$3 scene=$4 layout=$5 chunk=$6
     local -a flags=("${opts[@]}")
-    if [[ $stage == 2 && $kind == cache && ${#opts[@]} -gt 0 ]]; then
+    if [[ $stage == 2 && $kind == cache && ${#opts[@]} -eq 1 ]]; then
         flags+=(--reuse-q2 "$previous")
     fi
     export CUDA_VISIBLE_DEVICES="$gpu"

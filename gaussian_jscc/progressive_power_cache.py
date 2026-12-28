@@ -32,6 +32,15 @@ from .stable_raster import stable_rasterization
 from .value_experiment import codec, save
 
 
+PARTIAL_ALPHA = .5
+
+
+def check_weighting(stage, coordinated, partial):
+    if partial and (not coordinated or stage not in (2, 3)):
+        raise ValueError('部分归一化只用于固定倍率的 q2、q3 协调增强层')
+    return {'point_alpha': PARTIAL_ALPHA} if partial else {}
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     base_args(parser)
@@ -41,6 +50,7 @@ def arguments():
     parser.add_argument('--scene', choices=(*TRAIN, HOLDOUT), required=True)
     parser.add_argument('--chunk', type=int, required=True)
     parser.add_argument('--coordinated', action='store_true')
+    parser.add_argument('--partial-normalization', action='store_true')
     return parser
 
 
@@ -71,13 +81,19 @@ def base_state(folder, stage):
     return state, hashes
 
 
-def frozen_prefix(out, hashes, through, device, *, coordinated=False):
+def frozen_prefix(out, hashes, through, device, *, coordinated=False, partial=None):
     bank, ids = [], []
     for stage in range(1, through+1):
         path = out/f'q{stage}'/'train'/'final.pt'
         ck = load(path)
         p = ck['plan']
         new = coordinated and stage > 1
+        if new:
+            if partial is None:
+                partial = 'point_alpha' in p
+            expected = check_weighting(stage, coordinated, partial)
+            if p.get('point_alpha', 1.) != expected.get('point_alpha', 1.):
+                raise ValueError('前档归一化指数与当前增强层不一致')
         if (p['version'] != (COORDINATED if new else VERSION) or p['stage'] != stage or p['base'] != hashes[:stage]
                 or p['prefix'] != ids or ck['step'] != p['steps']):
             raise ValueError('保护前缀与当前 G2 底座或训练阶段不一致')
@@ -89,6 +105,8 @@ def frozen_prefix(out, hashes, through, device, *, coordinated=False):
 
 
 def freeze(args, training):
+    partial = getattr(args, 'partial_normalization', False)
+    weighting = check_weighting(args.stage, args.coordinated, partial)
     if args.chunk < 1 or (training and args.scene not in TRAIN):
         raise ValueError('批量无效或试图使用留出场景训练')
     torch.manual_seed(42)
@@ -98,7 +116,7 @@ def freeze(args, training):
     if args.coordinated and args.stage == 1:
         raise ValueError('新实验沿用已训练好的 q1')
     bank, ids = frozen_prefix(args.out, hashes, args.stage-int(training), args.device,
-                              coordinated=args.coordinated)
+                              coordinated=args.coordinated, partial=partial)
     args.phase = 'check'
     geo, _, records, config, _, identity = codec(args, SCENES[:2])
     name = args.scene
@@ -118,6 +136,7 @@ def freeze(args, training):
                 checkpoint_step=state['progress']['step'], ply=record['ply_sha256'], snr_db=SNR,
                 split=split, views=list(specs[0].views), draws=[v.draw for v in specs], batch=96,
                 layout=args.layout, cost='按实际 JSCC 复信道使用次数，已知正档顺序和块长，保护参数零旁传')
+    plan.update(weighting)
     return geo, attr, scene, config, specs, bank, plan
 
 
@@ -199,12 +218,13 @@ def training_probes(attr, tx, rx, scene, bank, segment, plan, chunk):
     return current, previous, trace
 
 @torch.no_grad()
-def compile_response(code, live, current, previous, trace, *, need_basis):
+def compile_response(code, live, current, previous, trace, *, need_basis, partial=False):
     """以当前段白噪声的预期响应为单位。只在归一化后压缩缓存，损失和前缀投影保持 float32。"""
     b, _, w = code.shape
     probes = current.size(1)
     ids = live.flatten().nonzero().flatten().cpu()
     if (len(ids) != len(current) or current.shape != (len(ids), probes, w)
+            or trace.shape != (len(ids),) or not torch.isfinite(trace).all() or (trace < 0).any()
             or not torch.isfinite(previous).all() or not torch.isfinite(code).all()):
         raise ValueError('训练响应与本段实际行数不一致')
     factors = torch.zeros(b*BLOCK, probes, w, dtype=torch.float16)
@@ -212,16 +232,27 @@ def compile_response(code, live, current, previous, trace, *, need_basis):
     projector = torch.zeros(w, w, dtype=torch.float64)
     responsive = 0
     mass, quantized, error = 0., 0., 0.
+    # f 已除以 sqrt(T)。乘 T^((1-alpha)/2) 后得到 J/T^(alpha/2)。
+    # 同一场景和布局用同一常数稳定半精度存储，末尾的 scale 会抵消此常数。
+    if partial:
+        stabilizer = trace.double().pow(1-PARTIAL_ALPHA).mean().sqrt()
+        if not stabilizer > 0:
+            raise FloatingPointError('部分归一化需要有效的渲染响应')
     for rows, j, p, t in zip(ids.split(4096), current.split(4096), previous.split(4096),
                              trace.split(4096), strict=True):
         f, prior = normalized_response(j, p, t)
+        # 仍用原先的逐点归一方向初始化公共基，避免更改特征分解和零响应点判断。
+        gram = f.double().transpose(1, 2).bmm(f.double())
+        if partial:
+            weight = (t.double().pow((1-PARTIAL_ALPHA)/2)/stabilizer).float()
+            f = f*weight[:, None, None]
+            prior = prior*weight[:, None]
         compact = f.half()
         factors.index_copy_(0, rows, compact)
         prefix.index_copy_(0, rows, prior)
         mass += float(f.double().square().sum())
         quantized += float(compact.double().square().sum())
         error += float((f-compact.float()).double().square().sum())
-        gram = f.double().transpose(1, 2).bmm(f.double())
         active = gram.diagonal(dim1=-2, dim2=-1).sum(-1) > 0
         responsive += int(active.sum())
         if need_basis and active.any():
@@ -235,6 +266,9 @@ def compile_response(code, live, current, previous, trace, *, need_basis):
                     prefix=group_prefix, scale=scale, projector=projector/responsive if need_basis else None)
     stats = dict(blocks=b, active=len(ids), responsive=responsive, relative_roundoff=(error/mass)**.5,
                  mean_increment_share=mass/responsive, normalization=scale)
+    if partial:
+        captured['trace'] = trace
+        stats.update(point_alpha=PARTIAL_ALPHA, storage_stabilizer=float(stabilizer))
     return captured, stats
 
 
@@ -259,6 +293,8 @@ def existing_q2(folder, plan, code, live):
 
 @torch.no_grad()
 def prepare(args):
+    if args.reuse_q2 and args.partial_normalization:
+        raise ValueError('旧 q2 缓存缺少原始逐点幅度，需要重新计算渲染探针')
     folder = cache_dir(args.out, args.stage, args.scene, args.layout)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder/'response.pt'
@@ -283,7 +319,8 @@ def prepare(args):
         payload, stats = existing_q2(old, plan, code, live)
     else:
         panels = training_probes(attr, tx, rx, scene, bank, segment, plan, args.chunk)
-        payload, stats = compile_response(code, live, *panels, need_basis=args.layout == 'uniform')
+        payload, stats = compile_response(code, live, *panels, need_basis=args.layout == 'uniform',
+                                          partial=args.partial_normalization)
         del panels
     if args.coordinated:
         raw = tx.clean

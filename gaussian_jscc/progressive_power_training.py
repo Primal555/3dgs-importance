@@ -14,7 +14,7 @@ from .mean_power import training_ratio
 from .online_geometry_training import digest, load, read, write
 from .paired_receiver import SIGMA, SNR
 from .progressive_power import ENDS, METRICS, MODES, STAGES, TRAIN, VERSION, network, train_loss
-from .progressive_power_cache import base_state, cache_dir, frozen_prefix
+from .progressive_power_cache import base_state, cache_dir, check_weighting, frozen_prefix
 from .sibling_geometry import BLOCK
 from .value_experiment import save
 
@@ -27,7 +27,8 @@ def schedule(index):
     return TRAIN[index % len(TRAIN)], MODES[int(index % 5 == 4)]
 
 
-def inventory(out, stage, hashes, prefix, *, version=VERSION):
+def inventory(out, stage, hashes, prefix, *, version=VERSION, partial=False):
+    weighting = check_weighting(stage, version == COORDINATED, partial)
     inputs, records = {}, {}
     for layout in MODES:
         for name in TRAIN:
@@ -36,6 +37,7 @@ def inventory(out, stage, hashes, prefix, *, version=VERSION):
             entry = read(folder/'ready.json')
             p = entry['plan']
             if (p['version'] != version or p['stage'] != stage or p['scene'] != name
+                    or p.get('point_alpha', 1.) != weighting.get('point_alpha', 1.)
                     or p['base'] != hashes or p['prefix'] != prefix or p['layout'] != layout
                     or p['snr_db'] != SNR or p['split'] != 'validation'
                     or set(p['training_views']).intersection(p['views'])
@@ -87,7 +89,7 @@ class Samples:
         return x, live, j.to(device=x.device, dtype=torch.float32).mul_(self.scale), offset
 
 
-def start_plan(stage, hashes, prefix, records, steps, batch, seed, lr, *, coordinated=False):
+def start_plan(stage, hashes, prefix, records, steps, batch, seed, lr, *, coordinated=False, partial=False):
     if steps < CYCLE or steps % CYCLE or batch < 1 or not 0 < lr < float('inf'):
         raise ValueError('训练步数需覆盖完整的场景和混档周期，批量与学习率必须为正')
     width = ENDS[stage]-ENDS[stage-1]
@@ -106,6 +108,7 @@ def start_plan(stage, hashes, prefix, records, steps, batch, seed, lr, *, coordi
                     fixed_ratio=FIXED, max_sine=MAX_SINE, consistency_relative_grad=CONSISTENCY,
                     calibration='逐步对局部方向参数校准梯度范数', observations=2,
                     context='按本段实际行序分组，发送端取已发前档均值，接收端取独立带噪前档均值')
+    plan.update(check_weighting(stage, coordinated, partial))
     return plan
 
 
@@ -130,12 +133,14 @@ def train(args):
     torch.set_num_threads(5)
     torch.backends.cuda.matmul.allow_tf32 = False
     coordinated = getattr(args, 'coordinated', False)
+    partial = getattr(args, 'partial_normalization', False)
     metrics = coordinated_objective.METRICS if coordinated else METRICS
     _, hashes = base_state(args.base, stage)
-    _, prefix = frozen_prefix(out, hashes, stage-1, 'cpu', coordinated=coordinated)
-    inputs, records = inventory(out, stage, hashes, prefix, version=COORDINATED if coordinated else VERSION)
+    _, prefix = frozen_prefix(out, hashes, stage-1, 'cpu', coordinated=coordinated, partial=partial)
+    inputs, records = inventory(out, stage, hashes, prefix, version=COORDINATED if coordinated else VERSION,
+                                partial=partial)
     plan = start_plan(stage, hashes, prefix, records, args.steps, args.batch, args.seed, args.lr,
-                      coordinated=coordinated)
+                      coordinated=coordinated, partial=partial)
     folder = out/f'q{stage}'/'train'
     folder.mkdir(parents=True, exist_ok=True)
     if (folder/'plan.json').exists() and read(folder/'plan.json') != plan:
@@ -214,4 +219,5 @@ if __name__ == '__main__':
     parser.add_argument('--lr', type=float, default=.0008)
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
     parser.add_argument('--coordinated', action='store_true')
+    parser.add_argument('--partial-normalization', action='store_true')
     train(parser.parse_args())
