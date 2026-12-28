@@ -86,3 +86,83 @@ def test_gradient_matches_same_progressive_wire_with_holes(level):
 
     torch.testing.assert_close((loss(offset)-loss(-offset))*.5, g.double() @ offset.double(),
                                rtol=2.e-5, atol=1.e-10)
+
+
+def test_mixed_last_segment_and_receiver_do_not_leak_scale():
+    from types import SimpleNamespace
+    from gaussian_jscc.power_cross_eval import Wire
+
+    torch.manual_seed(127)
+    counts = [17, 7, 42, 2]
+    q = torch.randint(1, 4, (sum(counts),))
+    q[:17] = 1
+    q[-2:] = torch.tensor([2, 3])
+    x = torch.randn(len(q), 96)*(torch.arange(96)[None] < torch.tensor(ENDS)[q, None])
+    packet = SimpleNamespace(counts=counts, received=x, tiers=q)
+    bank = [network(1).requires_grad_(False), CoordinatedDirection(2).requires_grad_(False)]
+    link = SharedLink(torch.diag(torch.linspace(.4, 2., 48)))
+    a = Wire(packet, 3, bank, None, link, 1)
+    b = Wire(packet, 3, bank, None, link, 4)
+    torch.testing.assert_close(a.sent, b.sent)
+    torch.testing.assert_close(a.sent[:, :48], transform(x, q, counts, bank, None, 2)[:, :48])
+    torch.testing.assert_close(a.recover(None, 0.)[0], x, rtol=2.e-5, atol=1.e-5)
+    eps = torch.randn_like(x)*.1
+    observed, _ = a.recover(eps, .01)
+    exact, _ = a.recover(eps, .01, diagnostic=True)
+    for s in a.scale.values():
+        s.mul_(1.5)
+    torch.testing.assert_close(observed, a.recover(eps, .01)[0])
+    assert not torch.allclose(exact, a.recover(eps, .01, diagnostic=True)[0])
+    assert not torch.allclose(observed, exact)
+
+
+def test_paired_noise_report_and_first_step(tmp_path):
+    from gaussian_jscc.online_geometry_training import read
+    from gaussian_jscc.power_cross_eval import archive
+    from gaussian_jscc.progressive_power_eval import scores
+
+    def record(noisy, clean):
+        awgn = scores(torch.full((2, 4, 2), noisy))
+        return dict(awgn=awgn, finite=scores(torch.full((2, 1, 2), clean)), second_packet=awgn)
+
+    rows = dict(protected=record(.003, .001), free=record(.002, .001), free_exact=record(.0018, .001),
+                step_q1=record(.003, .001))
+    archive(tmp_path, {}, rows, finish=True)
+    summary = read(tmp_path/'complete.json')
+    assert summary['energy']['free']['primary']['source']['recovered_fraction'] == pytest.approx(.5)
+    assert summary['energy']['free_exact']['exact_minus_estimated_db']['photo'] > 0
+    assert summary['q1_update']['q1']['primary']['db']['photo'] == 0
+
+
+def test_fit_training_only_with_same_origin(tmp_path):
+    from gaussian_jscc.online_geometry_training import load, read
+    from gaussian_jscc.power_cross import VERSION
+    from gaussian_jscc.power_cross_fit import fit
+    from gaussian_jscc.progressive_power import TRAIN
+
+    torch.manual_seed(42)
+    model = network(1)
+    names = {k: v.numel() for k, v in model.named_parameters()}
+    origin = vector(model)
+    for scene in TRAIN:
+        for i, key in enumerate(ENDPOINTS):
+            stage = min(i+1, 3)
+            plan = dict(check=VERSION, scene=scene, endpoint=key, stage=stage, training_draws=[0, 1, 2, 3],
+                        prefix=list(range(stage)), base=list(range(stage)), q1_ids='identical', q1_hash='q1',
+                        training_views=['train'], views=['val'], geometry_draw=6, draws=[11, 12, 13, 14],
+                        layout='mixed' if key == 'mixed' else 'uniform')
+            folder = tmp_path/'probe'/scene/key
+            folder.mkdir(parents=True)
+            moment = torch.eye(16*stage, dtype=torch.float64)/(16*stage)
+            torch.save(dict(plan=plan, stats=[dict(q1_trace_by_tier=[.1, .2, .3])],
+                            moments=torch.stack([moment, moment]), gram=torch.eye(16).repeat(1, 16, 1, 1),
+                            chosen=torch.eye(16)[:, :4].repeat(1, 16, 1, 1),
+                            origin=origin, names=names, gradient=torch.randn(4, origin.numel())),
+                       folder/'probe.pt')
+    fit(tmp_path)
+    output = read(tmp_path/'fit'/'complete.json')
+    bundle = load(tmp_path/'fit'/'bundle.pt')
+    assert output['fit_scenes'] == list(TRAIN)
+    assert set(bundle['steps']) == set(ENDPOINTS)
+    assert output['scenes']['truck']['projection']['q3']['q1']['capture'] == pytest.approx(.25)
+    torch.testing.assert_close(bundle['matrices']['q3']['free'], torch.eye(48, dtype=torch.float64))
