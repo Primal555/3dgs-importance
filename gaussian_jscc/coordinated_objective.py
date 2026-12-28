@@ -2,6 +2,7 @@
 import torch
 
 from .coordinated_direction import CONSISTENCY, paired_directions
+from .execution_chunks import profile_chunks
 from .independent_direction import LOCAL
 from .paired_receiver import SIGMA
 from .sibling_geometry import BLOCK
@@ -17,6 +18,8 @@ class PackedSamples:
 
     def __init__(self, state, batch, device):
         self.batch = batch
+        self.response_chunk = None
+        self.label = 'response'
         self.code, self.live, self.mean = (state[k].to(device) for k in ('code', 'live', 'wire_mean'))
         f = state['factors']
         self.scale = state['scale']
@@ -52,7 +55,25 @@ class PackedSamples:
         return x, live, cue, rows
 
     @torch.no_grad()
-    def response(self, rows, error, variance, chunk=48):
+    def response(self, rows, error, variance, chunk=None):
+        """用首个实际批次测量同一组响应，不重复抽样、加噪或更新权重。"""
+        if chunk is not None:
+            return self._response(rows, error, variance, chunk)
+        if self.response_chunk is None:
+            self.response_chunk = profile_chunks(
+                error.device, self.label, lambda n: self._response(rows, error, variance, n),
+                first=max(1, len(error)//8), total=len(error), full_batch=True)
+        while True:
+            try:
+                return self._response(rows, error, variance, self.response_chunk)
+            except torch.cuda.OutOfMemoryError:
+                if self.response_chunk <= 1:
+                    raise
+                self.response_chunk //= 2
+                print(self.label, 'OOM, retry same batch with', self.response_chunk, 'blocks', flush=True)
+            torch.cuda.empty_cache()
+
+    def _response(self, rows, error, variance, chunk):
         """对每组的 ||Σ Jᵢ eᵢ||² 计算值和 2 Jᵢᵀ Σ Jⱼ eⱼ，分片不改变批量和监督。"""
         gradient = torch.empty_like(error)
         parts = []

@@ -20,6 +20,7 @@ from .coordinated_direction import VERSION as COORDINATED, CoordinatedDirection
 from .data import Geometry
 from .displacement_evaluation import restore_context
 from .displacement_experiment import base_args
+from .execution_chunks import SceneChunks
 from .independent_direction import LOCAL, pad_blocks
 from .online_geometry_scene import BLOCK, decoded_scene, receiver_batches, sources
 from .online_geometry_training import digest, load, read, write
@@ -51,6 +52,8 @@ def arguments():
     parser.add_argument('--chunk', type=int, required=True)
     parser.add_argument('--coordinated', action='store_true')
     parser.add_argument('--partial-normalization', action='store_true')
+    parser.add_argument('--profile-chunks', action='store_true',
+                        help='以指定分片为起点，分别测量解码和求导吞吐')
     return parser
 
 
@@ -169,7 +172,7 @@ def delivery(args, geo, attr, scene, config, specs, plan):
 
 
 @torch.no_grad()
-def training_probes(attr, tx, rx, scene, bank, segment, plan, chunk):
+def training_probes(attr, tx, rx, scene, bank, segment, plan, chunk, *, profile=False):
     stage = plan['stage']
     sl = section(stage)
     raw = tx.clean
@@ -191,27 +194,31 @@ def training_probes(attr, tx, rx, scene, bank, segment, plan, chunk):
     sent = transform(z, raw.tiers, raw.counts, bank, None, chunk)
     offsets = [0]+segment.counts.cumsum(0).cpu().tolist()
     start = time.monotonic()
+    decode = SceneChunks(device, 'decode', chunk, len(raw.counts), profile)
+    gradient = SceneChunks(device, 'pullback', chunk, len(raw.counts), profile)
     for i, draw in enumerate(draws):
         eps = tx.draw(attr, draw).received-z
         received = transform(sent+eps, raw.tiers, raw.counts, bank, float(rx.power)*.5, chunk)
         packet = replace(raw, received=received)
-        points = decoded_scene(attr, packet, rx, chunk)
+        with decode.measure() as decode_chunk:
+            points = decoded_scene(attr, packet, rx, decode_chunk)
         probes = pixel_probes(points, views, scene, count, rng)
         del points
         panel = slice(i*count, (i+1)*count)
-        for bi, batch in enumerate(receiver_batches(packet, rx, chunk, rx.unit)):
-            rows, _, live, sample, gains, q, xyz = batch
-            # 对全档解码和整幅渲染求导，邻居对本段的读取同样参与回传。
-            g = pullback(attr, sample, gains, q, xyz, live, rx, geom, probes[:, rows])
-            active = raw.tiers[rows] >= stage
-            g = g[active]
-            part = slice(offsets[bi*chunk], offsets[min((bi+1)*chunk, len(offsets)-1)])
-            current[part, panel] = g[:, :, sl].cpu()
-            trace[part] += g.double().square().sum((1, 2)).cpu()
-            if bank:
-                error = (received[rows, :sl.start]-z[rows, :sl.start])[active]
-                previous[part, panel] = g[:, :, :sl.start].bmm(error.unsqueeze(-1)).squeeze(-1).cpu()
-            del g
+        with gradient.measure() as grad_chunk:
+            for bi, batch in enumerate(receiver_batches(packet, rx, grad_chunk, rx.unit)):
+                rows, _, live, sample, gains, q, xyz = batch
+                # 对全档解码和整幅渲染求导，邻居对本段的读取同样参与回传。
+                g = pullback(attr, sample, gains, q, xyz, live, rx, geom, probes[:, rows])
+                active = raw.tiers[rows] >= stage
+                g = g[active]
+                part = slice(offsets[bi*grad_chunk], offsets[min((bi+1)*grad_chunk, len(offsets)-1)])
+                current[part, panel] = g[:, :, sl].cpu()
+                trace[part] += g.double().square().sum((1, 2)).cpu()
+                if bank:
+                    error = (received[rows, :sl.start]-z[rows, :sl.start])[active]
+                    previous[part, panel] = g[:, :, :sl.start].bmm(error.unsqueeze(-1)).squeeze(-1).cpu()
+                del g
         del probes, eps, received, packet
         print(scene.name, plan['layout'], 'probe', i+1, '/', len(draws),
               round(time.monotonic()-start, 1), 'sec', torch.cuda.max_memory_reserved()//2**20, 'MiB', flush=True)
@@ -318,7 +325,8 @@ def prepare(args):
         old = cache_dir(args.reuse_q2, args.stage, args.scene, args.layout)
         payload, stats = existing_q2(old, plan, code, live)
     else:
-        panels = training_probes(attr, tx, rx, scene, bank, segment, plan, args.chunk)
+        panels = training_probes(attr, tx, rx, scene, bank, segment, plan, args.chunk,
+                                 profile=getattr(args, 'profile_chunks', False))
         payload, stats = compile_response(code, live, *panels, need_basis=args.layout == 'uniform',
                                           partial=args.partial_normalization)
         del panels

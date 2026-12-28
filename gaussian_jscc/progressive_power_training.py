@@ -158,6 +158,8 @@ def train(args):
     sources = {key: storage(v, args.batch, device) for key, v in inputs.items()}
     del inputs
     for key, sample in sources.items():
+        if coordinated:
+            sample.label = f'q{stage} {key[0]}/{key[1]} response'
         print(key, sample.factors.device, tuple(sample.factors.shape), flush=True)
     # 每条记录按场景和布局拆分，续训只读最新检查点之前的完整记录。
     t0 = time.monotonic()
@@ -191,6 +193,8 @@ def train(args):
                        peak_mib=torch.cuda.max_memory_allocated()//2**20 if device.type == 'cuda' else 0,
                        max_grad=float(a[:, -1].max()), by_scene_layout=by_key,
                        **dict(zip(metrics, a.mean(0).tolist(), strict=True)))
+            if coordinated:
+                row['response_chunks'] = {'/'.join(key): src.response_chunk for key, src in sources.items()}
             with (folder/f'metrics_from_{start:06}.jsonl').open('a', encoding='utf-8') as fp:
                 fp.write(json.dumps(row, allow_nan=False)+'\n')
             print('q', stage, step, row['seconds'], 'sec', row['peak_mib'], 'MiB',

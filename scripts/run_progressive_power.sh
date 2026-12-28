@@ -47,10 +47,15 @@ task() {
     if [[ $stage == 2 && $kind == cache && ${#opts[@]} -eq 1 ]]; then
         flags+=(--reuse-q2 "$previous")
     fi
+    # 只有首次执行时探测更大分片。显存不足后按缩小的分片重试，保持本轮的收包和视角。
+    if [[ $kind == cache && $chunk == "$((128/stage))" ]] ||
+       [[ $kind == eval && $chunk == "$((192/stage))" ]]; then
+        flags+=(--profile-chunks)
+    fi
     export CUDA_VISIBLE_DEVICES="$gpu"
     if [[ $kind == train ]]; then
         "$PYTHON_BIN" -u -m gaussian_jscc.progressive_power_training \
-            --stage "$stage" --out "$exp" --base "$exp/base" --batch 384 --steps 45000 "${flags[@]}"
+            --stage "$stage" --out "$exp" --base "$exp/base" --batch "$chunk" --steps 45000 "${flags[@]}"
     else
         "$PYTHON_BIN" -u -m "gaussian_jscc.progressive_power_$kind" \
          --stage "$stage" --scene "$scene" --layout "$layout" --chunk "$chunk" \
@@ -82,7 +87,11 @@ run_one() (
             if [[ -s $log ]]; then
                 mv "$log" "$exp/logs/$tag.$(date +%s%N).log"
             fi
-            stamp "GPU $gpu start $tag chunk=$chunk"
+            if [[ $kind == train ]]; then
+                stamp "GPU $gpu start $tag batch=$chunk"
+            else
+                stamp "GPU $gpu start $tag initial_chunk=$chunk"
+            fi
             if task "$gpu" "$kind" "$stage" "$scene" "$layout" "$chunk" > "$log" 2>&1 && [[ -s $marker ]]; then
                 stamp "GPU $gpu complete $tag"
                 exit 0

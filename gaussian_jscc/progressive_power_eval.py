@@ -7,7 +7,8 @@ import torch
 
 from .coordinated_direction import CoordinatedDirection, similarity
 from .direction_distill_replay import packet_digest, real_views
-from .online_geometry_scene import decoded_scene
+from .execution_chunks import profile_chunks
+from .online_geometry_scene import _decode_batches, decoded_scene
 from .online_geometry_training import write
 from .progressive_power import transform
 from .progressive_power_cache import arguments, delivery, freeze
@@ -81,11 +82,23 @@ def evaluate(args):
     noise = [tx.draw(attr, seed).received.sub_(z).to(store) for seed in plan['draws']]
     plan.update(packet_digests=[packet_digest(z, eps, rx) for eps in noise], chunk=args.chunk,
                 comparison='同一坐标和增益收包。finite 仅关闭属性噪声。每个条件使用同一档位表和各段总能量。')
+    decode_chunk = None if getattr(args, 'profile_chunks', False) else args.chunk
     write(folder/'plan.json', plan)
     views = real_views(scene, plan['views'], args.device)
 
     def errors(observed, channel):
-        points = decoded_scene(attr, replace(tx.clean, received=observed), channel, args.chunk)
+        nonlocal decode_chunk
+        packet = replace(tx.clean, received=observed)
+        if decode_chunk is None:
+            # 评估的所有配对条件共用同一分片。在发送、接收张量都驻留时测量首批。
+            def decode(size):
+                next(_decode_batches(attr, packet, channel, size, channel.unit))
+
+            decode_chunk = profile_chunks(z.device, 'decode', decode, first=args.chunk,
+                                          total=len(packet.counts), full_batch=False, repeats=1)
+            plan['decode_chunk'] = decode_chunk
+            write(folder/'plan.json', plan)
+        points = decoded_scene(attr, packet, channel, decode_chunk)
         rows = []
         # 逐组搬运相机和目标图。留出场景使用完整测试集，显存无须随视角数增长。
         for j in range(0, len(views), 8):
