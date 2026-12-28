@@ -6,6 +6,7 @@ import torch
 from gaussian_jscc.anchored_direction import AnchoredDirection, prefix_moments, projection_cost
 from gaussian_jscc.anchored_render import Replay, RENDER_METRICS, paired_loss
 from gaussian_jscc.block_direction import Segment
+from gaussian_jscc.coordinated_direction import axis_misalignment, similarity
 from gaussian_jscc.coordinated_objective import PackedSamples, step_gradients, ANCHORED_METRICS
 from gaussian_jscc.mean_direction_model import grouped
 from gaussian_jscc.progressive_power import ENDS, dense_segment, network, prefix_cue, transform
@@ -41,6 +42,21 @@ def test_prefix_statistics_with_short_groups_and_noise_debias():
     assert (m[:, 0] == 2).all() and (m[:, 1] == -1).all()
     assert not m[:, 2:].any() and not v[:, 1:].any()
     torch.testing.assert_close(v[:, 0], torch.full_like(v[:, 0], .95))
+
+
+@pytest.mark.parametrize('angle', [1.e-7, 1.e-4, .45])
+def test_stable_axis_loss_and_derivative(angle):
+    a = torch.tensor(angle, dtype=torch.float32, requires_grad=True)
+    u = torch.tensor([[1., 0., 0., 0.]])
+    v = torch.stack((a.cos(), a.sin(), a*0, a*0))[None]
+    loss = axis_misalignment(u, v)
+    assert torch.equal(loss, axis_misalignment(-u, v))
+    grad, = torch.autograd.grad(loss, a)
+    gold = torch.tensor(angle, dtype=torch.float64, requires_grad=True)
+    w = torch.stack((gold.cos(), gold.sin(), gold*0, gold*0))[None]
+    ref = 1.-similarity(u.double(), w)
+    assert float(loss.detach()) == pytest.approx(float(gold.detach().sin().square()), rel=1.e-6, abs=1.e-21)
+    assert float(grad) == pytest.approx(float(torch.autograd.grad(ref, gold)[0]), rel=2.e-6, abs=1.e-13)
 
 
 def make_case(stage):

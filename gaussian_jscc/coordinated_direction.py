@@ -114,12 +114,22 @@ def paired_directions(model, code, live, prefix, eps, variance, generator):
     return direction_loss(model, code, live, recovered, count, u, v, v2)
 
 
-def direction_loss(model, code, live, recovered, count, u, v, v2):
+def axis_misalignment(a, b):
+    """单位轴的 sin²θ。先求轴差再平方，近似重合时保留损失和切向梯度。"""
+    return .25*((a-b).square().sum(-1)*(a+b).square().sum(-1)).mean(-1)
+
+
+def direction_loss(model, code, live, recovered, count, u, v, v2, *, stable=False):
     valid = count.squeeze(-1) > 1
     w = valid.to(code.dtype)
     w = w/w.sum().clamp_min(1.)
-    alignment = .5*(similarity(u, v)+similarity(u, v2))
-    penalty = (w*(1.-alignment)).sum()
+    if stable:
+        distance = .5*(axis_misalignment(u, v)+axis_misalignment(u, v2))
+        penalty = (w*distance).sum()
+        alignment = 1.-distance.detach()
+    else:
+        alignment = .5*(similarity(u, v)+similarity(u, v2))
+        penalty = (w*(1.-alignment)).sum()
     with torch.no_grad():
         # 比较随机配对和同组配对，避免把所有组都输出同一方向误判成内容协调。
         product = average_projection(u, valid)*average_projection(v, valid)

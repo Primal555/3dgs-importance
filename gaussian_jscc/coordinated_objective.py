@@ -12,7 +12,7 @@ from .sibling_geometry import BLOCK
 METRICS = ('point', 'within_group', 'increment', 'direction_overlap', 'receiver_repeat',
            'cross_group', 'anchor_overlap', 'consistency_loss', 'weight', 'local_main_grad',
            'consistency_grad', 'relative_grad', 'cosine', 'shared_grad', 'grad_norm')
-ANCHORED_METRICS = METRICS[:7]+('scale_squared', 'scale_rmse')+METRICS[7:]
+ANCHORED_METRICS = METRICS[:7]+('scale_squared', 'scale_rmse', 'tx_direction_rms')+METRICS[7:]
 
 
 class PackedSamples:

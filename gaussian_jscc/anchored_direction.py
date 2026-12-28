@@ -91,9 +91,14 @@ def paired(model, code, live, prefix, eps, variance, generator, *, observed_pref
         observed_prefix = noisy(prefix, std)
     recovered, v, estimate = model.apply_link(sent+eps, live, observed_prefix, variance)
     v2 = model.choose(noisy(prefix, std), noisy(mu, std*count.clamp_min(1).rsqrt()), count, variance)
-    residual, penalty, metrics = direction_loss(model, code, live, recovered, count, u, v, v2)
+    residual, penalty, metrics = direction_loss(model, code, live, recovered, count, u, v, v2, stable=True)
     with torch.no_grad():
-        extra = torch.stack((scale.square().mean(), (scale-estimate).square().mean().sqrt()))
+        # 轴首分量恒正，直接记录各组相对平均轴的偏差，避免用接近 1 的重合度反推差异。
+        w = (count > 1).to(u.dtype).unsqueeze(-1)
+        w = w/w.sum().clamp_min(1.)
+        center = (w*u).sum((0, 1))
+        scatter = ((u-center).square()*w).sum().div(model.rank).sqrt()
+        extra = torch.stack((scale.square().mean(), (scale-estimate).square().mean().sqrt(), scatter))
     return residual, penalty, torch.cat((metrics, extra))
 
 

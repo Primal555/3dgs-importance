@@ -129,6 +129,7 @@ def start_plan(stage, hashes, prefix, records, steps, batch, seed, lr, *, coordi
         if not (coordinated and partial):
             raise ValueError('固定公共方向需要半归一化的增强层')
         plan.update(anchored=True, response_steps=steps, render_steps=RENDER_STEPS, steps=steps+RENDER_STEPS,
+                    consistency_formula='unit_axis_sum_difference_v1',
                     render_views=4, render_lr=lr/4, render_uniform_per_scene=4*RENDER_STEPS//CYCLE,
                     render_mixed_per_scene=RENDER_STEPS//CYCLE,
                     render_target='原场景 RGB MSE 与同噪声公共方向 MSE 的逐视角比值平方',
