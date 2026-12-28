@@ -1,6 +1,7 @@
 """对新增段的渲染响应求精确梯度，逐次校准方向一致性监督。"""
 import torch
 
+from .anchored_direction import AnchoredDirection, paired
 from .coordinated_direction import CONSISTENCY, paired_directions
 from .execution_chunks import profile_chunks
 from .independent_direction import LOCAL
@@ -11,6 +12,7 @@ from .sibling_geometry import BLOCK
 METRICS = ('point', 'within_group', 'increment', 'direction_overlap', 'receiver_repeat',
            'cross_group', 'anchor_overlap', 'consistency_loss', 'weight', 'local_main_grad',
            'consistency_grad', 'relative_grad', 'cosine', 'shared_grad', 'grad_norm')
+ANCHORED_METRICS = METRICS[:7]+('scale_squared', 'scale_rmse')+METRICS[7:]
 
 
 class PackedSamples:
@@ -29,6 +31,10 @@ class PackedSamples:
                 or self.mean.shape != (n, b//LOCAL, 16 if d == 32 else 48)
                 or not torch.isfinite(self.mean).all() or not 0 < self.scale < float('inf')):
             raise ValueError('新增段缓存的前档、布局或响应维度无效')
+        if 'wire' in state:
+            self.mean = state['wire'].to(device)
+            if self.mean.shape != (n, b, 16 if d == 32 else 48) or not torch.isfinite(self.mean).all():
+                raise ValueError('前档逐点波形异常')
         live = state['live']
         total = int(live.sum())
         size = (total+1)*64*d*f.element_size()
@@ -99,19 +105,30 @@ def norm(grads):
 def step_gradients(model, source, cpu_rng, noise_rng):
     x, live, mean, rows = source.draw(cpu_rng)
     eps = torch.randn(x.shape, device=x.device, generator=noise_rng)*SIGMA
-    residual, penalty, direction = paired_directions(model, x, live, mean, eps, SIGMA**2, noise_rng)
+    link = paired if isinstance(model, AnchoredDirection) else paired_directions
+    residual, penalty, direction = link(model, x, live, mean, eps, SIGMA**2, noise_rng)
     parts, derivative = source.response(rows, residual, SIGMA**2)
+    norms = calibrated_gradients(model, residual, derivative, penalty)
+    return torch.cat((parts, direction, norms))
+
+
+def calibrated_gradients(model, residual, derivative, penalty):
+    """同一口径接受探针或整幅渲染给出的码字误差梯度，逐次校准收发一致性。"""
     local = list(model.local.parameters())
-    shared, *main = torch.autograd.grad(residual, [model.rotation, *local], derivative, retain_graph=True)
+    if isinstance(model, AnchoredDirection):
+        main = torch.autograd.grad(residual, local, derivative, retain_graph=True)
+        shared = residual.new_zeros(())
+    else:
+        shared, *main = torch.autograd.grad(residual, [model.rotation, *local], derivative, retain_graph=True)
+        model.rotation.grad = shared.contiguous()
     extra = torch.autograd.grad(penalty, local)
     # 只比较同时接收两项监督的局部方向网络。公共正交基改变不会影响投影重合度。
     g, h = norm(main), norm(extra)
     weight = torch.where(h > 1.e-12, CONSISTENCY*g/h.clamp_min(1.e-12), 0.)
     # solve_ex 的梯度可能为列主序。手工写入 .grad 时需按参数布局交给融合 AdamW。
-    model.rotation.grad = shared.contiguous()
     for p, a, b in zip(local, main, extra, strict=True):
         p.grad = (a+weight*b).contiguous()
     cosine = sum((a*b).sum() for a, b in zip(main, extra, strict=True))/(g*h).clamp_min(1.e-20)
     norms = torch.stack((penalty.detach(), weight, g, h, weight*h/g.clamp_min(1.e-12), cosine,
                          shared.norm(), norm([p.grad for p in model.parameters()])))
-    return torch.cat((parts, direction, norms))
+    return norms

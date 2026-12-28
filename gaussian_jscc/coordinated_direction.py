@@ -111,6 +111,10 @@ def paired_directions(model, code, live, prefix, eps, variance, generator):
 
     recovered, v = model.transfer(sent+eps, live, noisy_mean(prefix), variance, base=base)
     v2 = model.choose(noisy_mean(prefix), noisy_mean(mu), count, variance)
+    return direction_loss(model, code, live, recovered, count, u, v, v2)
+
+
+def direction_loss(model, code, live, recovered, count, u, v, v2):
     valid = count.squeeze(-1) > 1
     w = valid.to(code.dtype)
     w = w/w.sum().clamp_min(1.)

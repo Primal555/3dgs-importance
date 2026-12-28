@@ -5,11 +5,12 @@ import time
 
 import torch
 
+from .anchored_direction import AnchoredDirection
 from .coordinated_direction import CoordinatedDirection, similarity
 from .direction_distill_replay import packet_digest, real_views
 from .execution_chunks import profile_chunks
 from .online_geometry_scene import _decode_batches, decoded_scene
-from .online_geometry_training import write
+from .online_geometry_training import load, write
 from .progressive_power import transform
 from .progressive_power_cache import arguments, delivery, freeze
 from .spatial_protection import render_errors
@@ -32,7 +33,7 @@ def difference(a, b):
     return {k: a['mean'][k]-b['mean'][k] for k in TARGETS}
 
 
-def variants(bank):
+def variants(bank, before=None):
     # 所有比较都复用同一份末步权重，prefix 仅关闭当前增量段。
     yield 'base', [], None
     if len(bank) > 1:
@@ -40,6 +41,13 @@ def variants(bank):
     if isinstance(bank[-1], CoordinatedDirection):
         if len(bank) == 3:
             yield 'q1_only', bank[:1], None
+        if isinstance(bank[-1], AnchoredDirection):
+            final = bank[-1]
+            if before is None or not torch.equal(before.basis, final.basis):
+                raise ValueError('校正前后必须使用同一份公共基')
+            public = AnchoredDirection(final.stage, final.basis.cpu(), public=True)
+            yield 'public', bank[:-1]+[public.to(final.basis.device).eval()], None
+            yield 'before_render', bank[:-1]+[before], None
     else:
         yield 'fixed145', bank, 1.45
     yield 'protected', bank, None
@@ -107,7 +115,17 @@ def evaluate(args):
         return torch.cat(rows)
 
     awgn, finite, alignment = {}, {}, {}
-    for key, layers, fixed in variants(bank):
+    before = None
+    if isinstance(bank[-1], AnchoredDirection):
+        directory = args.out/f'q{args.stage}'/'train'
+        snapshot = load(directory/'before_render.pt')
+        if (snapshot['plan'] != load(directory/'final.pt')['plan']
+                or snapshot['step'] != snapshot['plan']['response_steps']):
+            raise ValueError('渲染校正前的权重身份不符')
+        before = AnchoredDirection(args.stage)
+        before.load_state_dict(snapshot['model'])
+        before.to(z.device).eval().requires_grad_(False)
+    for key, layers, fixed in variants(bank, before):
         track = key == 'protected' and isinstance(layers[-1], CoordinatedDirection)
         frames = []
 
@@ -115,7 +133,8 @@ def evaluate(args):
             if not layers:
                 return x
             audit = [] if track and var != 0. else None
-            result = transform(x, tx.clean.tiers, tx.clean.counts, layers, var, args.chunk, fixed=fixed,
+            chunk = max(args.chunk, decode_chunk or 0) if before is not None else args.chunk
+            result = transform(x, tx.clean.tiers, tx.clean.counts, layers, var, chunk, fixed=fixed,
                                directions=audit)
             if audit is not None:
                 frames.append(torch.cat(audit))
@@ -146,6 +165,11 @@ def evaluate(args):
         delta['dynamic_vs_fixed145'] = difference(full, awgn['fixed145'])
     if 'q1_only' in awgn:
         delta['q2_on_q3'] = difference(awgn['prefix'], awgn['q1_only'])
+    if before is not None:
+        delta['public_vs_prefix'] = difference(awgn['public'], awgn['prefix'])
+        delta['local_vs_public'] = difference(awgn['before_render'], awgn['public'])
+        delta['render_vs_local'] = difference(full, awgn['before_render'])
+        delta['final_vs_public'] = difference(full, awgn['public'])
     write(folder/'complete.json', dict(plan=plan, awgn=awgn, finite=finite, delta=delta,
                                        alignment=alignment,
                                        seconds=time.monotonic()-start,

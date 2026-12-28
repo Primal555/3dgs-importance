@@ -3,6 +3,7 @@
 # bash scripts/run_progressive_power.sh "$exp" 0 1
 # bash scripts/run_progressive_power.sh "$exp" --coordinated "$previous" 0 1
 # bash scripts/run_progressive_power.sh "$exp" --coordinated "$previous" --partial-normalization 0 1
+# bash scripts/run_progressive_power.sh "$exp" --coordinated "$previous" --partial-normalization --anchored 0 1
 set -euo pipefail
 root=$(realpath "${1:?需要实验目录}")
 shift
@@ -17,6 +18,10 @@ if [[ ${1:-} == --coordinated ]]; then
     if [[ ${1:-} == --partial-normalization ]]; then
         opts+=(--partial-normalization)
         shift
+        if [[ ${1:-} == --anchored ]]; then
+            opts+=(--anchored)
+            shift
+        fi
     fi
 fi
 (( $# > 0 )) || { echo '需要指定可用卡号' >&2; exit 1; }
@@ -55,7 +60,8 @@ task() {
     export CUDA_VISIBLE_DEVICES="$gpu"
     if [[ $kind == train ]]; then
         "$PYTHON_BIN" -u -m gaussian_jscc.progressive_power_training \
-            --stage "$stage" --out "$exp" --base "$exp/base" --batch "$chunk" --steps 45000 "${flags[@]}"
+            --stage "$stage" --out "$exp" --base "$exp/base" --batch "$chunk" --steps 45000 \
+            --root "$proj" --manifest "$exp/scenes.json" "${flags[@]}"
     else
         "$PYTHON_BIN" -u -m "gaussian_jscc.progressive_power_$kind" \
          --stage "$stage" --scene "$scene" --layout "$layout" --chunk "$chunk" \

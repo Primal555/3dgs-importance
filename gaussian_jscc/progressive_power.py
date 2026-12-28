@@ -1,6 +1,7 @@
 """对三档属性码流分别保护方向，增强段可读取已经交付的前档波形。"""
 import torch
 
+from .anchored_direction import AnchoredDirection
 from .block_direction import Segment
 from .coordinated_direction import CoordinatedDirection, wire_mean
 from .independent_direction import LOCAL, pad_blocks
@@ -34,13 +35,13 @@ def dense_segment(values, segment, stage):
     return pad_blocks(values[segment.rows, section(stage)], counts)
 
 
-def prefix_cue(wave, segment, stage, live):
+def prefix_cue(wave, segment, stage, live, *, full=False):
     """使用本段的高斯行和块边界重新分组，不能沿用低档的组号。"""
     counts = segment.counts[segment.counts > 0]
     packed, mask = pad_blocks(wave[segment.rows, :section(stage).start], counts)
     if not torch.equal(mask, live):
         raise ValueError('前档与本段掩码不同')
-    return wire_mean(packed, live)
+    return packed if full else wire_mean(packed, live)
 
 
 def energy_error(before, after):
@@ -65,7 +66,8 @@ def transform(values, tiers, counts, models, variance, chunk, *, fixed=None, dir
         if coordinated:
             if model.stage != stage or fixed is not None:
                 raise ValueError('协调增强层的阶段或倍率设置无效')
-            cue = prefix_cue(result if variance is None else values, segment, stage, live)
+            cue = prefix_cue(result if variance is None else values, segment, stage, live,
+                             full=isinstance(model, AnchoredDirection))
             base = model.shared()
         output = torch.empty_like(x)
         drift = []

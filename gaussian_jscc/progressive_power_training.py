@@ -1,5 +1,6 @@
 """在冻结的 G2 编解码器上，按场景和布局轮换，逐段训练保护方向。"""
 import argparse
+import gc
 import json
 from pathlib import Path
 import time
@@ -7,19 +8,23 @@ import time
 import torch
 
 from . import coordinated_objective
+from .anchored_direction import AnchoredDirection, projection_cost
+from .block_direction import Segment
 from .coordinated_direction import (CONSISTENCY, FIXED, MAX_SINE, VERSION as COORDINATED,
                                     CoordinatedDirection)
 from .independent_direction import LOCAL
 from .mean_power import training_ratio
 from .online_geometry_training import digest, load, read, write
 from .paired_receiver import SIGMA, SNR
-from .progressive_power import ENDS, METRICS, MODES, STAGES, TRAIN, VERSION, network, train_loss
+from .progressive_power import (ENDS, METRICS, MODES, STAGES, TRAIN, VERSION, network, prefix_cue,
+                                train_loss)
 from .progressive_power_cache import base_state, cache_dir, check_weighting, frozen_prefix
 from .sibling_geometry import BLOCK
 from .value_experiment import save
 
 
 CYCLE = len(TRAIN)*5
+RENDER_STEPS = 10*CYCLE
 
 
 def schedule(index):
@@ -27,7 +32,7 @@ def schedule(index):
     return TRAIN[index % len(TRAIN)], MODES[int(index % 5 == 4)]
 
 
-def inventory(out, stage, hashes, prefix, *, version=VERSION, partial=False):
+def inventory(out, stage, hashes, prefix, *, version=VERSION, partial=False, anchored=False):
     weighting = check_weighting(stage, version == COORDINATED, partial)
     inputs, records = {}, {}
     for layout in MODES:
@@ -37,6 +42,7 @@ def inventory(out, stage, hashes, prefix, *, version=VERSION, partial=False):
             entry = read(folder/'ready.json')
             p = entry['plan']
             if (p['version'] != version or p['stage'] != stage or p['scene'] != name
+                    or p.get('anchored', False) != anchored
                     or p.get('point_alpha', 1.) != weighting.get('point_alpha', 1.)
                     or p['base'] != hashes or p['prefix'] != prefix or p['layout'] != layout
                     or p['snr_db'] != SNR or p['split'] != 'validation'
@@ -47,6 +53,15 @@ def inventory(out, stage, hashes, prefix, *, version=VERSION, partial=False):
             state = torch.load(path, weights_only=True, map_location='cpu', mmap=True)
             if state['plan'] != p:
                 raise ValueError('缓存身份与记录不同')
+            if anchored:
+                replay = state['replay']
+                seg = Segment.from_packet(replay['tiers'], replay['counts'], stage)
+                wave = prefix_cue(replay['sent'], seg, stage, state['live'], full=True)
+                if not torch.allclose(wave.unflatten(1, (-1, LOCAL)).sum(2) /
+                                      state['live'].unflatten(1, (-1, LOCAL)).sum(2, keepdim=True).clamp_min(1),
+                                      state['wire_mean'], rtol=2.e-5, atol=2.e-6):
+                    raise ValueError('逐点前档和归档的组均值不符')
+                state['wire'] = wave
             inputs[name, layout] = state
             records[f'{name}/{layout}'] = entry['sha256']
     return inputs, records
@@ -89,7 +104,8 @@ class Samples:
         return x, live, j.to(device=x.device, dtype=torch.float32).mul_(self.scale), offset
 
 
-def start_plan(stage, hashes, prefix, records, steps, batch, seed, lr, *, coordinated=False, partial=False):
+def start_plan(stage, hashes, prefix, records, steps, batch, seed, lr, *, coordinated=False, partial=False,
+               anchored=False):
     if steps < CYCLE or steps % CYCLE or batch < 1 or not 0 < lr < float('inf'):
         raise ValueError('训练步数需覆盖完整的场景和混档周期，批量与学习率必须为正')
     width = ENDS[stage]-ENDS[stage-1]
@@ -109,6 +125,14 @@ def start_plan(stage, hashes, prefix, records, steps, batch, seed, lr, *, coordi
                     calibration='逐步对局部方向参数校准梯度范数', observations=2,
                     context='按本段实际行序分组，发送端取已发前档均值，接收端取独立带噪前档均值')
     plan.update(check_weighting(stage, coordinated, partial))
+    if anchored:
+        if not (coordinated and partial):
+            raise ValueError('固定公共方向需要半归一化的增强层')
+        plan.update(anchored=True, response_steps=steps, render_steps=RENDER_STEPS, steps=steps+RENDER_STEPS,
+                    render_views=4, render_lr=lr/4, render_uniform_per_scene=4*RENDER_STEPS//CYCLE,
+                    render_mixed_per_scene=RENDER_STEPS//CYCLE,
+                    render_target='原场景 RGB MSE 与同噪声公共方向 MSE 的逐视角比值平方',
+                    context='冻结初始公共轴，按本段分组读取本端前档的逐点波形和当前段均值')
     return plan
 
 
@@ -126,7 +150,7 @@ def restore(folder, plan, model, opt, cpu_rng, noise_rng):
     return state['step']
 
 
-def train(args):
+def train_response(args):
     stage, out = args.stage, args.out
     device = torch.device(args.device)
     torch.manual_seed(args.seed)
@@ -134,21 +158,29 @@ def train(args):
     torch.backends.cuda.matmul.allow_tf32 = False
     coordinated = getattr(args, 'coordinated', False)
     partial = getattr(args, 'partial_normalization', False)
+    anchored = getattr(args, 'anchored', False)
     metrics = coordinated_objective.METRICS if coordinated else METRICS
+    if anchored:
+        metrics = coordinated_objective.ANCHORED_METRICS
     _, hashes = base_state(args.base, stage)
-    _, prefix = frozen_prefix(out, hashes, stage-1, 'cpu', coordinated=coordinated, partial=partial)
+    _, prefix = frozen_prefix(out, hashes, stage-1, 'cpu', coordinated=coordinated, partial=partial,
+                              anchored=anchored)
     inputs, records = inventory(out, stage, hashes, prefix, version=COORDINATED if coordinated else VERSION,
-                                partial=partial)
+                                partial=partial, anchored=anchored)
     plan = start_plan(stage, hashes, prefix, records, args.steps, args.batch, args.seed, args.lr,
-                      coordinated=coordinated, partial=partial)
+                      coordinated=coordinated, partial=partial, anchored=anchored)
     folder = out/f'q{stage}'/'train'
     folder.mkdir(parents=True, exist_ok=True)
     if (folder/'plan.json').exists() and read(folder/'plan.json') != plan:
         raise ValueError('已有其他训练计划')
     if (folder/'final.pt').exists():
         raise ValueError('该档已保存正式权重')
+    if anchored and (folder/'before_render.pt').exists():
+        return
     write(folder/'plan.json', plan)
     build = CoordinatedDirection if coordinated else network
+    if anchored:
+        build = AnchoredDirection
     model = build(stage, common_basis(inputs, stage)).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=.001, fused=device.type == 'cuda')
     cpu_rng = torch.Generator().manual_seed(80600000+args.seed+stage)
@@ -164,7 +196,7 @@ def train(args):
     # 每条记录按场景和布局拆分，续训只读最新检查点之前的完整记录。
     t0 = time.monotonic()
     report = []
-    for i in range(start, plan['steps']):
+    for i in range(start, args.steps):
         key = schedule(i)
         opt.zero_grad(set_to_none=True)
         if coordinated:
@@ -180,7 +212,7 @@ def train(args):
             del factors, loss, offset, x, live, eps
         opt.step()
         step = i+1
-        if step == start+CYCLE or step % 150 == 0 or step == plan['steps']:
+        if step == start+CYCLE or step % 150 == 0 or step == args.steps:
             a = torch.stack(report).cpu()
             if not torch.isfinite(a).all():
                 raise FloatingPointError(f'q{stage} 第 {step} 步前出现非有限损失或梯度')
@@ -195,12 +227,17 @@ def train(args):
                        **dict(zip(metrics, a.mean(0).tolist(), strict=True)))
             if coordinated:
                 row['response_chunks'] = {'/'.join(key): src.response_chunk for key, src in sources.items()}
+            if anchored:
+                # 使用独立、固定的诊断样本，不消耗训练的随机数。六种布局逐次轮换。
+                probe = list(sources)[(step//150) % len(sources)]
+                row['half_weighted_ideal'] = dict(source='/'.join(probe),
+                                                  **projection_cost(model, sources[probe], 4591+stage))
             with (folder/f'metrics_from_{start:06}.jsonl').open('a', encoding='utf-8') as fp:
                 fp.write(json.dumps(row, allow_nan=False)+'\n')
             print('q', stage, step, row['seconds'], 'sec', row['peak_mib'], 'MiB',
                   *(round(row[m], 5) for m in metrics), flush=True)
             report.clear()
-        if step % 1500 == 0 or step == plan['steps']:
+        if step % 1500 == 0 or step == args.steps:
             state = dict(plan=plan, step=step, model=model.state_dict())
             save(folder/'latest.pt', dict(state, optimizer=opt.state_dict(),
                                           sampling=cpu_rng.get_state(), noise=noise_rng.get_state()))
@@ -208,8 +245,19 @@ def train(args):
                 save(folder/f'step_{step:06}.pt', state)
     uniform = {name: (v.code, v.live) for (name, mode), v in sources.items() if mode == 'uniform'}
     ratio = FIXED if coordinated else training_ratio(model, uniform, args.batch)
-    save(folder/'final.pt', dict(plan=plan, step=plan['steps'], model=model.state_dict(), training_ratio=ratio))
-    print('q', stage, 'complete', ratio, flush=True)
+    name = 'before_render.pt' if anchored else 'final.pt'
+    save(folder/name, dict(plan=plan, step=args.steps, model=model.state_dict(), training_ratio=ratio))
+    print('q', stage, name, ratio, flush=True)
+
+
+def train(args):
+    train_response(args)
+    if getattr(args, 'anchored', False):
+        from .anchored_render import refine
+        gc.collect()
+        if torch.device(args.device).type == 'cuda':
+            torch.cuda.empty_cache()
+        refine(args, schedule)
 
 
 if __name__ == '__main__':
@@ -224,4 +272,7 @@ if __name__ == '__main__':
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
     parser.add_argument('--coordinated', action='store_true')
     parser.add_argument('--partial-normalization', action='store_true')
+    parser.add_argument('--anchored', action='store_true')
+    parser.add_argument('--manifest', type=Path)
+    parser.add_argument('--root', type=Path)
     train(parser.parse_args())

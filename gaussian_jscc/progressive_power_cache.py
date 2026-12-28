@@ -7,6 +7,7 @@ import time
 import numpy as np
 import torch
 
+from .anchored_direction import AnchoredDirection
 from .allocation import scene_fingerprint
 from .block_direction import Segment
 from .budgeted_allocation_evaluation import tier_hash
@@ -86,7 +87,7 @@ def base_state(folder, stage):
     return state, hashes
 
 
-def frozen_prefix(out, hashes, through, device, *, coordinated=False, partial=None):
+def frozen_prefix(out, hashes, through, device, *, coordinated=False, partial=None, anchored=None):
     bank, ids = [], []
     for stage in range(1, through+1):
         path = out/f'q{stage}'/'train'/'final.pt'
@@ -94,6 +95,11 @@ def frozen_prefix(out, hashes, through, device, *, coordinated=False, partial=No
         p = ck['plan']
         new = coordinated and stage > 1
         if new:
+            if anchored is None:
+                anchored = p.get('anchored', False)
+            if (p.get('anchored', False) != anchored or
+                    (anchored and (p.get('point_alpha') != PARTIAL_ALPHA or not p.get('render_steps')))):
+                raise ValueError('公共方向、渲染校正与增强层前档不一致')
             if partial is None:
                 partial = 'point_alpha' in p
             expected = check_weighting(stage, coordinated, partial)
@@ -102,7 +108,7 @@ def frozen_prefix(out, hashes, through, device, *, coordinated=False, partial=No
         if (p['version'] != (COORDINATED if new else VERSION) or p['stage'] != stage or p['base'] != hashes[:stage]
                 or p['prefix'] != ids or ck['step'] != p['steps']):
             raise ValueError('保护前缀与当前 G2 底座或训练阶段不一致')
-        layer = CoordinatedDirection(stage) if new else network(stage)
+        layer = (AnchoredDirection(stage) if anchored else CoordinatedDirection(stage)) if new else network(stage)
         layer.load_state_dict(ck['model'])
         bank.append(layer.to(device).eval().requires_grad_(False))
         ids.append(digest(path))
@@ -123,7 +129,7 @@ def freeze(args, training):
     if args.coordinated and args.stage == 1:
         raise ValueError('新实验沿用已训练好的 q1')
     bank, ids = frozen_prefix(args.out, hashes, args.stage-int(training), args.device,
-                              coordinated=args.coordinated, partial=partial)
+                              coordinated=args.coordinated, partial=partial, anchored=getattr(args, 'anchored', False))
     args.phase = 'check'
     geo, _, records, config, _, identity = codec(args, SCENES[:2])
     name = args.scene
