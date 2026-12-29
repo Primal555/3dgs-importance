@@ -159,6 +159,48 @@ def _resolve_device(torch, requested):
     return device
 
 
+def _ldpc_pair(config, device):
+    """单次交付的 LDPC。低码率按 TS 38.212 5.4.2 从去掉填充的缓冲区循环取位。"""
+    from sionna.phy.fec.ldpc import LDPC5GEncoder, LDPC5GDecoder
+
+    q, n, k = config.bits_per_symbol, config.n, config.k
+    settings = dict(precision="single", device=str(device))
+    decode = dict(num_iter=config.decoder_iterations, hard_out=True, return_infobits=True)
+    if k != 4096 or n <= 3 * k:
+        encoder = LDPC5GEncoder(k, n, num_bits_per_symbol=q, **settings)
+        return encoder, LDPC5GDecoder(encoder, **decode, **settings)
+
+    import torch
+
+    # Sionna 限制 BG1 原生输出长度。用两个重叠窗口访问同一码字的完整母码，
+    # 只发从位置 0 开始的 n 位。第二窗口仅用于访问尾部，不产生反馈或额外帧。
+    length = 3 * k
+    base = LDPC5GEncoder(k, length, **settings)
+    inverse = LDPC5GDecoder(base, harq_mode=True, **decode, **settings)
+    size = base.n_cb_comp
+    start = base.get_start_positions_comp([1])[0]
+    if not 0 < start <= length <= size <= start + length:
+        raise ValueError("Sionna 的母码窗口未完整覆盖速率匹配缓冲区")
+    positions = torch.arange(n, device=device) % size
+    positions = torch.where(positions < length, positions, positions - start + length)
+    interleaved = positions.reshape(q, -1).T.contiguous().view(-1)
+
+    def encode(bits):
+        windows = base(bits, rv=[0, 1]).flatten(1)
+        return windows.index_select(1, interleaved)
+
+    def decode_llrs(llrs):
+        # 撤销交织。同一比特的不同观测在软判决域相加，未传位置填 0。
+        flat = llrs.reshape(len(llrs), -1, q).transpose(1, 2).reshape(len(llrs), n)
+        buf = torch.nn.functional.pad(flat, (0, (-n) % size)).reshape(len(llrs), -1, size).sum(1)
+        windows = llrs.new_zeros((len(llrs), 2, length))
+        windows[:, 0] = buf[:, :length]
+        windows[:, 1, length-start:size-start] = buf[:, length:]
+        return inverse(windows, rv=[0, 1])
+
+    return encode, decode_llrs
+
+
 def transmit_file(source, destination, *, config: LinkConfig, snr_db: float, seed: int,
                   noiseless: bool = False, progress: Callable[[dict], None] | None = None,
                   noise_batch_size: int | None = None) -> dict:
@@ -195,7 +237,6 @@ def transmit_file(source, destination, *, config: LinkConfig, snr_db: float, see
     try:
         import numpy as np
         import torch
-        from sionna.phy.fec.ldpc import LDPC5GEncoder, LDPC5GDecoder
         from sionna.phy.mapping import Constellation, Mapper, Demapper
         from sionna.phy.channel import AWGN
     except ImportError as error:
@@ -204,10 +245,7 @@ def transmit_file(source, destination, *, config: LinkConfig, snr_db: float, see
     if version != "2.2.0":
         raise RuntimeError(f"数字链路要求 Sionna==2.2.0，当前为 {version}")
     device = _resolve_device(torch, config.device)
-    encoder = LDPC5GEncoder(config.k, config.n, num_bits_per_symbol=config.bits_per_symbol,
-                            precision="single", device=str(device))
-    decoder = LDPC5GDecoder(encoder, num_iter=config.decoder_iterations, hard_out=True,
-                            return_infobits=True, precision="single", device=str(device))
+    encoder, decoder = _ldpc_pair(config, device)
     constellation = Constellation("qam", config.bits_per_symbol, normalize=True,
                                    precision="single", device=str(device))
     mapper = Mapper(constellation=constellation, device=str(device))

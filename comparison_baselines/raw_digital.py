@@ -9,6 +9,7 @@ import time
 import traceback
 
 from .digital_link import LinkConfig, file_channel_cost, transmit_file
+from .mcs import NOISE_BATCH, REFERENCE, SNRS, describe, read_policy
 from .packing import sha256_file
 from .run import ROOT, _dataset_identity, _json, _read, _subprocess_environment, summarize_trials
 
@@ -17,10 +18,9 @@ SCENES = ('truck', 'train', 'playroom', 'drjohnson', 'bonsai', 'garden', 'counte
           'kitchen', 'room', 'stump', 'bicycle', 'flowers', 'treehill')
 METHODS = ('fcgs_0.0001', 'fcgs_0.0002', 'fcgs_0.0004', 'fcgs_0.0008', 'fcgs_0.0016',
            'mesongs_c1', 'mesongs_c3')
-SNRS = (10, 5, 8, 12, 15)
 SEEDS = (42, 43, 44, 45)
 LINK = LinkConfig(batch_size=96)
-NOISE_BATCH = 32
+FIXED = {snr: (REFERENCE, LINK) for snr in (10, 5, 8, 12, 15)}
 
 
 def source_dir(root, scene):
@@ -31,7 +31,7 @@ def source_dir(root, scene):
     return root / 'data/mipnerf360' / scene
 
 
-def plan_for(root, camera_plan, train_scene):
+def plan_for(root, camera_plan, train_scene, links=FIXED):
     records = _read(camera_plan)['scene_records']
     records['train'] = _read(train_scene)
     scenes = {}
@@ -47,9 +47,11 @@ def plan_for(root, camera_plan, train_scene):
             raise FileNotFoundError(f'{source} 或 {ply}')
         scenes[name] = dict(source=str(source), ply=str(ply), camera_names=names,
                             source_bytes=ply.stat().st_size, source_mtime_ns=ply.stat().st_mtime_ns)
-    return dict(scenes=scenes, methods=list(METHODS), snrs=sorted(SNRS), seeds=list(SEEDS),
+    link = (asdict(LINK) if links == FIXED else
+            {str(snr): describe(mode, cfg.batch_size) for snr, (mode, cfg) in links.items()})
+    return dict(scenes=scenes, methods=list(METHODS), snrs=sorted(links), seeds=list(SEEDS),
                 resolution=2, images='images', white_background=False, camera_split='test',
-                link=asdict(LINK), noise_batch_size=NOISE_BATCH, arq=False, pretrained_weights='shared',
+                link=link, noise_batch_size=NOISE_BATCH, arq=False, pretrained_weights='shared',
                 snr_definition='Es/N0', cost_unit='complex channel uses per delivery',
                 quality_conditioning='successful_file_delivery', mesongs_iterations=0,
                 camera_plan=str(camera_plan), train_scene=str(train_scene))
@@ -97,7 +99,7 @@ def codec_parameters(args, method):
     return 'gs_mesongs', 'mesongs_adapter', args.root / 'comparison_baselines/MesonGS'
 
 
-def payload_for(args, folder, method, scene):
+def payload_for(args, folder, method, scene, links=FIXED):
     encoded = folder / 'encoded'
     payload = encoded / 'bins.zip'
     config = method.split('_')[1]
@@ -120,9 +122,14 @@ def payload_for(args, folder, method, scene):
     if method.startswith('mesongs_') and (meta['iterations'] or meta['resolution'] != 2
             or meta['images'] != 'images' or meta['white_background'] or meta['source'] != scene['source']):
         raise ValueError(f'MesonGS 相机或优化设置不一致，{encoded}')
+    size = payload.stat().st_size
     sender = dict(method=method, payload_sha256=sha256_file(payload), input_sha256=meta['input_sha256'],
-                  point_count=meta['point_count'], source_gaussians=meta['input_point_count'],
-                  **file_channel_cost(payload.stat().st_size, LINK))
+                  point_count=meta['point_count'], source_gaussians=meta['input_point_count'], source_bytes=size)
+    if links == FIXED:
+        sender.update(file_channel_cost(size, LINK))
+    else:
+        sender['cost_by_snr'] = {str(s): dict(mode=mode, **file_channel_cost(size, cfg))
+                                 for s, (mode, cfg) in links.items()}
     path = folder / 'sender.json'
     if path.exists() and _read(path) != sender:
         raise ValueError(f'已保存的码流发生变化，{folder}')
@@ -166,10 +173,10 @@ def quality_for(args, folder, scene, sender):
     return quality['metrics']
 
 
-def validate_link(link, sender, snr, seed):
+def validate_link(link, sender, snr, seed, config=LINK):
     if (link['source_sha256'] != sender['payload_sha256'] or link['snr_db'] != snr or link['seed'] != seed
-            or link['config'] != asdict(LINK) or link['noise_batch_size'] != NOISE_BATCH or link['noiseless']
-            or any(link[k] != v for k, v in file_channel_cost(sender['source_bytes'], LINK).items())):
+            or link['config'] != asdict(config) or link['noise_batch_size'] != NOISE_BATCH or link['noiseless']
+            or any(link[k] != v for k, v in file_channel_cost(sender['source_bytes'], config).items())):
         raise ValueError('数字交付的码流、种子或计费参数与计划不符')
     if link['status'] == 'success':
         if (link['crc_error_blocks'] or link['failure_reasons'] or link['bit_errors']
@@ -192,40 +199,49 @@ def write_csv(path, rows):
     os.replace(temp, path)
 
 
-def export(out, groups):
+def export(out, groups, links=FIXED):
     trials, summary = [], []
     for (name, method), (sender, items) in groups.items():
         if not items:
             continue
         common = dict(scene=name, method=method, source_gaussians=sender['source_gaussians'],
                       received_gaussians=sender['point_count'], payload_bytes=sender['source_bytes'],
-                      payload_sha256=sender['payload_sha256'], codewords=sender['codewords'],
-                      total_channel_uses=sender['total_channel_uses'])
+                      payload_sha256=sender['payload_sha256'])
+        by_snr = {}
         for item in items:
-            row = {**common, **item}
+            snr = item['snr_db']
+            if snr not in by_snr:
+                mode, cfg = links[snr]
+                cost = file_channel_cost(sender['source_bytes'], cfg)
+                by_snr[snr] = dict(mode=mode, k=cfg.k, n=cfg.n, bits_per_symbol=cfg.bits_per_symbol,
+                                   rate=cfg.k/cfg.n, codewords=cost['codewords'],
+                                   total_channel_uses=cost['total_channel_uses'])
+            if by_snr[snr]['total_channel_uses'] != item['total_channel_uses']:
+                raise ValueError(f'{name} {method} {snr} dB 实发成本与文件账本不一致')
+            row = {**common, **by_snr[snr], **item}
             row.update(row.pop('metrics') or {})
             trials.append(row)
         for group in sorted(summarize_trials(items), key=lambda x: x['snr_db']):
-            summary.append(dict(**common, snr_db=group['snr_db'], trials=group['trials'],
+            summary.append(dict(**common, **by_snr[group['snr_db']], snr_db=group['snr_db'], trials=group['trials'],
                                 successes=group['successes'], success_rate=group['success_rate'],
                                 complete=group['trials'] == len(SEEDS),
                                 quality_conditioning=group['quality_conditioning'],
                                 **(group['metrics'] or {})))
     write_csv(out / 'trials.csv', trials)
     write_csv(out / 'comparison.csv', summary)
-    status = dict(trials=len(trials), planned_trials=len(SCENES)*len(METHODS)*len(SNRS)*len(SEEDS),
+    status = dict(trials=len(trials), planned_trials=len(SCENES)*len(METHODS)*len(links)*len(SEEDS),
                   complete_rows=sum(r['complete'] for r in summary), payloads=len(groups),
                   successes=sum(r['status'] == 'success' for r in trials))
     _json(out / 'progress.json', status)
     return status
 
 
-def deliver(folder, snr, seed):
+def deliver(folder, snr, seed, config):
     import torch
 
     dst = folder / ('received.zip' if not (folder / 'received.zip').exists() else 'check.zip')
     torch.cuda.reset_peak_memory_stats()
-    link = transmit_file(folder / 'encoded/bins.zip', dst, config=LINK, snr_db=snr,
+    link = transmit_file(folder / 'encoded/bins.zip', dst, config=config, snr_db=snr,
                          seed=seed, noise_batch_size=NOISE_BATCH)
     link.update(peak_mib=torch.cuda.max_memory_allocated() / 2**20,
                 codewords_per_second=link['codewords'] / link['elapsed_seconds'])
@@ -234,24 +250,24 @@ def deliver(folder, snr, seed):
     return link
 
 
-def run_method(args, groups, scene, name, method):
+def run_method(args, groups, scene, name, method, links):
     folder = args.out / 'results' / name / method
     folder.mkdir(parents=True, exist_ok=True)
-    sender = payload_for(args, folder, method, scene)
+    sender = payload_for(args, folder, method, scene, links)
     items = []
     groups[name, method] = (sender, items)
     metrics = None
-    for snr in SNRS:
+    for snr, (mode, config) in links.items():
         for i, seed in enumerate(SEEDS):
             report = folder / 'links' / f'snr_{snr}' / f'trial_{i}.json'
             fresh = not report.exists()
             if fresh:
-                link = deliver(folder, snr, seed)
-                validate_link(link, sender, snr, seed)
+                link = deliver(folder, snr, seed, config)
+                validate_link(link, sender, snr, seed, config)
                 _json(report, link)
             else:
                 link = _read(report)
-                validate_link(link, sender, snr, seed)
+                validate_link(link, sender, snr, seed, config)
             ok = link['status'] == 'success'
             if ok and metrics is None:
                 metrics = quality_for(args, folder, scene, sender)
@@ -264,16 +280,19 @@ def run_method(args, groups, scene, name, method):
                                   'crc_error_blocks', 'ber', 'block_error_rate', 'elapsed_seconds',
                                   'peak_mib', 'codewords_per_second')}))
             if fresh:
-                print(name, method, snr, i, link['status'], link['total_channel_uses'],
+                print(name, method, snr, mode, i, link['status'], link['total_channel_uses'],
                       round(link['elapsed_seconds'], 2), flush=True)
-                export(args.out, groups)
+                export(args.out, groups, links)
     (folder / 'received.zip').unlink(missing_ok=True)
-    export(args.out, groups)
+    export(args.out, groups, links)
     (folder / 'error.json').unlink(missing_ok=True)
 
 
 def run(args):
-    plan = plan_for(args.root, args.camera_plan, args.train_scene)
+    links = read_policy(args.mcs_policy) if args.mcs_policy else FIXED
+    plan = plan_for(args.root, args.camera_plan, args.train_scene, links)
+    if args.mcs_policy:
+        plan['policy_sha256'] = sha256_file(args.mcs_policy)
     path = args.out / 'plan.json'
     if path.exists() and plan != _read(path):
         raise ValueError('批次参数或输入已变，请核对输出目录')
@@ -290,7 +309,7 @@ def run(args):
             print(time.strftime('%F %T'), name, method, flush=True)
             try:
                 scene = prepare_scene(folder.parent, plan['scenes'][name])
-                run_method(args, groups, scene, name, method)
+                run_method(args, groups, scene, name, method, links)
             except Exception:
                 traceback.print_exc()
                 _json(folder / 'error.json', dict(attempt=attempt + 1, error=traceback.format_exc()))
@@ -298,7 +317,7 @@ def run(args):
         pending = retry
         if not pending:
             break
-    status = export(args.out, groups)
+    status = export(args.out, groups, links)
     if pending or status['trials'] != status['planned_trials']:
         raise RuntimeError(f'待复核的场景和方法，{pending}')
     _json(args.out / 'complete.json', status)
@@ -310,6 +329,7 @@ def main():
     for key in ['root', 'camera-plan', 'train-scene', 'out', 'envs']:
         parser.add_argument('--' + key, type=lambda s: Path(s).resolve(), required=True)
     parser.add_argument('--eval-path', default='')
+    parser.add_argument('--mcs-policy', type=Path, help='七个信噪比的实测配置。缺省保留旧五档固定链路')
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     with (args.out / 'batch.lock').open('a') as lock:

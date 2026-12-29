@@ -5,12 +5,13 @@ from dataclasses import asdict
 import pytest
 
 from comparison_baselines.digital_link import file_channel_cost, transmit_file
-from comparison_baselines.raw_digital import LINK, METHODS, SCENES, SEEDS, SNRS, export, validate_link
+from comparison_baselines.raw_digital import FIXED, LINK, METHODS, SCENES, SEEDS, SNRS, export, validate_link
 
 
 def test_link_identity_and_failure_accounting(tmp_path):
     assert len(SCENES) == len(set(SCENES)) == 13 and 'train' in SCENES
-    assert len(SCENES) * len(METHODS) * len(SNRS) * len(SEEDS) == 1820
+    assert len(SCENES) * len(METHODS) * len(SNRS) * len(SEEDS) == 2548
+    assert len(SCENES) * len(METHODS) * len(FIXED) * len(SEEDS) == 1820
     sender = dict(source_gaussians=2541226, point_count=1575243, payload_sha256='abc',
                   **file_channel_cost(23249202, LINK))
     assert sender['total_channel_uses'] == 70298112
