@@ -38,12 +38,12 @@ class CoordinatedDirection(nn.Module):
 
     def __init__(self, stage, basis=None):
         super().__init__()
-        if stage not in (2, 3):
-            raise ValueError('协调方向仅用于 q2 和 q3')
+        if stage not in (1, 2, 3):
+            raise ValueError('方向保护需要 q1、q2 或 q3')
         self.stage = stage
         self.width = w = 16*stage
         self.rank = r = w//4
-        self.prefix_width = 16 if stage == 2 else 48
+        self.prefix_width = (0, 16, 48)[stage-1]
         if basis is None:
             basis = torch.eye(w)
         eye = torch.eye(w, device=basis.device, dtype=basis.dtype)

@@ -37,9 +37,15 @@ def verify_execution(model, scene, cached, args, out, *, max_layer=None):
         xyz = delivered_positions(data[..., :3].to(device), q_device, model.cfg)
         full, full_scales = model.encode(y, q_device, args.snr, xyz=xyz)
         for layer in range(1, layers+1):
-            z, scales = model.encode(y, q_device.clamp_max(layer), args.snr, xyz=xyz)
+            opts = dict(delivery_plan=q_device) if model.layer_config.joint_direction else {}
+            z, scales = model.encode(y, q_device.clamp_max(layer), args.snr, xyz=xyz, **opts)
             prefix = full[..., :model.prefix_widths[layer]]
             torch.testing.assert_close(z, prefix, atol=2e-6, rtol=1e-6)
+            if opts:
+                # 截断接收的前缀时仍然使用同一份交付计划，包括原物理块的行序。
+                checked = model.undo_protection(prefix, plan=q_device, variance=0.)
+                torch.testing.assert_close(checked, model.undo_protection(full, plan=q_device, variance=0.)[
+                    ..., :model.prefix_widths[layer]], atol=2.e-6, rtol=1.e-6)
             torch.testing.assert_close(scales, full_scales[:, :layer], atol=0, rtol=0)
             errors.append(float((z-prefix).abs().max()))
         with tempfile.TemporaryDirectory(prefix='execution-', dir=out) as directory:

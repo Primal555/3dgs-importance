@@ -60,6 +60,7 @@ class LayerConfig:
     spatial_variant: str = 'base'
     low_modulation: bool = False
     directional_protection: bool = False
+    joint_direction: bool = False
     block_directional_power: bool = False
     sensitive_subspace: bool = False
     learned_q1_direction: bool = False
@@ -68,6 +69,11 @@ class LayerConfig:
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
+        if self.joint_direction and (self.rates != THREE_RATES or self.spatial_variant != 'split'
+                or not self.attribute_context or not self.wire_repair or self.directional_protection
+                or self.learned_q1_direction or self.symbol_power != 'none' or self.q1_layout != 'plain'
+                or self.q2_proxy_samples or self.cooperative_through):
+            raise ValueError('三档联合方向保护需要独立的双分支信道、码字修复及属性邻域')
         if self.q1_layout != 'plain' and (self.q1_layout not in q1_symbol_layout.ARMS
                 or self.spatial_variant != 'split' or self.learned_q1_direction
                 or self.directional_protection or self.rates != THREE_RATES):
@@ -170,6 +176,8 @@ class LayerConfig:
             del config['low_modulation']
         if not self.directional_protection:
             del config['directional_protection']
+        if not self.joint_direction:
+            del config['joint_direction']
         if not self.block_directional_power:
             del config['block_directional_power']
         if not self.sensitive_subspace:
@@ -346,6 +354,10 @@ class LayeredAttributeCodec(nn.Module):
                         self.attribute_context[j-1].cooperation = CooperativeIncrement(
                             j, self.prefix_widths[j-1], self.prefix_widths[j])
         self.protection = None
+        if c.joint_direction:
+            from .joint_direction import layers
+            with torch.random.fork_rng(devices=[]):
+                self.protection = layers()
         if c.directional_protection:
             with torch.random.fork_rng(devices=[]):
                 if c.sensitive_subspace:
@@ -469,7 +481,7 @@ class LayeredAttributeCodec(nn.Module):
         return total / samples
 
     def encode(self, y, q, snr, *, first_block=0, q2_proxy=None, xyz=None, q2_adjust=None, graph=None,
-               encoding_details=None, source_attributes=None):
+               encoding_details=None, source_attributes=None, delivery_plan=None):
         """Encode a fixed delivery plan; each layer uses its actual donors.
 
         Progressive reception caps this plan at a layer boundary. It preserves
@@ -568,7 +580,13 @@ class LayeredAttributeCodec(nn.Module):
         if self.protection is not None:
             if encoding_details is not None:
                 encoding_details['canonical'] = torch.cat(segments, -1)
-            if self.layer_config.sensitive_subspace:
+            if self.layer_config.joint_direction:
+                from .joint_direction import transform
+                if delivery_plan is not None and not torch.equal(delivery_plan.clamp_max(highest), q):
+                    raise ValueError('保护分组与截断前缀的原始交付计划不一致')
+                segments = transform(self.protection, segments, q if delivery_plan is None else delivery_plan,
+                                     details=encoding_details)
+            elif self.layer_config.sensitive_subspace:
                 segments[0] = self.protection[0](segments[0], graph, active, snr)
                 if encoding_details is not None:
                     encoding_details['direction_graph'] = graph
@@ -578,7 +596,7 @@ class LayeredAttributeCodec(nn.Module):
         gains = torch.stack(scales, 1)
         return signal, gains
 
-    def undo_protection(self, signal, *, graph=None, active=None, snr=None):
+    def undo_protection(self, signal, *, graph=None, active=None, snr=None, plan=None, variance=None, details=None):
         if self.protection is None or not signal.shape[-1]:
             return signal
         if self.layer_config.sensitive_subspace:
@@ -587,10 +605,16 @@ class LayeredAttributeCodec(nn.Module):
             return torch.cat((restored, signal[..., cut:]), dim=-1)
         count = self.prefix_widths.index(signal.shape[-1])
         parts = signal.split(self.segment_widths[:count], dim=-1)
+        if self.layer_config.joint_direction:
+            from .joint_direction import transform
+            if plan is None or variance is None:
+                raise ValueError('逆变换需要本次交付的档位布局和接收端噪声方差')
+            return torch.cat(transform(self.protection, parts, plan, variance, details), dim=-1)
         return torch.cat([layer.inverse(z) for layer, z in zip(self.protection, parts)], -1)
 
     def receive(self, received, scales, q, xyz, snr, *, neighbor=True, noise_variance=None, wire_target=None,
-                wire_details=None, context_mode='full', context_focus=None, prefix_trace=None, graph=None):
+                wire_details=None, context_mode='full', context_focus=None, prefix_trace=None, graph=None,
+                delivery_plan=None):
         validate_tiers(q, self.layer_config.layer_count)
         highest = int(q.max())
         if (received.shape != (*q.shape, self.prefix_widths[highest]) or
@@ -607,7 +631,12 @@ class LayeredAttributeCodec(nn.Module):
         if self.protection is not None:
             if graph is None and self.layer_config.sensitive_subspace:
                 graph = neighborhood(self.neighbor, xyz, q > 0)
-            signal = self.undo_protection(signal, graph=graph, active=q > 0, snr=snr)
+            if delivery_plan is not None and not torch.equal(delivery_plan.clamp_max(highest), q):
+                raise ValueError('收到的前缀与交付计划不一致')
+            signal = self.undo_protection(signal, graph=graph, active=q > 0, snr=snr,
+                                          plan=q if delivery_plan is None else delivery_plan,
+                                          variance=10**(-snr/10)/2 if noise_variance is None else noise_variance,
+                                          details=wire_details)
             if wire_details is not None:
                 wire_details['canonical_received'] = signal
         if self.symbol_power is not None:

@@ -61,7 +61,7 @@ def arguments():
     return parser
 
 
-def base_state(folder, stage):
+def base_state(folder, stage, *, integrated=False):
     """核对阶段末步、训练身份以及先前各档的所有冻结权重。"""
     hashes, prior = [], None
     for level in range(1, stage+1):
@@ -72,6 +72,8 @@ def base_state(folder, stage):
         hashes.append(h)
         state = load(path)
         p = state['plan']
+        if bool(p['channel'].get('joint_direction')) != integrated:
+            raise ValueError('属性底座的方向保护配置与评估模式不一致')
         ready = sum(s['steps'] for s in p['schedule'] if s['stage'] <= level)
         if (p['channel'].get('spatial_variant') != 'split' or not p.get('surface_consistency')
                 or p['settings']['train_scenes'] != list(TRAIN) or state['progress']['step'] != ready
@@ -80,6 +82,8 @@ def base_state(folder, stage):
         if prior is not None:
             allowed = tuple(f'{name}.{level-1}.' for name in
                             ('encoders', 'decoders', 'attribute_context', 'wire_repair.layers'))
+            if integrated:
+                allowed += (f'protection.{level-1}.',)
             if (prior['plan'] != p or prior['state'].keys() != state['state'].keys()
                     or any(not torch.equal(v, prior['state'][k]) for k, v in state['state'].items()
                            if not k.startswith(allowed))):
@@ -121,7 +125,7 @@ def frozen_prefix(out, hashes, through, device, *, coordinated=False, partial=No
     return bank, ids
 
 
-def freeze(args, training):
+def freeze(args, training, *, integrated=False):
     partial = getattr(args, 'partial_normalization', False)
     if getattr(args, 'anchored', False) and not (partial and args.coordinated):
         raise ValueError('公共方向起点实验使用协调增强层和半归一化')
@@ -131,11 +135,17 @@ def freeze(args, training):
     torch.manual_seed(42)
     torch.set_num_threads(4)
     torch.backends.cuda.matmul.allow_tf32 = False
-    state, hashes = base_state(args.base, args.stage)
+    if integrated and (training or args.coordinated or partial):
+        raise ValueError('联合训练的方向参数随各档信道检查点一起加载')
+    state, hashes = (base_state(args.base, args.stage, integrated=True) if integrated
+                     else base_state(args.base, args.stage))
     if args.coordinated and args.stage == 1:
         raise ValueError('新实验沿用已训练好的 q1')
-    bank, ids = frozen_prefix(args.out, hashes, args.stage-int(training), args.device,
-                              coordinated=args.coordinated, partial=partial, anchored=getattr(args, 'anchored', False))
+    if integrated:
+        bank, ids = [], []
+    else:
+        bank, ids = frozen_prefix(args.out, hashes, args.stage-int(training), args.device,
+                                  coordinated=args.coordinated, partial=partial, anchored=getattr(args, 'anchored', False))
     args.phase = 'check'
     geo, _, records, config, _, identity = codec(args, SCENES[:2])
     name = args.scene

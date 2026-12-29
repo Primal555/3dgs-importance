@@ -96,7 +96,7 @@ def decode_cached(model, scene, cached, layouts, snr, seed, *, noiseless=False, 
                 z = wire['received'][active].double()
                 if z.numel() != 2*n:
                     raise ValueError('symbol statistics require a uniform finite noiseless prefix')
-                if model.layer_config.block_directional_power:
+                if model.layer_config.block_directional_power or model.layer_config.joint_direction:
                     from .directional_protection import block_transfer
                     for j, (lo, hi) in enumerate(zip(model.prefix_widths, model.prefix_widths[1:]), 1):
                         if hi > z.shape[-1]:

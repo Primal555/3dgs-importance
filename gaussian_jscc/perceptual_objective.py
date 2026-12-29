@@ -95,12 +95,15 @@ class PerceptualMultiViewRenderTask(MultiViewRenderTask):
         self.anchor_reference, self.anchor_weight = anchor_reference, anchor_weight
         self.objective = objective
         self.components = []
+        self.image_probe = None
 
     def _terms(self, scene):
         from .rendering import render
         self.components = []
-        for camera in self.cameras:
+        for index, camera in enumerate(self.cameras):
             image = render(scene, camera, self.degree, self.white_background)
+            if self.image_probe is not None:
+                self.image_probe(index, image, scene)
             loss, terms = self.objective(image, self.reference.get(camera, scene.device))
             if self.photo_rgb_weight:
                 photo = camera.original_image[:3].to(image)

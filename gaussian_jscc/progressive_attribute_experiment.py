@@ -96,6 +96,11 @@ def parser():
                    help='方向辅助损失只更新方向头，主重建损失仍更新完整信道收发器')
     p.add_argument('--pause-after-q1-bootstrap', action='store_true',
                    help='在 q1 预训练末步验证后保存并暂停，续训时移除此选项')
+    p.add_argument('--joint-direction', action='store_true',
+                   help='三档双分支 G2 从头训练，在线学习统一倍率的方向保护')
+    p.add_argument('--profile-joint', action='store_true', help='在真实输入上计时，保持权重和 RNG 状态')
+    p.add_argument('--joint-profile', type=Path, help='本机各档执行分片的实测记录')
+    p.add_argument('--stop-after-tier', type=int, choices=(1, 2), help='封存当前档后释放显卡执行坐标 JSCC 验证')
     p.add_argument('--directional-protection', action='store_true',
                    help='双分支收发器逐段等能量保护，在带噪渲染更新时抽取方向监督')
     p.add_argument('--dynamic-direction-from', metavar='Q1_BOOTSTRAP',
@@ -192,6 +197,13 @@ def surface_protocol():
 
 
 def validate_settings(args):
+    if (args.profile_joint or args.joint_profile or args.stop_after_tier) and not args.joint_direction:
+        raise ValueError('分阶段验收和吞吐测量需要 --joint-direction')
+    if args.joint_direction and (not args.three_tier_scratch or args.through_tier or args.directional_protection
+            or args.spatial_variant != 'split' or not args.surface_consistency or not args.stable_context_render
+            or not args.attribute_context or not args.wire_repair or not args.local_response_weight
+            or not args.bootstrap_finite_steps or not args.render_finite_steps or args.views_per_step < 4):
+        raise ValueError('统一方向保护需要三档双分支 G2、局部响应、有限符号轮换及至少四个视角')
     if min(args.spatial_render_groups, args.spatial_eval_groups) < 1 or (
             max(args.spatial_render_groups, args.spatial_eval_groups) > 1 and (
             not args.spatial_content or args.spatial_variant not in ('base', 'split')
@@ -331,6 +343,7 @@ def prepare(args):
                       spatial_prefix=bool(args.spatial_prefix_from), spatial_content=args.spatial_content,
                       message_mode=args.message_mode, spatial_variant=args.spatial_variant,
                       directional_protection=args.directional_protection,
+                      joint_direction=args.joint_direction,
                       sensitive_subspace=args.sensitive_subspace,
                       block_directional_power=args.block_directional_power,
                       low_modulation=bool(args.low_modulation_from),
@@ -354,6 +367,7 @@ def prepare(args):
                                'render_contrast', 'contrast_reference', 'directional_protection', 'block_directional_power',
                                'q1_render_groups', 'spatial_render_groups', 'spatial_eval_groups',
                                'dynamic_direction_from', 'sensitive_subspace', 'direction_head_only',
+                               'joint_direction', 'profile_joint', 'joint_profile', 'stop_after_tier',
                                'pause_after_q1_bootstrap')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -495,6 +509,14 @@ def prepare(args):
             gradient_probe='weighted response and baseline auxiliary L2 norms at recovered latent; first batch on scene visits 1, 125, 250, ... per phase')
         for key in ('bootstrap_objective', 'objective'):
             plan[key] += ' + local_response_weight*local_response_loss'
+    if args.joint_direction:
+        from .joint_direction import protocol
+        from .directional_supervision import WIRE_TARGET
+        plan['joint_direction'] = protocol()
+        plan['wire_repair']['auxiliary'] = WIRE_TARGET
+        plan['power'] += ' + fixed relative gains and per-block increment energy conservation'
+        for key in ('objective', 'bootstrap_objective'):
+            plan[key] += ' + online calibrated efficiency, inverse damage and alignment for protection only'
     if args.directional_protection:
         from .directional_supervision import OBJECTIVE, WIRE_TARGET, protocol
         count = len(args.train_scenes)
@@ -652,7 +674,7 @@ def cache_scene(model, scene, *, local_response=False, response_teacher=None):
     return dict(batches=batches, blocks=blocks, training_batches=training_batches)
 
 
-def sample_blocks(blocks, count, visit, seed, *, with_indices=False):
+def sample_blocks(blocks, count, visit, seed, *, with_indices=False, resident=None):
     selected, previous_epoch, permutation = [], None, None
     for position in range((visit-1)*count, visit*count):
         epoch, offset = divmod(position, len(blocks))
@@ -661,20 +683,24 @@ def sample_blocks(blocks, count, visit, seed, *, with_indices=False):
             previous_epoch = epoch
         selected.append(int(permutation[offset]))
     items = [blocks[i] for i in selected]
-    data = pad_sequence(items, batch_first=True)
+    if resident is not None:
+        data = resident.index_select(0, torch.tensor(selected, device=resident.device))[:, :max(map(len, items))]
+    else:
+        data = pad_sequence(items, batch_first=True)
     active = torch.arange(data.shape[1])[None] < torch.tensor([len(b) for b in items])[:, None]
     return (data, active, selected) if with_indices else (data, active)
 
 
-def clean_response_loss(model, scene, pred, target, centers, seed):
+def clean_response_loss(model, scene, pred, target, centers, seed, responses=None):
     views, _ = color_directions(target[:, :3], scene.geometry, centers, 8, seed)
-    response, _ = local_response_loss(pred, target, scene.geometry, model, directions=views)
+    response, _ = local_response_loss(pred, target, scene.geometry, model, directions=views, responses=responses)
     return response
 
 
 def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tier=None,
                     response_centers=None, response_seed=None, gradient_probe=None, shape_coverage=None,
-                    noiseless=False, reconstruction=None, surface_batch=None, render_chunks=None):
+                    noiseless=False, reconstruction=None, surface_batch=None, render_chunks=None,
+                    joint_update=None):
     from .semantic_attribute_codec import attribute_objective
     latent_end = 59 + model.cfg.latent_dim
     f, y, active = data[..., :59], data[..., 59:latent_end], q > 0
@@ -711,7 +737,10 @@ def batch_objective(model, scene, data, q, cameras, scales, args, *, grouped_tie
                               block_energy_peak_relative_error=float(error.max()))
     if getattr(args, 'local_response_weight', 0.):
         target = data[..., latent_end:][active]
-        response = clean_response_loss(model, scene, pred[active], target, response_centers, response_seed)
+        responses = [] if joint_update is not None else None
+        response = clean_response_loss(model, scene, pred[active], target, response_centers, response_seed, responses)
+        if joint_update is not None:
+            joint_update.observe(None, wire, attributes=pred[active][:, 3:], responses=responses)
         weighted = args.local_response_weight*response
         if gradient_probe is not None and 'baseline_latent_grad_norm' not in gradient_probe and torch.is_grad_enabled():
             for key, objective in [('baseline', auxiliary), ('response', weighted)]:
@@ -818,6 +847,10 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
     grouped_tier = layout if args.grouped_attribute_supervision else None
     options = dict(grouped_tier=grouped_tier, noiseless=noiseless)
     probe = {}
+    online = getattr(args, 'joint_direction', False) and not noiseless
+    if online:
+        from .joint_direction_training import JointDirectionUpdate
+        direction_seed = 2**33 + args.seed + 1000003*global_step
     recalibrate = bool(getattr(args, 'wire_recalibrate_from', None)) and layer > 1
     measure = not noiseless and visit % 125 in (1, 5)
     if recalibrate:
@@ -827,12 +860,16 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         options.update(response_centers=centers, response_seed=args.seed+900001*global_step,
                        gradient_probe=probe if visit == 1 or visit % 125 == 0 else None)
     if phase['phase'] == 'bootstrap':
+        if online:
+            update = JointDirectionUpdate(model, layer, args.snr, direction_seed)
+            options['joint_update'] = update
         if (args.message_mode == tier_messages.MODE or recalibrate) and measure:
             probe['measure_wire_ratio'] = True
             options['gradient_probe'] = probe
         directional = direction_calibration is not None and getattr(args, 'sensitive_subspace', False)
         sample = sample_blocks(cache['blocks'], scene.record['blocks_per_batch'], visit,
                                args.seed+index*1009+layer*100003,
+                               resident=cache.get('resident') if not mixed and getattr(args, 'gpu_samples', True) else None,
                                with_indices=shape_weight is not None or contrast is not None or directional)
         data, active = sample[:2]
         if shape_weight is not None:
@@ -841,6 +878,8 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         if mixed:
             generator = torch.Generator().manual_seed(args.seed + 1009*visit + 100003*layer + index)
             q = sample_layout(data, active, layer, scene.geometry.span, generator)
+            if online:
+                data = data.to(device)
             data = masked_batch(model, data, q, local_response=bool(args.local_response_weight))
             probe['tier_counts'] = torch.bincount(q[active], minlength=4).tolist()
         if directional:
@@ -858,14 +897,14 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         if directional:
             update.observe(raw, q, obs[2])
         loss.backward()
-        if directional:
+        if directional or online:
             probe['directional'] = update.finish()
         if contrast is not None:
             probe['render_contrast'] = add_contrast(model, contrast, scene, cameras, args.render_contrast,
                                                     contrast_seed, sample=(data, q, sample[2]))
         return loss.detach(), {**{k+'_loss': float(v.detach()) for k, v in terms.items()}, **probe}
     layout_seed = args.seed+visit*1009+index
-    batches = cache['training_batches']
+    batches = cache.get('resident_batches', cache['training_batches'])
     if mixed:
         layouts = scene_layout(scene, layer, layout_seed)
         counts = sum(torch.bincount(q[ids >= 0], minlength=4) for q, ids in zip(layouts, scene.group_ids))
@@ -874,7 +913,7 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         layouts = layout_for(scene, layout, layout_seed, layers=model.layer_config.layer_count)
     contexts = None
     groups = max(getattr(args, 'q1_render_groups', 1), getattr(args, 'spatial_render_groups', 1))
-    if groups > 1:
+    if groups > 1 or online:
         batches, layouts, contexts = group_render_batches(batches, layouts, groups)
     if mixed:
         batches = [masked_batch(model, data, q, local_response=bool(args.local_response_weight))
@@ -896,7 +935,9 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         else:
             task = DirectionalUpdate(task, model, layer, scene, cameras, args.snr, seed, direction_calibration)
 
-    if direction_calibration is not None or groups > 1:
+    if online:
+        task = JointDirectionUpdate(model, layer, args.snr, direction_seed, task=task, cameras=cameras, scene=scene)
+    if direction_calibration is not None or groups > 1 or online:
         if getattr(args, 'surface_consistency', False):
             if mixed:
                 planes = [{} for _ in batches]
@@ -912,6 +953,8 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
                                      render_chunks=chunks, **options)
             if direction_calibration is not None and torch.is_grad_enabled():
                 task.observe(result[0], q, obs[2], q1_chunks=chunks)
+            if online and torch.is_grad_enabled():
+                task.observe(result[0], obs[2])
             return result
     elif feedback:
         from .noise_render_feedback import NoiseRenderTask, paired_batch
@@ -948,7 +991,7 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
     loss, metrics = full_scene_step(model, list(zip(batches, layouts)), scene.geometry, args.snr,
         'none' if noiseless else 'awgn', task, attr_weight=1., mode='replay', profile=True,
         **render_geometry_batches(model.semantic, scene, forward, contexts, batch_count=len(batches)))
-    if direction_calibration is not None:
+    if direction_calibration is not None or online:
         metrics['directional'] = task.finish()
         # 逐点方案的方向梯度与主损失分别记账。
         if 'weighted_loss' in metrics['directional']:
@@ -1400,6 +1443,11 @@ def run(args, max_updates, semantic, source, plan):
              ['self-test', '--device', args.digital_device, '--snr-db', 30], out/'digital_preflight.log')
     host.record('ready')
     host.check_gpu(progress['step'])
+    if args.joint_direction and device.type == 'cuda':
+        from .joint_direction_profile import prepare_runtime
+        if args.profile_joint:
+            return prepare_runtime(model, train_scenes, caches, scales, args, out, train_update)
+        prepare_runtime(model, train_scenes, caches, scales, args, out)
     cycles = {}
     tier_phases = {}
     for pi, phase in enumerate(plan['schedule']):
@@ -1452,6 +1500,18 @@ def run(args, max_updates, semantic, source, plan):
     refresh_at = plan.get('wire_recalibration', {}).get('after_bootstrap_step')
     for pi in range(progress['phase_index'], len(plan['schedule'])):
         phase = plan['schedule'][pi]
+        if args.joint_profile:
+            profile = json.loads(args.joint_profile.read_text(encoding='utf8'))
+            if profile['gpu'] != torch.cuda.get_device_name(device):
+                raise ValueError('换卡后需要重新实测并行度')
+            chosen = profile['tiers'][str(phase['stage'])]
+            args.gpu_samples = bool(chosen['bootstrap_groups'])
+            args.spatial_render_groups = chosen['render_groups']
+            model.spatial_eval_groups = args.spatial_eval_groups = chosen['eval_groups']
+            print(f"q{phase['stage']} GPU抽样 {args.gpu_samples}，每次合并渲染 {args.spatial_render_groups} 批，"
+                  f"验证 {args.spatial_eval_groups} 批", flush=True)
+            execution_check['runtime_by_tier'] = profile['tiers']
+            json_write(out/'execution_check.json', execution_check)
         joint = phase['stage'] == 'joint'
         tasks = tier_phases[pi]
         optimizer = configure_stage(model, phase['stage'], phase['lr'])
@@ -1530,7 +1590,7 @@ def run(args, max_updates, semantic, source, plan):
             if phase['phase'] == 'bootstrap' and (step in plan.get('bootstrap_validation_steps', ()) or
                     (args.attribute_context and step == phase['steps'])):
                 label = 'joint' if joint else f'layer_{phase["stage"]:02d}'
-                if (args.noise_render_feedback or contrast is not None) and step == phase['steps']:
+                if (args.noise_render_feedback or contrast is not None or args.joint_direction) and step == phase['steps']:
                     checkpoint(label+'_bootstrap')
                 early_layout = (args.q2_sender_layout_from or args.cooperative_from) and step == min(plan['bootstrap_validation_steps'])
                 check_mixed = args.attribute_context and (step == phase['steps'] or early_layout)
@@ -1554,6 +1614,8 @@ def run(args, max_updates, semantic, source, plan):
             optimizer.zero_grad(set_to_none=True)
             if device.type == 'cuda':
                 torch.cuda.synchronize(device)
+                if args.joint_direction:
+                    torch.cuda.reset_peak_memory_stats(device)
             started = time.perf_counter()
             if power is not None:
                 power.collecting = power.strength_logit is not None
@@ -1582,7 +1644,7 @@ def run(args, max_updates, semantic, source, plan):
             if noiseless and power is not None:
                 for param in power.parameters():
                     param.grad = None
-            if args.directional_protection:
+            if args.directional_protection or args.joint_direction:
                 protection = model.protection[phase['stage']-1]
                 if noiseless:
                     # 即使解析梯度为零，Adam 动量也可能改变保护参数。
@@ -1595,7 +1657,7 @@ def run(args, max_updates, semantic, source, plan):
                      if args.stable_context_render and phase['phase'] == 'render' else float('inf'))
             norm = torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad],
                                                  limit, error_if_nonfinite=True)
-            if args.sensitive_subspace and 'directional' in metrics:
+            if (args.sensitive_subspace or args.joint_direction) and 'directional' in metrics:
                 # 主梯度与方向增量相加后共用一次全局裁剪，两个分量乘同一系数。
                 metrics['directional']['clip_factor'] = min(1., limit/(float(norm)+1.e-6))
             if args.spatial_content and (step == 1 or step % 250 == 0 or (
@@ -1648,6 +1710,8 @@ def run(args, max_updates, semantic, source, plan):
                 power.finish_step()
             if device.type == 'cuda':
                 torch.cuda.synchronize(device)
+                if args.joint_direction:
+                    metrics['update_peak_mib'] = torch.cuda.max_memory_allocated(device)/2**20
             progress['step'] += 1; progress['phase_step'] = step
             row = dict(step=progress['step'], phase=phase['phase'], layer=phase['stage'], phase_step=step,
                 scene=scene.name, grad_norm=float(norm), seconds=time.perf_counter()-started, **metrics)
@@ -1702,6 +1766,8 @@ def run(args, max_updates, semantic, source, plan):
                        stage if args.attribute_context else None)
         progress.update(phase_index=pi+1, phase_step=0, frozen=None)
         optimizer = None; checkpoint()
+        if args.stop_after_tier == phase['stage'] and phase['phase'] == 'render':
+            return dict(status='tier_complete', step=progress['step'])
     if state_digest(model.semantic.state_dict()) != plan['semantic_slot']['state_sha256']:
         raise RuntimeError('semantic model changed')
     checkpoint('final')

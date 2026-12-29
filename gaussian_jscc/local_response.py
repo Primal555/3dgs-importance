@@ -112,7 +112,7 @@ def directional_color_loss(pred, target, model, directions):
                      for i,c in enumerate('rgb')}}
 
 
-def local_response_loss(pred, target, geometry, model, views=4, directions=None):
+def local_response_loss(pred, target, geometry, model, views=4, directions=None, *, responses=None):
     """Mean RGB response MSE per active Gaussian/view/probe/background.
 
     pred/target are [active_N,D] normalized features, with padding/q0 already
@@ -122,10 +122,10 @@ def local_response_loss(pred, target, geometry, model, views=4, directions=None)
     """
     if model.cfg.position_delivery == 'learned':
         raise ValueError('local response requires float32 or quantized XYZ delivery; it does not train XYZ')
-    return isolated_attribute_response_loss(pred,target,geometry,model,views,directions)
+    return isolated_attribute_response_loss(pred,target,geometry,model,views,directions,responses=responses)
 
 
-def isolated_attribute_response_loss(pred, target, geometry, model, views=4, directions=None):
+def isolated_attribute_response_loss(pred, target, geometry, model, views=4, directions=None, *, responses=None):
     """Attribute-only isolated response; explicitly ignores predicted centers.
 
     Unlike the legacy guarded entrypoint this is also valid for XYZ carried
@@ -154,6 +154,8 @@ def isolated_attribute_response_loss(pred, target, geometry, model, views=4, dir
         probes = torch.cat((source_probes,decoded_probes),-2)
         teacher = response_terms(source,directions,source_chol,source_radius,source_radius,probes,model.cfg.sh_degree)
     received = response_terms(decoded,directions,decoded_chol,decoded_radius,source_radius,probes,model.cfg.sh_degree)
+    if responses is not None:
+        responses.extend(received[:2])
     black = (received[0]-teacher[0]).square().mean()
     white = (received[1]-teacher[1]).square().mean()
     return (black+white)*.5, {'local_black_mse':float(black.detach()),
