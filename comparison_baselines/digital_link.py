@@ -203,12 +203,12 @@ def _ldpc_pair(config, device):
 
 def transmit_file(source, destination, *, config: LinkConfig, snr_db: float, seed: int,
                   noiseless: bool = False, progress: Callable[[dict], None] | None = None,
-                  noise_batch_size: int | None = None) -> dict:
+                  noise_batch_size: int | None = None, execution_batch_size: int | None = None) -> dict:
     """传输一个文件；有效试验返回 success/failed，依赖或程序错误抛出异常。
 
     ``progress`` 接收含 completed_codewords、total_codewords 和 crc_error_blocks 的字典。
     无噪声模式仍实际执行 LDPC 编解码、QAM 映射和软解调。
-    调整 LDPC 分批时可固定 AWGN 的调用形状，保持同种子下的噪声配对。
+    迁移设备时可独立调整 LDPC 执行批量，固定 AWGN 分组并保留原始标定配置。
     """
     started = time.perf_counter()
     source, destination = Path(source).resolve(), Path(destination).resolve()
@@ -218,8 +218,14 @@ def transmit_file(source, destination, *, config: LinkConfig, snr_db: float, see
         raise FileNotFoundError(source)
     if not isinstance(config, LinkConfig):
         raise TypeError("config 必须是 LinkConfig")
+    batch = config.batch_size if execution_batch_size is None else execution_batch_size
+    if type(batch) is not int or batch < 1:
+        raise ValueError("execution_batch_size 必须为正整数")
+    if execution_batch_size is not None and noise_batch_size is None:
+        raise ValueError("调整执行批量时需要固定 noise_batch_size")
     if noise_batch_size is not None and (
-        type(noise_batch_size) is not int or noise_batch_size < 1 or config.batch_size % noise_batch_size
+        type(noise_batch_size) is not int or noise_batch_size < 1
+        or config.batch_size % noise_batch_size or batch % noise_batch_size
     ):
         raise ValueError("noise_batch_size 必须为 batch_size 的正整数因子")
     if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < 2**64:
@@ -271,8 +277,8 @@ def transmit_file(source, destination, *, config: LinkConfig, snr_db: float, see
             accounting = file_channel_cost(size, config)
             codewords = accounting['codewords']
             with torch.inference_mode():
-                for offset in range(0, codewords, config.batch_size):
-                    count = min(config.batch_size, codewords - offset)
+                for offset in range(0, codewords, batch):
+                    count = min(batch, codewords - offset)
                     packets = []
                     for _ in range(count):
                         payload, pending = pending[:payload_bytes], pending[payload_bytes:]
@@ -324,6 +330,7 @@ def transmit_file(source, destination, *, config: LinkConfig, snr_db: float, see
         "source": str(source), "destination": str(destination),
         "source_bytes": size, "source_sha256": source_hash, **received_info,
         "config": asdict(config), "snr_db": snr_db, "snr_definition": "Es/N0",
+        **({"execution_batch_size": batch} if execution_batch_size is not None else {}),
         **({"noise_batch_size": noise_batch_size} if noise_batch_size is not None else {}),
         "constellation_average_energy": 1.0, "noise_variance": 0.0 if noiseless else n0,
         "mean_complex_power": transmitted_energy / (completed * (config.n // config.bits_per_symbol)),

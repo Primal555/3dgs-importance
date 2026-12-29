@@ -20,7 +20,7 @@ def test_link_identity_and_failure_accounting(tmp_path):
                 failure_reasons=['crc32_mismatch'], **file_channel_cost(23249202, LINK))
     validate_link(link, sender, 8, 42)
     for key, bad in [('snr_db', 5), ('seed', 43), ('source_sha256', 'xyz'),
-                     ('total_channel_uses', 0), ('noiseless', True)]:
+                     ('total_channel_uses', 0), ('noiseless', True), ('execution_batch_size', 33)]:
         with pytest.raises(ValueError):
             validate_link({**link, key: bad}, sender, 8, 42)
     row = dict(method='mesongs_c1', snr_db=8, status='failed', metrics=None,
@@ -39,6 +39,29 @@ def test_noise_group_must_divide_ldpc_batch(tmp_path):
     source.write_bytes(b'abc')
     with pytest.raises(ValueError, match='noise_batch_size'):
         transmit_file(source, tmp_path / 'dest', config=LINK, snr_db=10, seed=42, noise_batch_size=19)
+    for noise, batch in ((None, 64), (32, 63), (32, 0), (32, True)):
+        with pytest.raises(ValueError):
+            transmit_file(source, tmp_path / 'dest', config=LINK, snr_db=10, seed=42,
+                          noise_batch_size=noise, execution_batch_size=batch)
+
+
+def test_execution_batch_keeps_noise_and_partial_tail(tmp_path):
+    pytest.importorskip('sionna.phy.fec.ldpc')
+    from comparison_baselines.digital_link import LinkConfig
+
+    source = tmp_path / 'source'
+    source.write_bytes(bytes(range(251)) * 2)
+    config = LinkConfig(k=512, n=768, batch_size=2, device='cpu')
+    def send(batch):
+        return transmit_file(source, tmp_path / str(batch), config=config, snr_db=12, seed=42,
+                             noise_batch_size=2, execution_batch_size=batch)
+
+    first, second = send(None), send(6)
+    assert first['codewords'] == 10 and second['execution_batch_size'] == 6
+    assert 'execution_batch_size' not in first
+    for field in ('config', 'noise_batch_size', 'coded_bit_errors', 'bit_errors', 'crc_error_blocks',
+                  'received_sha256', 'status', 'total_channel_uses'):
+        assert first[field] == second[field]
 
 
 def test_fcgs_ply_order_and_geometry(tmp_path):

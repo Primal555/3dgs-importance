@@ -80,6 +80,11 @@ def prepare_scene(folder, record):
 
 
 def worker(args, env_name, module, flags, log):
+    import torch
+
+    # 子进程独占当前执行阶段，归还 LDPC 在父进程中缓存的显存。
+    if torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
     python = args.envs / env_name / 'bin/python'
     env = _subprocess_environment(python)
     env.pop('PYTHONPATH', None)
@@ -174,6 +179,9 @@ def quality_for(args, folder, scene, sender):
 
 
 def validate_link(link, sender, snr, seed, config=LINK):
+    batch = link.get('execution_batch_size', config.batch_size)
+    if type(batch) is not int or batch < 1 or batch % NOISE_BATCH:
+        raise ValueError('LDPC 执行批量与固定噪声分组不匹配')
     if (link['source_sha256'] != sender['payload_sha256'] or link['snr_db'] != snr or link['seed'] != seed
             or link['config'] != asdict(config) or link['noise_batch_size'] != NOISE_BATCH or link['noiseless']
             or any(link[k] != v for k, v in file_channel_cost(sender['source_bytes'], config).items())):
@@ -236,13 +244,13 @@ def export(out, groups, links=FIXED):
     return status
 
 
-def deliver(folder, snr, seed, config):
+def deliver(folder, snr, seed, config, *, execution_batch_size=None):
     import torch
 
     dst = folder / ('received.zip' if not (folder / 'received.zip').exists() else 'check.zip')
     torch.cuda.reset_peak_memory_stats()
     link = transmit_file(folder / 'encoded/bins.zip', dst, config=config, snr_db=snr,
-                         seed=seed, noise_batch_size=NOISE_BATCH)
+                         seed=seed, noise_batch_size=NOISE_BATCH, execution_batch_size=execution_batch_size)
     link.update(peak_mib=torch.cuda.max_memory_allocated() / 2**20,
                 codewords_per_second=link['codewords'] / link['elapsed_seconds'])
     if dst.name == 'check.zip':
@@ -258,11 +266,12 @@ def run_method(args, groups, scene, name, method, links):
     groups[name, method] = (sender, items)
     metrics = None
     for snr, (mode, config) in links.items():
+        batch = getattr(args, 'ldpc_batches', {}).get(config.bits_per_symbol)
         for i, seed in enumerate(SEEDS):
             report = folder / 'links' / f'snr_{snr}' / f'trial_{i}.json'
             fresh = not report.exists()
             if fresh:
-                link = deliver(folder, snr, seed, config)
+                link = deliver(folder, snr, seed, config, execution_batch_size=batch)
                 validate_link(link, sender, snr, seed, config)
                 _json(report, link)
             else:
@@ -273,6 +282,7 @@ def run_method(args, groups, scene, name, method, links):
                 metrics = quality_for(args, folder, scene, sender)
                 print(name, method, 'photo_psnr', metrics['photo_psnr'], 'source_psnr', metrics['source_psnr'])
             items.append(dict(method=method, snr_db=snr, trial=i, seed=seed, status=link['status'],
+                              execution_batch_size=link.get('execution_batch_size', config.batch_size),
                               metrics=metrics if ok else None, total_channel_uses=link['total_channel_uses'],
                               link_report=report.relative_to(args.out).as_posix(),
                               failure_reasons='|'.join(link['failure_reasons']),
@@ -329,8 +339,13 @@ def main():
     for key in ['root', 'camera-plan', 'train-scene', 'out', 'envs']:
         parser.add_argument('--' + key, type=lambda s: Path(s).resolve(), required=True)
     parser.add_argument('--eval-path', default='')
+    parser.add_argument('--ldpc-batches', nargs=3, type=int, metavar=('QPSK', '16QAM', '64QAM'),
+                        help='设备实测的三个 LDPC 执行批量，保留标定配置和 AWGN 分组')
     parser.add_argument('--mcs-policy', type=Path, help='七个信噪比的实测配置。缺省保留旧五档固定链路')
     args = parser.parse_args()
+    if args.ldpc_batches and any(n < 1 or n % NOISE_BATCH for n in args.ldpc_batches):
+        parser.error(f'LDPC 执行批量须为 {NOISE_BATCH} 的正整数倍')
+    args.ldpc_batches = dict(zip((2, 4, 6), args.ldpc_batches or ()))
     args.out.mkdir(parents=True, exist_ok=True)
     with (args.out / 'batch.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

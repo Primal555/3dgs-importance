@@ -65,11 +65,15 @@ def test_per_snr_accounting_and_resume(tmp_path, monkeypatch):
     monkeypatch.setattr(raw, 'quality_for', lambda *args: dict(photo_psnr=25., source_psnr=30.))
     calls = []
 
-    def deliver(folder, snr, seed, config):
+    batches = {2: 384, 4: 192, 6: 768}
+
+    def deliver(folder, snr, seed, config, *, execution_batch_size):
         calls.append((snr, seed))
         assert config == links[snr][1]
+        assert execution_batch_size == batches[config.bits_per_symbol]
         fail = snr == 0 or seed == 43
         return dict(source_sha256='abc', snr_db=snr, seed=seed, config=asdict(config),
+                    execution_batch_size=execution_batch_size,
                     noise_batch_size=NOISE_BATCH, noiseless=False, status='failed' if fail else 'success',
                     failure_reasons=['crc32_mismatch'] if fail else [], received_header_sha256='abc',
                     received_sha256=None if fail else 'abc', bit_errors=int(fail), coded_bit_errors=5,
@@ -79,9 +83,12 @@ def test_per_snr_accounting_and_resume(tmp_path, monkeypatch):
 
     monkeypatch.setattr(raw, 'deliver', deliver)
     groups = {}
-    for _ in range(2):
-        raw.run_method(SimpleNamespace(out=tmp_path), groups, {}, 'truck', 'mesongs_c1', links)
+    for settings in (batches, {}):
+        raw.run_method(SimpleNamespace(out=tmp_path, ldpc_batches=settings), groups, {}, 'truck', 'mesongs_c1', links)
     assert len(calls) == len(set(calls)) == 28
+    with (tmp_path / 'trials.csv').open(encoding='utf-8') as stream:
+        for row in csv.DictReader(stream):
+            assert int(row['execution_batch_size']) == batches[int(row['bits_per_symbol'])]
     with (tmp_path / 'comparison.csv').open(encoding='utf-8') as stream:
         rows = list(csv.DictReader(stream))
     assert len(rows) == 7
