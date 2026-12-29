@@ -481,7 +481,7 @@ class LayeredAttributeCodec(nn.Module):
         return total / samples
 
     def encode(self, y, q, snr, *, first_block=0, q2_proxy=None, xyz=None, q2_adjust=None, graph=None,
-               encoding_details=None, source_attributes=None, delivery_plan=None):
+               encoding_details=None, source_attributes=None, delivery_plan=None, track_prefix=False):
         """Encode a fixed delivery plan; each layer uses its actual donors.
 
         Progressive reception caps this plan at a layer boundary. It preserves
@@ -550,7 +550,8 @@ class LayeredAttributeCodec(nn.Module):
             segments.append(signal)
             scales.append(gain)
             if j < highest:
-                with torch.no_grad():
+                # 高档渲染反馈同时追踪低档更新对发送端增强残差的影响。保留重放首遍的 no_grad。
+                with torch.set_grad_enabled(track_prefix and torch.is_grad_enabled()):
                     if j == 1 and self.layer_config.q2_proxy_samples:
                         if q2_proxy is None:
                             q2_proxy = self.mean_q1_recovery(signal, gain[:, None], donors, snr, first_block)
@@ -735,7 +736,8 @@ class LayeredAttributeCodec(nn.Module):
 
     def forward_cached(self, features, y, q, snr, *, noiseless=False, generator=None, neighbor=True,
                        condition_snr=None, first_block=0, q2_proxy=None, channel_noise=None,
-                       surface_batch=None, q1_chunks=None, render_chunks=None, eval_chunks=None):
+                       surface_batch=None, q1_chunks=None, render_chunks=None, eval_chunks=None,
+                       prefix_feedback=False):
         if q1_chunks is not None:
             if render_chunks is not None or self.active_stage != 1:
                 raise ValueError('q1 合批仅用于第一档')
@@ -755,21 +757,30 @@ class LayeredAttributeCodec(nn.Module):
                 if graph.planes is None:
                     graph.planes = surface_batch['planes'] = fit_planes(graph)
         details = {}
+        if prefix_feedback:
+            if self.active_stage not in (1, 2) or int(q.max()) <= self.active_stage or not self.layer_config.spatial_content:
+                raise ValueError('高档反馈需要固定的后续增强层和可训练的低档前缀')
+            shared['track_prefix'] = True
         z, scales = self.encode(y, q, condition, first_block=first_block, q2_proxy=q2_proxy, xyz=side,
                                 encoding_details=details, source_attributes=features[..., 3:59], **shared)
+        shared.pop('track_prefix', None)
         if render_chunks is not None and not noiseless:
             tier = self.active_stage
-            if (tier not in (1, 2, 3) or self.wire_repair is None or not self.wire_repair.training
-                    or self.wire_repair.mode != 'full' or z.size(-1) != self.prefix_widths[tier]
+            levels = tier if isinstance(tier, tuple) else (tier,)
+            if (not levels or any(j not in (1, 2, 3) for j in levels)
+                    or self.wire_repair is None or not self.wire_repair.training
+                    or self.wire_repair.mode != 'full' or (not prefix_feedback and z.size(-1) != self.prefix_widths[max(levels)])
                     or generator is not None or channel_noise is not None):
                 raise ValueError('按原批次重放噪声和修复掩码需要逐档训练')
             # 合批只改变并行粒度。每个原批次依次抽 AWGN、邻居截断和跳过修复的掩码。
-            parts, masks = [], []
+            parts, masks = [], {j: [] for j in levels}
             for part, layout in zip(z.split(render_chunks), q.split(render_chunks)):
                 parts.append(self.transmit(part, snr))
-                masks.append(self.wire_repair.training_masks(self, layout, tier, part.size(-1)))
+                for j in levels:
+                    masks[j].append(self.wire_repair.training_masks(self, layout, j, self.prefix_widths[j]))
             received = torch.cat(parts)
-            details['replay_masks'] = tuple(torch.cat(group) for group in zip(*masks))
+            details['tier_masks'] = {j: tuple(torch.cat(group) for group in zip(*rows))
+                                     for j, rows in masks.items()}
             details['render_chunks'] = render_chunks
         elif channel_noise is None:
             received = self.transmit(z, snr, noiseless=noiseless, generator=generator, chunks=eval_chunks)
@@ -782,7 +793,8 @@ class LayeredAttributeCodec(nn.Module):
         if surface_batch is not None:
             details.update(surface_graph=graph, surface_xyz=side.detach()*self.neighbor.scene_span)
         if self.wire_repair is not None:
-            receiver_options.update(wire_target=details.get('canonical', z), wire_details=details)
+            receiver_options.update(wire_target=None if prefix_feedback else details.get('canonical', z),
+                                    wire_details=details)
             details['transmitted'] = z
         if self.symbol_power is not None or self.wire_repair is not None or self.attribute_context is not None:
             receiver_options['noise_variance'] = 0. if noiseless else 10**(-snr/10)/2
@@ -790,7 +802,7 @@ class LayeredAttributeCodec(nn.Module):
         pred = self.semantic.decode(yh, q > 0, side)
         mask = self.symbol_mask(q, z.shape[-1])
         energy = z.square().masked_fill(~mask, 0)
-        if render_chunks is not None and self.active_stage > 1:
+        if render_chunks is not None and (isinstance(self.active_stage, tuple) or self.active_stage > 1):
             # 与未合批的整场记录一致，先按复符号数求功率，再按原批保留点数加权。
             stats = torch.stack((energy.sum((1, 2)), mask.sum((1, 2)) / 2, (q > 0).sum(1)), -1)
             total, symbols, kept = torch.stack([b.sum(0) for b in stats.split(render_chunks)]).unbind(1)

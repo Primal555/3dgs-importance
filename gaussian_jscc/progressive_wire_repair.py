@@ -130,7 +130,9 @@ class ProgressiveWireRepair(nn.Module):
             selected = codec.active_stage
             training_head = self.training and (tier in selected if isinstance(selected, tuple) else tier == selected)
             if training_head:
-                if details is not None and 'replay_masks' in details:
+                if details is not None and 'tier_masks' in details:
+                    donor_mask, skip = details['tier_masks'].pop(tier)
+                elif details is not None and 'replay_masks' in details:
                     donor_mask, skip = details.pop('replay_masks')
                 else:
                     donor_mask, skip = self.training_masks(codec, q, tier, head.end)
