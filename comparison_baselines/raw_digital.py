@@ -1,0 +1,321 @@
+"""13 个原始 3DGS 场景的数字交付。按档位缓存实际码流，按噪声试验断点续跑。"""
+import argparse
+import csv
+from dataclasses import asdict
+import os
+from pathlib import Path
+import subprocess
+import time
+import traceback
+
+from .digital_link import LinkConfig, file_channel_cost, transmit_file
+from .packing import sha256_file
+from .run import ROOT, _dataset_identity, _json, _read, _subprocess_environment, summarize_trials
+
+
+SCENES = ('truck', 'train', 'playroom', 'drjohnson', 'bonsai', 'garden', 'counter',
+          'kitchen', 'room', 'stump', 'bicycle', 'flowers', 'treehill')
+METHODS = ('fcgs_0.0001', 'fcgs_0.0002', 'fcgs_0.0004', 'fcgs_0.0008', 'fcgs_0.0016',
+           'mesongs_c1', 'mesongs_c3')
+SNRS = (10, 5, 8, 12, 15)
+SEEDS = (42, 43, 44, 45)
+LINK = LinkConfig(batch_size=96)
+NOISE_BATCH = 32
+
+
+def source_dir(root, scene):
+    if scene in ('truck', 'train'):
+        return root / 'data/tandt_db/tandt' / scene
+    if scene in ('playroom', 'drjohnson'):
+        return root / 'data/tandt_db/db' / scene
+    return root / 'data/mipnerf360' / scene
+
+
+def plan_for(root, camera_plan, train_scene):
+    records = _read(camera_plan)['scene_records']
+    records['train'] = _read(train_scene)
+    scenes = {}
+    for name in SCENES:
+        rec = records[name]
+        names = rec['test_view_names']
+        if (not names or len(set(names)) != len(names) or rec['resolution'] != 2
+                or rec['images'] != 'images' or rec['white_background']):
+            raise ValueError(f'{name} 的相机记录不符合主线评测设置')
+        source = source_dir(root, name)
+        ply = root / 'data/pretrained_3dgs' / name / 'point_cloud/iteration_30000/point_cloud.ply'
+        if not (source / 'images').is_dir() or not (source / 'sparse').is_dir() or not ply.is_file():
+            raise FileNotFoundError(f'{source} 或 {ply}')
+        scenes[name] = dict(source=str(source), ply=str(ply), camera_names=names,
+                            source_bytes=ply.stat().st_size, source_mtime_ns=ply.stat().st_mtime_ns)
+    return dict(scenes=scenes, methods=list(METHODS), snrs=sorted(SNRS), seeds=list(SEEDS),
+                resolution=2, images='images', white_background=False, camera_split='test',
+                link=asdict(LINK), noise_batch_size=NOISE_BATCH, arq=False, pretrained_weights='shared',
+                snr_definition='Es/N0', cost_unit='complex channel uses per delivery',
+                quality_conditioning='successful_file_delivery', mesongs_iterations=0,
+                camera_plan=str(camera_plan), train_scene=str(train_scene))
+
+
+def prepare_scene(folder, record):
+    path = folder / 'input.json'
+    if path.exists():
+        existing = _read(path)
+        if any(existing[k] != v for k, v in record.items()):
+            raise ValueError(f'场景记录变化，{folder}')
+        return existing
+    ply = Path(record['ply'])
+    with ply.open('rb') as stream:
+        for line in stream:
+            if line.startswith(b'element vertex '):
+                points = int(line.split()[-1])
+                break
+            if line.strip() == b'end_header':
+                raise ValueError('PLY 缺少点数')
+    result = dict(record, source_sha256=sha256_file(ply), source_gaussians=points,
+                  dataset_sha256=_dataset_identity(Path(record['source']), 'images'))
+    _json(folder / 'cameras.json', record['camera_names'])
+    _json(path, result)
+    return result
+
+
+def worker(args, env_name, module, flags, log):
+    python = args.envs / env_name / 'bin/python'
+    env = _subprocess_environment(python)
+    env.pop('PYTHONPATH', None)
+    if env_name == 'maskgs' and args.eval_path:
+        env['PYTHONPATH'] = args.eval_path
+    command = [str(python), '-u', '-m', 'comparison_baselines.' + module, *map(str, flags)]
+    start = time.monotonic()
+    with log.open('a', encoding='utf-8') as stream:
+        print(command, file=stream, flush=True)
+        subprocess.run(command, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT, check=True)
+        print('elapsed_seconds', time.monotonic() - start, file=stream)
+
+
+def codec_parameters(args, method):
+    if method.startswith('fcgs_'):
+        return 'gs_fcgs', 'fcgs_file', args.root / 'external/attribute_codecs/FCGS'
+    return 'gs_mesongs', 'mesongs_adapter', args.root / 'comparison_baselines/MesonGS'
+
+
+def payload_for(args, folder, method, scene):
+    encoded = folder / 'encoded'
+    payload = encoded / 'bins.zip'
+    config = method.split('_')[1]
+    if not (encoded / 'encode.json').exists():
+        if (folder / 'sender.json').exists() or (folder / 'links').exists():
+            raise ValueError(f'已有交付记录，缺少编码记录，{folder}')
+        flags = ['encode', '--ply', scene['ply'], '--out', encoded]
+        if method.startswith('fcgs_'):
+            flags.extend(['--rate', config])
+        else:
+            flags.extend(['--config', config, '--source', scene['source'], '--resolution', 2,
+                          '--images', 'images', '--iterations', 0, '--device', 'cuda'])
+        env, module, repo = codec_parameters(args, method)
+        worker(args, env, module, [*flags, '--repo', repo], folder / 'sender.log')
+    meta = _read(encoded / 'encode.json')
+    if (meta['input_sha256'] != scene['source_sha256'] or meta['config'] != config
+            or meta['input_point_count'] != scene['source_gaussians']
+            or meta['archive_bytes'] != payload.stat().st_size):
+        raise ValueError(f'输入或压缩档位不一致，{encoded}')
+    if method.startswith('mesongs_') and (meta['iterations'] or meta['resolution'] != 2
+            or meta['images'] != 'images' or meta['white_background'] or meta['source'] != scene['source']):
+        raise ValueError(f'MesonGS 相机或优化设置不一致，{encoded}')
+    sender = dict(method=method, payload_sha256=sha256_file(payload), input_sha256=meta['input_sha256'],
+                  point_count=meta['point_count'], source_gaussians=meta['input_point_count'],
+                  **file_channel_cost(payload.stat().st_size, LINK))
+    path = folder / 'sender.json'
+    if path.exists() and _read(path) != sender:
+        raise ValueError(f'已保存的码流发生变化，{folder}')
+    _json(path, sender)
+    return sender
+
+
+def quality_for(args, folder, scene, sender):
+    path = folder / 'evaluation/metrics.json'
+    received = folder / 'received.zip'
+    ply = folder / 'received.ply'
+    if not path.exists():
+        if sha256_file(received) != sender['payload_sha256']:
+            raise ValueError(f'收到的文件哈希不符，{received}')
+        env, module, repo = codec_parameters(args, sender['method'])
+        worker(args, env, module, ['decode', '--archive', received, '--ply', ply, '--repo', repo],
+               folder / 'receiver.log')
+        worker(args, 'maskgs', 'evaluate', [
+            '--source', scene['source'], '--source-ply', scene['ply'], '--received-ply', ply,
+            '--out', path.parent, '--resolution', 2, '--images', 'images', '--device', 'cuda',
+            '--camera-names-json', folder.parent / 'cameras.json', '--views', len(scene['camera_names']),
+            '--image-views', 2], folder / 'receiver.log')
+    data = _read(path)
+    ident = data['identity']
+    if (ident['source_ply']['sha256'] != scene['source_sha256']
+            or ident['camera_names'] != scene['camera_names'] or ident['resolution'] != 2
+            or ident['images'] != 'images' or ident['white_background'] or ident['camera_split'] != 'test'
+            or ident['received_ply']['count'] != sender['point_count']):
+        raise ValueError(f'评估视角、源场景或点数不一致，{path}')
+    receipt = folder / 'quality.json'
+    quality = dict(payload_sha256=sender['payload_sha256'], metrics=data['metrics'],
+                   evaluation_sha256=sha256_file(path), decoded_ply_sha256=ident['received_ply']['sha256'])
+    if receipt.exists():
+        if _read(receipt) != quality:
+            raise ValueError(f'评估记录变化，{receipt}')
+    else:
+        if sha256_file(ply) != quality['decoded_ply_sha256'] or sha256_file(received) != sender['payload_sha256']:
+            raise ValueError(f'接收文件与评估记录不一致，{path}')
+        _json(receipt, quality)
+    ply.unlink(missing_ok=True)
+    return quality['metrics']
+
+
+def validate_link(link, sender, snr, seed):
+    if (link['source_sha256'] != sender['payload_sha256'] or link['snr_db'] != snr or link['seed'] != seed
+            or link['config'] != asdict(LINK) or link['noise_batch_size'] != NOISE_BATCH or link['noiseless']
+            or any(link[k] != v for k, v in file_channel_cost(sender['source_bytes'], LINK).items())):
+        raise ValueError('数字交付的码流、种子或计费参数与计划不符')
+    if link['status'] == 'success':
+        if (link['crc_error_blocks'] or link['failure_reasons'] or link['bit_errors']
+                or link['received_sha256'] != sender['payload_sha256']
+                or link['received_header_sha256'] != sender['payload_sha256']):
+            raise ValueError('成功记录未通过完整性复核')
+    elif link['status'] != 'failed' or not link['failure_reasons']:
+        raise ValueError('无效的数字交付状态')
+
+
+def write_csv(path, rows):
+    if not rows:
+        return
+    temp = path.with_suffix('.csv.tmp')
+    fields = list(dict.fromkeys(key for row in rows for key in row))
+    with temp.open('w', encoding='utf-8', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    os.replace(temp, path)
+
+
+def export(out, groups):
+    trials, summary = [], []
+    for (name, method), (sender, items) in groups.items():
+        if not items:
+            continue
+        common = dict(scene=name, method=method, source_gaussians=sender['source_gaussians'],
+                      received_gaussians=sender['point_count'], payload_bytes=sender['source_bytes'],
+                      payload_sha256=sender['payload_sha256'], codewords=sender['codewords'],
+                      total_channel_uses=sender['total_channel_uses'])
+        for item in items:
+            row = {**common, **item}
+            row.update(row.pop('metrics') or {})
+            trials.append(row)
+        for group in sorted(summarize_trials(items), key=lambda x: x['snr_db']):
+            summary.append(dict(**common, snr_db=group['snr_db'], trials=group['trials'],
+                                successes=group['successes'], success_rate=group['success_rate'],
+                                complete=group['trials'] == len(SEEDS),
+                                quality_conditioning=group['quality_conditioning'],
+                                **(group['metrics'] or {})))
+    write_csv(out / 'trials.csv', trials)
+    write_csv(out / 'comparison.csv', summary)
+    status = dict(trials=len(trials), planned_trials=len(SCENES)*len(METHODS)*len(SNRS)*len(SEEDS),
+                  complete_rows=sum(r['complete'] for r in summary), payloads=len(groups),
+                  successes=sum(r['status'] == 'success' for r in trials))
+    _json(out / 'progress.json', status)
+    return status
+
+
+def deliver(folder, snr, seed):
+    import torch
+
+    dst = folder / ('received.zip' if not (folder / 'received.zip').exists() else 'check.zip')
+    torch.cuda.reset_peak_memory_stats()
+    link = transmit_file(folder / 'encoded/bins.zip', dst, config=LINK, snr_db=snr,
+                         seed=seed, noise_batch_size=NOISE_BATCH)
+    link.update(peak_mib=torch.cuda.max_memory_allocated() / 2**20,
+                codewords_per_second=link['codewords'] / link['elapsed_seconds'])
+    if dst.name == 'check.zip':
+        dst.unlink(missing_ok=True)
+    return link
+
+
+def run_method(args, groups, scene, name, method):
+    folder = args.out / 'results' / name / method
+    folder.mkdir(parents=True, exist_ok=True)
+    sender = payload_for(args, folder, method, scene)
+    items = []
+    groups[name, method] = (sender, items)
+    metrics = None
+    for snr in SNRS:
+        for i, seed in enumerate(SEEDS):
+            report = folder / 'links' / f'snr_{snr}' / f'trial_{i}.json'
+            fresh = not report.exists()
+            if fresh:
+                link = deliver(folder, snr, seed)
+                validate_link(link, sender, snr, seed)
+                _json(report, link)
+            else:
+                link = _read(report)
+                validate_link(link, sender, snr, seed)
+            ok = link['status'] == 'success'
+            if ok and metrics is None:
+                metrics = quality_for(args, folder, scene, sender)
+                print(name, method, 'photo_psnr', metrics['photo_psnr'], 'source_psnr', metrics['source_psnr'])
+            items.append(dict(method=method, snr_db=snr, trial=i, seed=seed, status=link['status'],
+                              metrics=metrics if ok else None, total_channel_uses=link['total_channel_uses'],
+                              link_report=report.relative_to(args.out).as_posix(),
+                              failure_reasons='|'.join(link['failure_reasons']),
+                              **{k: link[k] for k in ('received_sha256', 'bit_errors', 'coded_bit_errors',
+                                  'crc_error_blocks', 'ber', 'block_error_rate', 'elapsed_seconds',
+                                  'peak_mib', 'codewords_per_second')}))
+            if fresh:
+                print(name, method, snr, i, link['status'], link['total_channel_uses'],
+                      round(link['elapsed_seconds'], 2), flush=True)
+                export(args.out, groups)
+    (folder / 'received.zip').unlink(missing_ok=True)
+    export(args.out, groups)
+    (folder / 'error.json').unlink(missing_ok=True)
+
+
+def run(args):
+    plan = plan_for(args.root, args.camera_plan, args.train_scene)
+    path = args.out / 'plan.json'
+    if path.exists() and plan != _read(path):
+        raise ValueError('批次参数或输入已变，请核对输出目录')
+    _json(path, plan)
+    groups = {}
+    pending = [(name, method) for name in SCENES for method in METHODS]
+    # 先核对已经产生的结果，再续跑尚未完成的档位。
+    pending.sort(key=lambda pair: -len(list(
+        (args.out / 'results' / pair[0] / pair[1] / 'links').glob('snr_*/trial_*.json'))))
+    for attempt in range(2):
+        retry = []
+        for name, method in pending:
+            folder = args.out / 'results' / name / method
+            print(time.strftime('%F %T'), name, method, flush=True)
+            try:
+                scene = prepare_scene(folder.parent, plan['scenes'][name])
+                run_method(args, groups, scene, name, method)
+            except Exception:
+                traceback.print_exc()
+                _json(folder / 'error.json', dict(attempt=attempt + 1, error=traceback.format_exc()))
+                retry.append((name, method))
+        pending = retry
+        if not pending:
+            break
+    status = export(args.out, groups)
+    if pending or status['trials'] != status['planned_trials']:
+        raise RuntimeError(f'待复核的场景和方法，{pending}')
+    _json(args.out / 'complete.json', status)
+
+
+def main():
+    import fcntl
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ['root', 'camera-plan', 'train-scene', 'out', 'envs']:
+        parser.add_argument('--' + key, type=lambda s: Path(s).resolve(), required=True)
+    parser.add_argument('--eval-path', default='')
+    args = parser.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    with (args.out / 'batch.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run(args)
+
+
+if __name__ == '__main__':
+    main()

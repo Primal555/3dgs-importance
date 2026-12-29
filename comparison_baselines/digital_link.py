@@ -160,11 +160,13 @@ def _resolve_device(torch, requested):
 
 
 def transmit_file(source, destination, *, config: LinkConfig, snr_db: float, seed: int,
-                  noiseless: bool = False, progress: Callable[[dict], None] | None = None) -> dict:
+                  noiseless: bool = False, progress: Callable[[dict], None] | None = None,
+                  noise_batch_size: int | None = None) -> dict:
     """传输一个文件；有效试验返回 success/failed，依赖或程序错误抛出异常。
 
     ``progress`` 接收含 completed_codewords、total_codewords 和 crc_error_blocks 的字典。
     无噪声模式仍实际执行 LDPC 编解码、QAM 映射和软解调。
+    调整 LDPC 分批时可固定 AWGN 的调用形状，保持同种子下的噪声配对。
     """
     started = time.perf_counter()
     source, destination = Path(source).resolve(), Path(destination).resolve()
@@ -174,6 +176,10 @@ def transmit_file(source, destination, *, config: LinkConfig, snr_db: float, see
         raise FileNotFoundError(source)
     if not isinstance(config, LinkConfig):
         raise TypeError("config 必须是 LinkConfig")
+    if noise_batch_size is not None and (
+        type(noise_batch_size) is not int or noise_batch_size < 1 or config.batch_size % noise_batch_size
+    ):
+        raise ValueError("noise_batch_size 必须为 batch_size 的正整数因子")
     if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < 2**64:
         raise ValueError("seed 必须是 [0, 2**64) 范围的整数")
     snr_db = float(snr_db)
@@ -244,7 +250,12 @@ def transmit_file(source, destination, *, config: LinkConfig, snr_db: float, see
                     scrambled = torch.logical_xor(coded.bool(), mask.bool()).to(dtype=coded.dtype)
                     symbols = mapper(scrambled)
                     transmitted_energy += float(symbols.abs().square().sum(dtype=torch.float64).item())
-                    received = symbols if noiseless else channel(symbols, n0)
+                    if noiseless:
+                        received = symbols
+                    elif noise_batch_size and noise_batch_size < count:
+                        received = torch.cat([channel(x, n0) for x in symbols.split(noise_batch_size)])
+                    else:
+                        received = channel(symbols, n0)
                     # 零噪声时用有限正值计算软信息，避免除零；信道没有加噪声。
                     llrs = demapper(received, 1e-12 if noiseless else n0)
                     llrs = llrs * (1 - 2 * mask.to(dtype=llrs.dtype))
@@ -275,6 +286,7 @@ def transmit_file(source, destination, *, config: LinkConfig, snr_db: float, see
         "source": str(source), "destination": str(destination),
         "source_bytes": size, "source_sha256": source_hash, **received_info,
         "config": asdict(config), "snr_db": snr_db, "snr_definition": "Es/N0",
+        **({"noise_batch_size": noise_batch_size} if noise_batch_size is not None else {}),
         "constellation_average_energy": 1.0, "noise_variance": 0.0 if noiseless else n0,
         "mean_complex_power": transmitted_energy / (completed * (config.n // config.bits_per_symbol)),
         "scrambler": dict(_SCRAMBLER),
