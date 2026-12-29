@@ -14,6 +14,7 @@ from plyfile import PlyData, PlyElement
 import torch
 
 from .attribute_codec_worker import FCGS_RATES, UPSTREAM
+from .fcgs_cdf import TABLE_BYTES
 from .packing import sha256_file
 from .run import _json
 
@@ -42,12 +43,26 @@ class FixedRows(torch.nn.Module):
         return torch.cat([self.layer(block) for block in padded.split(self.rows)])[:len(x)]
 
 
+def _prepare_model(repo, work):
+    """只对本次工作进程的私有副本调整显存使用，保留上游模型和权重。"""
+    patch = Path(__file__).with_name('fcgs_memory.patch').resolve()
+    shutil.copytree(repo / 'model', work / 'model', ignore=shutil.ignore_patterns('__pycache__'))
+    subprocess.run(['git', 'apply', '--no-index', str(patch)], cwd=work, check=True)
+    return sha256_file(patch)
+
+
 def load_codec(repo, rate):
     revision = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
     if revision != UPSTREAM['fcgs'][1] or rate not in {str(x) for x in FCGS_RATES}:
         raise ValueError(f'FCGS 版本或档位不匹配，{revision}，{rate}')
     sys.path.insert(0, str(repo.resolve()))
-    from model.FCGS_model import FCGS
+    with tempfile.TemporaryDirectory() as work:
+        patch_digest = _prepare_model(repo, Path(work))
+        sys.path.insert(0, work)
+        try:
+            from model.FCGS_model import FCGS
+        finally:
+            sys.path.pop(0)
 
     weights = repo / 'checkpoints' / f'checkpoint_{rate}.pkl'
     codec = FCGS(Q=1, resolutions_list=[300, 400, 500],
@@ -60,7 +75,8 @@ def load_codec(repo, rate):
                     setattr(layer, name, FixedRows(child))
     return codec, dict(upstream_revision=revision, weights_sha256=sha256_file(weights),
                        tmc3_sha256=sha256_file(shutil.which('tmc3')), torch=str(torch.__version__),
-                       entropy_mlp_rows=FixedRows.rows, entropy_chunks=list(CHUNKS))
+                       entropy_mlp_rows=FixedRows.rows, entropy_chunks=list(CHUNKS),
+                       memory_patch_sha256=patch_digest, cdf_table_bytes=TABLE_BYTES)
 
 
 def _read_block(data):

@@ -1,0 +1,126 @@
+--- a/model/FCGS_model.py
++++ b/model/FCGS_model.py
+@@ -55,2 +55,7 @@
+         NN = fea_q.shape[0]
++        if to_dec == 0:
++            return tuple(param.expand(NN, -1) for param in (self.mean_d0, self.scale_d0, self.prob_d0))
++        if to_dec in (1, 2, 3):
++            mlp = (self.MLP_d0, self.MLP_d1, self.MLP_d2)[to_dec - 1]
++            return mlp(fea_q[:, :64 * to_dec].contiguous()).chunk(3, dim=-1)
+         d0, d1, d2, d3 = torch.split(fea_q, split_size_or_sections=[64, 64, 64, 64], dim=-1)
+@@ -367,2 +372,3 @@
+         g_fea_enc_q = self.quantize(g_fea_enc, self.Q, testing)  # [N_fea, 256]
++        del g_fea_enc
+
+@@ -370,2 +376,3 @@
+         fe_dec = torch.cat([self.head_f_dc(g_fea_out), self.head_f_rst(g_fea_out)], dim=-1)  # [N_fea, 48]
++        del g_fea_out
+
+@@ -417,2 +424,3 @@
+         g_fea_enc_q_hyp_q = self.quantize(g_fea_enc_q_hyp, self.Q, testing)  # [N_fea, 64]
++        del g_fea_enc_q_hyp
+         fea_grid_feature = self.latdim_2_griddim_fea(g_fea_enc_q)  # [N_fea, 48]
+@@ -424,2 +432,3 @@
+         ctx_s1234 = torch.cat([torch.cat([ctx_s1, ctx_s2, ctx_s3, ctx_s4], dim=0), freq_enc_xyz[mask_fea]], dim=-1)  # [N_fea, dim]
++        del ctx_s1, ctx_s2, ctx_s3, ctx_s4, fea_grid_feature
+
+@@ -437,3 +446,3 @@
+         mean_hp, scale_hp, prob_hp = torch.split(self.Decoder_fea_hyp(g_fea_enc_q_hyp_q), split_size_or_sections=[256, 256, 256], dim=-1)  # [N_fea, 256] for each
+-        mean_ch, scale_ch, prob_ch = self.fea_channel_ctx.forward(g_fea_enc_q)  # [N_fea, 256] for each
++        del ctx_s1234
+
+@@ -462,3 +471,3 @@
+                 mean_hp_l, scale_hp_l, prob_hp_l = mean_hp[k_st:k_ed, c_st:c_ed], scale_hp[k_st:k_ed, c_st:c_ed], prob_hp[k_st:k_ed, c_st:c_ed]
+-                mean_ch_l, scale_ch_l, prob_ch_l = mean_ch[k_st:k_ed, c_st:c_ed], scale_ch[k_st:k_ed, c_st:c_ed], prob_ch[k_st:k_ed, c_st:c_ed]
++                mean_ch_l, scale_ch_l, prob_ch_l = self.fea_channel_ctx(g_fea_enc_q[k_st:k_ed], to_dec=l_ch)
+                 probs = torch.stack([prob_sp_l, prob_hp_l, prob_ch_l], dim=-1)  # [k_len, 256, 3]
+@@ -477,2 +486,6 @@
+         bits_fea = bits_fea_main + bits_fea_hyp
++        del g_fea_enc_q, g_fea_enc_q_hyp_q, mean_hp, scale_hp, prob_hp, mean_hp_l, scale_hp_l
++        del mean_sp_list, scale_sp_list, prob_sp_list, mean_sp_k, scale_sp_k, prob_sp_k
++        del mean_sp, scale_sp, prob_sp, mean_sp_l, scale_sp_l, mean_ch_l, scale_ch_l, probs
++        del prob_ch_l, prob_hp_l, prob_sp_l
+
+@@ -709,4 +722,8 @@
+         fe_dec = torch.cat([self.head_f_dc(g_fea_out), self.head_f_rst(g_fea_out)], dim=-1)  # [N_fea, 48]
++        del g_fea_out
+
+         print('Start decompressing feq...')
++        del g_fea_enc_q, g_fea_enc_q_hyp_q, mean_hp, scale_hp, prob_hp, mean_hp_l, scale_hp_l
++        del mean_sp, scale_sp, prob_sp, mean_sp_l, scale_sp_l, mean_ch_l, scale_ch_l, probs
++        del prob_ch_l, prob_hp_l, prob_sp_l
+         fe_q_hyp_q = decoder_factorized_chunk(
+--- a/model/encodings_cuda.py
++++ b/model/encodings_cuda.py
+@@ -96,3 +96,3 @@
+     lower = lower.view(x_int_round_idx.shape[0], -1)  # [100*256, max_value+1+1 - min_value]
+-    lower = torch.clamp(lower, min=0.0, max=1.0)
++    lower.clamp_(0.0, 1.0)
+     assert (x_int_round_idx.to(torch.int32) == x_int_round.view(-1) - min_value).all()
+@@ -160,3 +160,3 @@
+     lower = lower.view(N_len*dim, -1)  # [100*256, max_value+1+1 - min_value]
+-    lower = torch.clamp(lower, min=0.0, max=1.0)
++    lower.clamp_(0.0, 1.0)
+
+@@ -212,28 +212,6 @@
+     min_value = x_int_round.min()
+-    lower_all = int(0)
+-    for (mean, scale, prob) in zip(mean_list, scale_list, prob_list):
+-        lower = arithmetic.calculate_cdf(
+-            mean,
+-            scale,
+-            Q,
+-            min_value,
+-            max_value
+-        ) * prob.unsqueeze(-1)
+-        if isinstance(lower_all, int):
+-            lower_all = lower
+-        else:
+-            lower_all += lower
+-    lower = torch.clamp(lower_all, min=0.0, max=1.0)
+-    del mean
+-    del scale
+-    del prob
+-
++    from comparison_baselines.fcgs_cdf import encode_mixture
+     x_int_round_idx = (x_int_round - min_value).to(torch.int16)
+-    (byte_stream_torch, cnt_torch) = arithmetic.arithmetic_encode(
+-        x_int_round_idx,
+-        lower,
+-        chunk_size_cuda,
+-        int(lower.shape[0]),
+-        int(lower.shape[1])
+-    )
++    byte_stream_torch, cnt_torch = encode_mixture(
++        arithmetic, chunk_size_cuda, x_int_round_idx, mean_list, scale_list, prob_list, Q, min_value, max_value)
+     cnt_bytes = cnt_torch.cpu().numpy().tobytes()
+@@ -288,25 +266,6 @@
+
+-    lower_all = int(0)
+-    for (mean, scale, prob) in zip(mean_list, scale_list, prob_list):
+-        lower = arithmetic.calculate_cdf(
+-            mean,
+-            scale,
+-            Q,
+-            min_value,
+-            max_value
+-        ) * prob.unsqueeze(-1)
+-        if isinstance(lower_all, int):
+-            lower_all = lower
+-        else:
+-            lower_all += lower
+-    lower = torch.clamp(lower_all, min=0.0, max=1.0)
+-
+-    sym_out = arithmetic.arithmetic_decode(
+-        lower,
+-        byte_stream_torch,
+-        cnt_torch,
+-        chunk_size_cuda,
+-        int(lower.shape[0]),
+-        int(lower.shape[1])
+-    ).to(mean.device).to(torch.float32)
++    from comparison_baselines.fcgs_cdf import decode_mixture
++    sym_out = decode_mixture(
++        arithmetic, chunk_size_cuda, byte_stream_torch, cnt_torch, mean_list, scale_list, prob_list,
++        Q, min_value, max_value).to(torch.float32)
+     x = sym_out + min_value
