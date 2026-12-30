@@ -17,7 +17,7 @@ def context_visits(noisy, finite):
     return result
 
 
-def sample_layout(features, active, tier, span, generator):
+def sample_layout(features, active, tier, span, generator, *, retain_all=False):
     """Original Morton blocks; independent/clustered holes, isolated points, and scarce donors."""
     # CPU RNG keeps layout sampling independent of channel noise and render replay.
     active = active.cpu()
@@ -42,7 +42,8 @@ def sample_layout(features, active, tier, span, generator):
     levels = torch.where(pattern == 3, torch.full_like(levels, tier), levels)
     levels = torch.where((pattern == 3) & (rank == 1), 1, levels)
     levels = torch.where((pattern == 4) & (rank < (count*.3).long()), tier, levels)
-    q = levels.masked_fill(~(kept & active), 0)
+    # 诊断时保留同一次抽样的档位，只关闭删点。填充槽始终为零。
+    q = levels.masked_fill(~(active if retain_all else kept & active), 0)
     # Keep the anchor for the current layer without filling the center of a cluster hole.
     fallback = distance.masked_fill(~active, -1).argmax(-1)
     selected = torch.where(pattern[:, 0] == 1, fallback, anchor)
@@ -50,9 +51,9 @@ def sample_layout(features, active, tier, span, generator):
     return q
 
 
-def scene_layout(scene, tier, seed):
+def scene_layout(scene, tier, seed, *, retain_all=False):
     generator = torch.Generator().manual_seed(seed)
-    return [sample_layout(f, ids >= 0, tier, scene.geometry.span, generator)
+    return [sample_layout(f, ids >= 0, tier, scene.geometry.span, generator, retain_all=retain_all)
             for f, ids in zip(scene.groups, scene.group_ids)]
 
 

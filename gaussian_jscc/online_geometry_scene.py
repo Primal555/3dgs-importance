@@ -182,7 +182,10 @@ def _decode_batches(attr, packet, rx, batch, unit):
     attr.set_scene_geometry(geom)
     for rows, part, live, z, scales, q, xyz in receiver_batches(packet, rx, batch, unit):
         y, _ = attr.receive(z, scales, q, xyz, 10., noise_variance=rx.power*.5)
-        f = attr.semantic.decode(y, live, xyz)
+        if getattr(attr, 'delivery_decoder', None) is None:
+            f = attr.semantic.decode(y, live, xyz)
+        else:
+            f = attr.decode_received(y, q, xyz, rx.power*.5)
         yield rows, part, to_raw(f[live], geom, attr)
 
 

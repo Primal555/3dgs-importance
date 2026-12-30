@@ -66,9 +66,13 @@ class LayerConfig:
     learned_q1_direction: bool = False
     q1_render_sensitivity: bool = False
     q1_layout: str = 'plain'
+    conditional_decoder: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
+        if type(self.conditional_decoder) is not bool or (self.conditional_decoder and (
+                self.rates != THREE_RATES or self.spatial_variant != 'split' or not self.attribute_context)):
+            raise ValueError('条件语义解码使用含属性邻域的三档双分支信道')
         if self.joint_direction and (self.rates != THREE_RATES or self.spatial_variant != 'split'
                 or not self.attribute_context or not self.wire_repair or self.directional_protection
                 or self.learned_q1_direction or self.symbol_power != 'none' or self.q1_layout != 'plain'
@@ -145,6 +149,8 @@ class LayerConfig:
 
     def to_dict(self):
         config = asdict(self)
+        if not self.conditional_decoder:
+            del config['conditional_decoder']
         # Preserve the identity of packets and checkpoints created before this option.
         if not self.neighbor_mixed_only:
             del config['neighbor_mixed_only']
@@ -375,6 +381,11 @@ class LayeredAttributeCodec(nn.Module):
                     self.direction_sender = SensitivitySender(c.hidden)
                 else:
                     self.direction_sender = ChannelDirectionSender(c.hidden)
+        self.delivery_decoder = None
+        if c.conditional_decoder:
+            from .conditional_attribute_decoder import ConditionalDecoder
+            with torch.random.fork_rng(devices=[]):
+                self.delivery_decoder = ConditionalDecoder(self.semantic)
         self.active_stage = None
         self.train_semantic = False
 
@@ -734,10 +745,19 @@ class LayeredAttributeCodec(nn.Module):
                         'awgn', generator).flatten(-2)
         return z + noise[..., :z.shape[-1]]
 
+    def decode_received(self, latent, q, xyz, variance, *, graph=None, separate=False):
+        if self.delivery_decoder is None:
+            if separate:
+                raise ValueError('分离覆盖损失需要条件语义解码器')
+            return self.semantic.decode(latent, q > 0, xyz)
+        if graph is None:
+            graph = neighborhood(self.neighbor, xyz, q > 0)
+        return self.delivery_decoder(self.semantic, latent, q, xyz, graph, variance, separate=separate)
+
     def forward_cached(self, features, y, q, snr, *, noiseless=False, generator=None, neighbor=True,
                        condition_snr=None, first_block=0, q2_proxy=None, channel_noise=None,
                        surface_batch=None, q1_chunks=None, render_chunks=None, eval_chunks=None,
-                       prefix_feedback=False):
+                       prefix_feedback=False, separate_coverage=False):
         if q1_chunks is not None:
             if render_chunks is not None or self.active_stage != 1:
                 raise ValueError('q1 合批仅用于第一档')
@@ -748,7 +768,7 @@ class LayeredAttributeCodec(nn.Module):
         shared = {}
         if (self.layer_config.message_mode == MODE or self.layer_config.spatial_variant == 'surface'
                 or self.layer_config.sensitive_subspace
-                or surface_batch is not None or render_chunks is not None):
+                or surface_batch is not None or render_chunks is not None or self.delivery_decoder is not None):
             graph = neighborhood(self.neighbor, side, q > 0)
             shared['graph'] = graph
             if surface_batch is not None:
@@ -799,7 +819,10 @@ class LayeredAttributeCodec(nn.Module):
         if self.symbol_power is not None or self.wire_repair is not None or self.attribute_context is not None:
             receiver_options['noise_variance'] = 0. if noiseless else 10**(-snr/10)/2
         yh, core = self.receive(received, scales, q, side, condition, neighbor=neighbor, **receiver_options, **shared)
-        pred = self.semantic.decode(yh, q > 0, side)
+        pred = self.decode_received(yh, q, side, receiver_options.get('noise_variance'),
+                                    graph=shared.get('graph'), separate=separate_coverage)
+        if separate_coverage:
+            pred, details['coverage_prediction'] = pred
         mask = self.symbol_mask(q, z.shape[-1])
         energy = z.square().masked_fill(~mask, 0)
         if render_chunks is not None and (isinstance(self.active_stage, tuple) or self.active_stage > 1):

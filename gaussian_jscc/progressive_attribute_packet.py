@@ -182,7 +182,7 @@ def receive_packet(model, packet, *, filter_received=None, context_mode='full', 
     def decode():
         signal, gains, tiers, xyz = pending[0] if len(pending) == 1 else map(torch.cat, zip(*pending))
         y, _ = model.receive(signal, gains, tiers, xyz, h['snr_db'], **receiver_options)
-        pred = model.semantic.decode(y, tiers > 0, xyz)
+        pred = model.decode_received(y, tiers, xyz, receiver_options.get('noise_variance'))
         if centers is not side:
             pred = torch.cat((pad_rows(centers[offset:offset+n], lengths), pred[..., 3:]), -1)
         rows.append(to_raw(pred[tiers > 0], geometry, model).cpu())

@@ -28,6 +28,7 @@ def context_endpoint(path, records, device, *, through=3):
 
 def restore_context(state, records, device, *, through):
     """Validate the trained prefix separately from the maximum rate supported by the architecture."""
+    from .conditional_attribute_decoder import VERSION as CONDITIONAL
     p = state['plan']
     channel = LayerConfig(**p['channel'])
     step = state['progress']['step']
@@ -39,6 +40,9 @@ def restore_context(state, records, device, *, through):
     elif p['version'] == 'progressive_attribute_context_alternating_v1':
         ready = (through == 3 and p['evaluation']['snr'] == 10. and p.get('clean_photo_supervision')
                  and step in (p['primary_test_step'], p['total_updates']))
+    elif p['version'] == CONDITIONAL:
+        ready = (through == 3 and channel.conditional_decoder and step == p['total_updates'] == 1800
+                 and p['settings']['snr'] == 10.)
     else:
         ready = False
     if (through not in (1, 2, 3) or state['family'] != p['version'] or not ready or

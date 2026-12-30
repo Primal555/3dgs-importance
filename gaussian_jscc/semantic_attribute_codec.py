@@ -158,7 +158,7 @@ class AttributeDecoder(nn.Module):
                 branch.heads = nn.ModuleDict({k: branch.heads[k] for k in keys})
                 self.branches[name] = branch
 
-    def forward(self, z, active, xyz):
+    def forward(self, z, active, xyz, *, adaptation=None):
         if not self.split:
             return self.shared(z, active, xyz)
         shared = None
@@ -182,7 +182,11 @@ class AttributeDecoder(nn.Module):
                     inputs = z
                 elif shared is not None:
                     inputs = torch.cat((inputs, shared), -1)
-                result.append(branch(inputs, active, xyz))
+                if adaptation is None:
+                    result.append(branch(inputs, active, xyz))
+                else:
+                    branches, q, context = adaptation
+                    result.append(branches[name](branch, inputs, active, xyz, q, context))
             finally:
                 if previous is None:
                     del branch.spatial_context._allocation_geometry_cache

@@ -23,6 +23,7 @@ from .student_digital_cost import PROTOCOL
 
 def allocation_endpoint(checkpoint, records, device):
     """Bind a policy to an evaluated context checkpoint, including an intermediate trained prefix."""
+    from .conditional_attribute_decoder import VERSION as CONDITIONAL
     from .displacement_evaluation import restore_context
     saved = torch.load(checkpoint, map_location='cpu', weights_only=True)
     plan, step = saved['plan'], saved['progress']['step']
@@ -41,6 +42,9 @@ def allocation_endpoint(checkpoint, records, device):
         through = 3
         tag = 'final' if step == plan['total_updates'] else 'primary_test'
         settings = plan['render_weights']
+    elif saved['family'] == CONDITIONAL:
+        through, tag = 3, 'test'
+        settings = plan['settings']
     else:
         raise ValueError('当前分配入口需要属性邻域编解码器')
     attr = restore_context(saved, records, device, through=through)
@@ -48,13 +52,22 @@ def allocation_endpoint(checkpoint, records, device):
             attr.layer_config.q2_proxy_samples or bool(attr.neighbor_enabled)):
         raise ValueError('分配接口需要 private128 邻域和码字恢复模型')
     identity = attr.identity()
+    if saved['family'] == CONDITIONAL:
+        complete = json.loads((checkpoint.parent.parent/'complete.json').read_text(encoding='utf8'))
+        if (complete['codec_id'], complete['step'], complete['version']) != (identity, step, CONDITIONAL):
+            raise ValueError('联合训练与最终测试的身份不匹配')
     for name in records:
         summary = checkpoint.parent.parent/'evaluation'/tag/name/'summary.json'
-        rows = json.loads(summary.read_text(encoding='utf8'))['rows']
-        if ({r['codec_id'] for r in rows} != {identity} or
+        report = json.loads(summary.read_text(encoding='utf8'))
+        rows = report['rows']
+        if saved['family'] == CONDITIONAL:
+            ids = {report['codec_id']} if report['scope'] == 'test' else set()
+        else:
+            ids = {r['codec_id'] for r in rows}
+        if (ids != {identity} or
                 not any(r['layer'] == through and r['path'] == 'awgn' for r in rows)):
             raise ValueError(f'{name} 的已验证档位或权重身份不匹配')
-    seed = plan['settings' if saved['family'] == THREE_FAMILY else 'evaluation']['seed']
+    seed = plan['settings' if saved['family'] in (THREE_FAMILY, CONDITIONAL) else 'evaluation']['seed']
     return attr, dict(codec_id=identity, step=step, through=through, evaluation=tag, seed=seed,
                       ssim_weight=settings['ssim_weight'])
 

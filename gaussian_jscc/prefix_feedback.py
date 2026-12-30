@@ -135,12 +135,14 @@ def primary_pass(model, scene, data, layouts, cameras, groups, settings, scales,
     centers = torch.stack([c.camera_center for c in scene.cameras]).to(data[0].device)
     model.surface_weight = cal[str(v.cap)]['surface_weight']
     model.wire_weight = cal[str(v.cap)]['weight']
+    conditioned = getattr(model, 'delivery_decoder', None) is not None
+    separate = conditioned and v.layout == 'mixed'
 
     def forward(batch, q, context):
         chunks, surface = context
         f, y = batch[..., :59], batch[..., 59:59+model.cfg.latent_dim]
         result = model.forward_cached(f, y, q, settings.snr, noiseless=v.finite,
-                                      surface_batch=surface, render_chunks=chunks)
+                                      surface_batch=surface, render_chunks=chunks, separate_coverage=separate)
         raw, aux, terms = batch_objective(model, scene, batch, q, cameras, scales, settings,
             response_centers=centers, response_seed=settings.seed+900001*step, reconstruction=result,
             noiseless=v.finite, render_chunks=chunks)
@@ -149,7 +151,10 @@ def primary_pass(model, scene, data, layouts, cameras, groups, settings, scales,
             weighted = torch.stack([cal[str(k)]['weight']*loss for k, loss in wire.items()]).mean()
             terms.update(wire_weighted=weighted)
             aux = aux + weighted
-        if v.finite and v.lane == 'joint':
+        if separate:
+            compensated = to_raw(result[2]['coverage_prediction'][q > 0], scene.geometry, model)
+            raw = torch.cat((raw, compensated), -1)
+        if v.finite and v.lane == 'joint' and not conditioned:
             active = q > 0
             clean = model.semantic.decode(y, active, delivered_positions(f[..., :3], q, model.cfg))
             target = batch[..., 59+model.cfg.latent_dim:]
@@ -159,11 +164,18 @@ def primary_pass(model, scene, data, layouts, cameras, groups, settings, scales,
             terms.update(semantic_anchor=anchor)
         return raw, aux, terms
 
-    task = image_task(scene, cameras, settings, data[0].device)
+    if separate:
+        from .conditional_render import paired_task
+        task = paired_task(scene, layouts, cameras, settings, data[0].device)
+    else:
+        task = image_task(scene, cameras, settings, data[0].device)
     # 混档每次重新拟合，仅在同一步重放时复用。
     planes = {} if v.layout == 'mixed' else cache.setdefault(('g2', groups), {})
     loss, stats = scene_pass(model, scene, data, layouts, cameras, groups, forward, task, planes=planes)
     stats.update({key: task.stats[key] for key in ('image_mse', 'image_ssim_loss')})
+    if separate:
+        stats.update({key: task.stats[key] for key in (
+            'transport_render', 'coverage_render', 'full_before_mse', 'full_after_mse')})
     return loss, stats
 
 
@@ -173,6 +185,12 @@ def step_gradients(model, teacher, scene, cache, cameras, settings, scales, cal,
     model.set_scene_geometry(scene.geometry)
     teacher.set_scene_geometry(scene.geometry)
     select_parameters(model, v.lane, v.layout)
+    conditioned = getattr(model, 'delivery_decoder', None) is not None
+    if conditioned:
+        if v.lane != 'joint' or feedback:
+            raise ValueError('条件解码器使用独立的联合训练轮换')
+        model.semantic.eval().requires_grad_(False)
+        model.delivery_decoder.select(v.layout)
     all_data = cache['resident_batches']
     device = all_data[0].device
     layout_seed = settings.seed + 1009*step
@@ -202,7 +220,7 @@ def step_gradients(model, teacher, scene, cache, cameras, settings, scales, cal,
             p.grad = g
         grad.update(combine(params, main))
         stats.update(feedback=grad)
-    if v.lane == 'joint':
+    if v.lane == 'joint' and not conditioned:
         photo, report = clean_pass(model, scene, all_data, cameras, sizes['clean'])
         stats.update(clean_photo_mse=float(photo), clean_stats=report)
         loss = loss + photo
