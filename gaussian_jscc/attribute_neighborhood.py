@@ -170,9 +170,15 @@ def _edges(q, graph, mode, focus):
     donor_q = gather(q, graph.ids)
     edge = None
     if mode != 'full':
-        if focus not in (1, 2, 3) or mode not in ('low_off', 'low_base', 'high_base'):
+        if focus not in (1, 2, 3) or mode not in ('low_off', 'low_base', 'high_base', 'high_all'):
             raise ValueError('invalid receiver context diagnostic')
-        edge = diagnostic_edge(q, graph.ids, graph.valid, focus, lower=mode != 'high_base')
+        if mode == 'high_all':
+            edge = graph.valid & (q == focus)[..., None] & (donor_q > focus)
+        else:
+            edge = diagnostic_edge(q, graph.ids, graph.valid, focus, lower=mode != 'high_base')
+        # 只截断指向接收点的消息。保留共同前缀、实际档位以及邻居自身的全部译码。
+        if mode in ('high_base', 'high_all'):
+            donor_q = donor_q.masked_fill(edge, focus)
     return donor_q, edge
 
 
@@ -185,8 +191,6 @@ def spatial_increment(layer, completed, core, q, graph, sigma, *, mode='full', f
     # low_base 在第 1 层保留该边，后续层直接继承这份状态，避免重复加回。
     if mode == 'low_off' or (mode == 'low_base' and level > 1):
         valid = valid & ~edge
-    elif mode == 'high_base':
-        donors = torch.where(edge, donors.clamp_max(focus), donors)
     states = [*completed, core]
     delta = layer.receiver(states, tiers, graph, sigma, valid=valid, donor_tiers=donors)
     arrived = (tiers == level) | (valid & (donors == level)).any(-1)
@@ -216,8 +220,6 @@ def received_context(layers, states, q, graph, sigma, *, mode='full', focus=None
         valid = graph.valid
         if mode in ('low_off', 'low_base'):
             valid = valid & ~edge
-        elif mode == 'high_base':
-            donors = torch.where(edge, donors.clamp_max(focus), donors)
         current_parts = [] if parts is not None else None
         current = layer.receiver(states[:level], tiers, graph, sigma, valid=valid, donor_tiers=donors,
                                  **({'parts': current_parts} if parts is not None else {}))
@@ -232,7 +234,7 @@ def received_context(layers, states, q, graph, sigma, *, mode='full', focus=None
             parts[:] = [torch.where(arrived[..., None], new, old) for new, old in zip(current_parts, parts)]
         if hasattr(layer, 'cooperation'):
             # 做高档邻居消融时，选中边也必须从新增消息中消失。
-            usable = valid if mode != 'high_base' else valid & ~edge
+            usable = valid & ~edge if mode in ('high_base', 'high_all') else valid
             visible = Neighborhood(graph.ids, usable, graph.position)
             result = layer.cooperation.decode(result, states[level-1] + current, tiers,
                                               visible, sigma, observations)
