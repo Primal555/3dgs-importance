@@ -2,9 +2,11 @@
 from argparse import ArgumentParser
 from copy import copy
 from dataclasses import asdict, replace
+from functools import lru_cache
 import gc
 import hashlib
 import json
+import math
 from pathlib import Path
 import time
 
@@ -18,13 +20,70 @@ from .optimization import preserved_rng
 from .prefix_feedback import Visit, masked_inputs, schedule, step_gradients
 from .prefix_feedback_experiment import (evaluate_scene, prepare_plan, read, retry_smaller, windows)
 from .prefix_feedback_runtime import Runtime, SCENES, measure
-from .progressive_attribute_channel import LayeredAttributeCodec, state_digest
+from .progressive_attribute_channel import EIGHT_RATES, LayeredAttributeCodec, state_digest
 from .progressive_attribute_evaluation import decode_cached, layout_for
 from .render_validation import append_json
 from .stable_raster import stable_rasterization, window_splits
 
 
 CHECKS = (72, 750, 1500, 1800)
+REFERENCE_LANES = 48 * 1536  # 原始 RTX A4000。PyTorch 2.3 CUDA float32 每个线程一次生成 4 个正态样本。
+
+
+@lru_cache(maxsize=None)
+def device_lanes(device):
+    p = torch.cuda.get_device_properties(device)
+    return p.multi_processor_count * (p.max_threads_per_multi_processor // 256 * 256)
+
+
+class PairedCodec(LayeredAttributeCodec):
+    """只在与 A4000 普通联合组配对时，按该卡原批次的采样顺序施加 AWGN。"""
+
+    @staticmethod
+    def transmit(z, snr, *, noiseless=False, generator=None, chunks=None):
+        if noiseless:
+            return z
+        if chunks is not None:
+            return torch.cat([PairedCodec.transmit(part, snr, generator=generator)
+                              for part in z.split(chunks)])
+        width = EIGHT_RATES[-1]*2
+        n = math.prod(z.shape[:-1])*width
+        if not z.is_cuda or n <= REFERENCE_LANES or device_lanes(z.device) == REFERENCE_LANES:
+            return LayeredAttributeCodec.transmit(z, snr, generator=generator)
+        grid = device_lanes(z.device)
+        if grid < REFERENCE_LANES or z.dtype != torch.float32:
+            raise ValueError('需要能够重放 A4000 单精度噪声的 GPU')
+        # 额外线程的输出丢弃。每个保留线程的生成次数也与原卡相同，保证下一次掩码抽样的偏移。
+        rounds = math.ceil(n / (4*REFERENCE_LANES))
+        samples = torch.randn((4*rounds, grid), device=z.device, dtype=z.dtype, generator=generator)
+        values = samples[:, :REFERENCE_LANES].reshape(-1)[:n].view(*z.shape[:-1], width)
+        return z + values[..., :z.shape[-1]] * math.sqrt(10.**(-float(snr)/10.) / 2)
+
+
+def verify_noise(device):
+    """A4000 上实测的训练与验证序列。包括三个档位、短尾批以及修复掩码的随机输入。"""
+    expected = {
+        1000045: 'c97c7a303a32bffb867bb37d8212e57b440fb9de0e86a118e925ed2024cf6300',
+        1042: '886857abb1df29890b3c8bd8b02e35b77f54b6242de8bb9767b0427c4f7692ab'}
+    with preserved_rng(device):
+        for seed, target in expected.items():
+            torch.manual_seed(seed)
+            train = seed == 1000045
+            generator = None if train else torch.Generator(device=device).manual_seed(seed)
+            digest = hashlib.sha256()
+            for n, tier in ((16, 1), (16, 2), (16, 3), (10, 3), (1, 1), (3, 2), (14, 3)):
+                shape = (n, 256)
+                z = torch.zeros(*shape, (16, 48, 96)[tier-1], device=device)
+                outputs = [PairedCodec.transmit(z, 10., generator=generator)]
+                if train:
+                    for j in range(1, tier+1):
+                        outputs.extend((torch.rand(shape, device=device), torch.randint(j, shape, device=device),
+                                        torch.rand(shape, device=device)))
+                for tensor in outputs:
+                    digest.update(tensor.contiguous().cpu().numpy().tobytes())
+            if digest.hexdigest() != target:
+                raise RuntimeError(f'A4000 配对序列不匹配，种子 {seed}，实测 {digest.hexdigest()}')
+    return {str(k): v for k, v in expected.items()}
 
 
 def upgrade(model):
@@ -32,7 +91,7 @@ def upgrade(model):
     if model.layer_config.conditional_decoder:
         raise ValueError('需要原始 G2 权重')
     with preserved_rng(model.attr_mean.device):
-        upgraded = LayeredAttributeCodec(model.semantic, replace(model.layer_config, conditional_decoder=True))
+        upgraded = PairedCodec(model.semantic, replace(model.layer_config, conditional_decoder=True))
     result = upgraded.load_state_dict(model.state_dict(), strict=False)
     if result.unexpected_keys or not result.missing_keys or any(
             not k.startswith('delivery_decoder.') for k in result.missing_keys):
@@ -176,10 +235,13 @@ def validate(rt, step, sizes):
 
 
 def train(rt, cfg):
+    hashes = verify_noise(rt.device)
+    print('A4000 training and validation noise verified', flush=True)
     rt.model = upgrade(rt.model)
     for name in SCENES[:3]:
         rt.load(name)
     plan, visits, ids = plan_for(rt, cfg.reference_rotation)
+    plan['reference_noise_sha256'] = hashes
     planpath = rt.out/'plan.json'
     if planpath.exists() and read(planpath) != json.loads(json.dumps(plan)):
         raise ValueError('续训计划不匹配')

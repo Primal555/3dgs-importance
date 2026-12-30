@@ -9,7 +9,9 @@ import torch
 
 from gaussian_jscc import progressive_attribute_experiment as entry
 from gaussian_jscc.attribute_context_layout import masked_batch, scene_layout
-from gaussian_jscc.conditional_delivery_experiment import VERSION, checkpoint, clip_separately, make_optimizer, upgrade
+from gaussian_jscc.conditional_delivery_experiment import (
+    VERSION, PairedCodec, checkpoint, clip_separately, make_optimizer, upgrade, verify_noise,
+)
 from gaussian_jscc.conditional_render import retained_source
 from gaussian_jscc.data import to_raw
 from gaussian_jscc.prefix_feedback import Visit, step_gradients
@@ -20,6 +22,26 @@ from gaussian_jscc.progressive_attribute_packet import export_packet, receive_pa
 from test_semantic_attribute_controls import Reference, cameras, synthetic_render
 from test_spatial_content import activate, content
 from test_wire_prefix_repair import forward, pair
+
+
+def test_noise_pairing_preserves_batch_boundaries():
+    z = torch.zeros(19, 256, 96)
+    g = torch.Generator().manual_seed(1042)
+    expected = LayeredAttributeCodec.transmit(z, 10., chunks=(16, 3), generator=g)
+    end = g.get_state()
+    g.manual_seed(1042)
+    assert torch.equal(z, PairedCodec.transmit(z, 10., generator=g, noiseless=True))
+    actual = PairedCodec.transmit(z, 10., chunks=(16, 3), generator=g)
+    assert torch.equal(expected, actual)
+    assert torch.equal(end, g.get_state())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='需要 CUDA 设备')
+def test_noise_and_dropout_match_a4000():
+    device = torch.device('cuda', torch.cuda.current_device())
+    state = torch.cuda.get_rng_state(device)
+    assert set(verify_noise(device)) == {'1042', '1000045'}
+    assert torch.equal(state, torch.cuda.get_rng_state(device))
 
 
 @pytest.fixture
