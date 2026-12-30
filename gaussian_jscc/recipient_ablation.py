@@ -1,5 +1,6 @@
 """同一份 G2 收包上，逐档测量高档邻居的属性增强消息对接收点的作用。"""
 from argparse import ArgumentParser
+from contextlib import nullcontext
 import gc
 import hashlib
 from pathlib import Path
@@ -42,7 +43,7 @@ def beneficiaries(q, graph):
     return q.masked_fill(~above.any(-1), 0)
 
 
-def message_variants(model, received, scales, q, xyz, graph, snr, recipients):
+def message_variants(model, received, scales, q, xyz, graph, snr, recipients, *, include_single=True):
     """信道译码一次。两档分别介入，避免另一档的变化经语义解码器传回本档。"""
     trace, states = [], []
 
@@ -51,29 +52,32 @@ def message_variants(model, received, scales, q, xyz, graph, snr, recipients):
         states.extend(inputs[0])
 
     last = scales.shape[1]
-    with model.attribute_context[last-1].receiver.register_forward_pre_hook(save_states):
+    with (model.attribute_context[last-1].receiver.register_forward_pre_hook(save_states)
+          if include_single else nullcontext()):
         full, _ = model.receive(received, scales, q, xyz, snr, graph=graph, prefix_trace=trace)
-    if len(trace) != last or len(states) != last:
+    if len(trace) != last or (include_single and len(states) != last):
         raise RuntimeError('收包缺少完整的属性消息前缀')
     yield 'full', full, q > 0
     for tier in TIERS:
         selected = recipients == tier
         if not selected.any():
             continue
-        one = received_context(model.attribute_context, states, q, graph, trace[-1][-1],
-                               mode='high_base', focus=tier)
-        yield f'q{tier}_high_base', one, selected
+        if include_single:
+            one = received_context(model.attribute_context, states, q, graph, trace[-1][-1],
+                                   mode='high_base', focus=tier)
+            yield f'q{tier}_high_base', one, selected
         # G2 的信道状态和属性消息分开。全部高档邻居截至本档后，此点不再收到新段，
         # 其本档收包结果正是 high_all。保留其他点的完整状态，特别是供给增强段的点。
         capped = torch.where(selected[..., None], trace[tier-1][0], full)
         yield f'q{tier}_high_all', capped, selected
 
 
-def decode_variants(model, geometry, received, scales, q, xyz, graph, snr, recipients):
+def decode_variants(model, geometry, received, scales, q, xyz, graph, snr, recipients, *, include_single=True):
     """仅保存要替换的行。条件化模型同时读出覆盖补偿前后的结果。"""
     separate = model.delivery_decoder is not None
     rows = {}
-    for key, latent, mask in message_variants(model, received, scales, q, xyz, graph, snr, recipients):
+    for key, latent, mask in message_variants(model, received, scales, q, xyz, graph, snr, recipients,
+                                              include_single=include_single):
         predicted = model.decode_received(latent, q, xyz, 10.**(-snr/10.)/2, graph=graph, separate=separate)
         variants = predicted if separate else (predicted,)
         rows[key] = torch.stack([to_raw(result[mask], geometry, model) for result in variants])
@@ -81,7 +85,7 @@ def decode_variants(model, geometry, received, scales, q, xyz, graph, snr, recip
 
 
 @torch.no_grad()
-def reconstruct(model, geometry, data, layouts, snr, seeds, groups):
+def reconstruct(model, geometry, data, layouts, snr, seeds, groups, *, include_single=True):
     """按原始批次抽噪声。每个合批只构图和编码一次，试次共用解码几何。"""
     device = model.attr_mean.device
     draws = [torch.Generator(device=device).manual_seed(seed) for seed in seeds]
@@ -102,7 +106,8 @@ def reconstruct(model, geometry, data, layouts, snr, seeds, groups):
         with reuse_decoder_geometry(model.semantic):
             for generator, buffers in zip(draws, results, strict=True):
                 received = PairedCodec.transmit(z, snr, generator=generator, chunks=chunks)
-                rows = decode_variants(model, geometry, received, scales, q, xyz, graph, snr, recipients)
+                rows = decode_variants(model, geometry, received, scales, q, xyz, graph, snr, recipients,
+                                       include_single=include_single)
                 # 各试次按顺序渲染，主机只缓存正常点和受益点补丁，避免同时常驻多套整场点云。
                 for key, value in rows.items():
                     buffers.setdefault(key, []).append(value.cpu())
@@ -128,50 +133,115 @@ def recipient_errors(raw, target, ids, tier, cameras, device, chunk):
     return {key: dict(zip(FIELDS, row)) for key, row in zip(variants, (sums/len(ids)).tolist())}
 
 
-def paired_quality(raw, indices, scene, cameras, device):
+class RetainedReferences:
+    """真实保留点沿用原 PLY 的位置和属性。四次噪声回放共用同一组参考图。"""
+
+    def __init__(self, scene, target):
+        self.scene, self.target, self.cache = scene, target, {}
+
+    def get(self, camera):
+        device = self.target.device
+        if id(camera) not in self.cache:
+            source = self.scene.reference.get(camera, device)
+            retained = render(self.target, camera, self.scene.degree, self.scene.white_background)
+            self.cache[id(camera)] = (source.cpu(), retained.cpu())
+            return source, retained
+        return tuple(image.to(device) for image in self.cache[id(camera)])
+
+
+def paired_quality(raw, indices, scene, cameras, device, *, retained=None):
     """每个视角只读一次照片与源图。每个阶段都从同阶段正常结果替换指定受益点。"""
     stages = STAGES[:len(raw['full'])]
     values = {stage: {key: [] for key in raw} for stage in stages}
+    components = {}
     scratch = torch.empty_like(raw['full'][0])
     for camera in cameras:
-        targets = scene.reference.get(camera, device), camera.original_image[:3].to(device)
+        photo = camera.original_image[:3].to(device)
+        if retained is None:
+            targets = scene.reference.get(camera, device), photo
+        else:
+            source, kept = retained.get(camera)
+            targets = source, photo, kept
+            # PSNR 沿用原单精度评估，MSE 差分与交叉项独立用双精度计算。
+            source, kept = source.double(), kept.double()
+            removed = source-kept
         for j, stage in enumerate(stages):
             full = raw['full'][j]
-            for key, result in raw.items():
+            for key in ('full', *indices):
                 if key == 'full':
                     current = full
                 else:
                     current = scratch.copy_(full)
-                    current.index_copy_(0, indices[key], result[j])
+                    current.index_copy_(0, indices[key], raw[key][j])
                 image = render(current, camera, scene.degree, scene.white_background)
                 values[stage][key].append(torch.stack([(image-y).square().mean() for y in targets]))
+                if retained is not None:
+                    image = image.double()
+                    source_mse = (image-source).square().mean()
+                    kept_mse = (image-kept).square().mean()
+                    if key == 'full':
+                        normal, normal_source, normal_kept = image, source_mse, kept_mse
+                    else:
+                        cross = 2*((normal-image)*removed).mean()
+                        terms = torch.stack((source_mse-normal_source, kept_mse-normal_kept, cross))
+                        components.setdefault((stage, key), []).append(terms)
     for scores in values.values():
         for key, views in scores.items():
             psnr = (-10*torch.stack(views).clamp_min(1.e-12).log10()).cpu()
             if not torch.isfinite(psnr).all():
                 raise FloatingPointError('渲染指标非有限')
-            scores[key] = dict(zip(PSNR, psnr.double().mean(0).tolist()), per_view_source_photo=psnr.tolist())
-    return values
+            scores[key] = dict(zip(PSNR, psnr[:, :2].double().mean(0).tolist()),
+                               per_view_source_photo=psnr[:, :2].tolist())
+            if retained is not None:
+                scores[key].update(retained_psnr=float(psnr[:, 2].double().mean()),
+                                   per_view_retained_psnr=psnr[:, 2].tolist())
+    return values, components
 
 
-def gains(quality, errors):
+def decomposition(terms, normal, capped):
+    """逐视角核验完整图 MSE 降幅等于保留图 MSE 降幅加删点残差交叉项。"""
+    matrix = torch.stack(terms).cpu()
+    total, kept, cross = matrix.unbind(1)
+    residual = total-kept-cross
+    if not torch.isfinite(matrix).all() or residual.abs().max() > 1.e-13:
+        raise FloatingPointError('完整图与保留图的 MSE 差分恒等式不成立')
+    names = ('source_mse_reduction', 'retained_mse_reduction', 'deletion_cross_term')
+    result = dict(zip(names, matrix.mean(0).tolist()), identity_max_abs=float(residual.abs().max()))
+    views = []
+    for i, values in enumerate(matrix.tolist()):
+        row = dict(zip(names, values))
+        for j, key in enumerate(PSNR):
+            row[key+'_gain_db'] = normal['per_view_source_photo'][i][j] - capped['per_view_source_photo'][i][j]
+        row['retained_psnr_gain_db'] = normal['per_view_retained_psnr'][i] - capped['per_view_retained_psnr'][i]
+        views.append(row)
+    return dict(result, per_view=views)
+
+
+def gains(quality, errors, components):
     """统一为正值表示正常接收增强消息获益。覆盖补偿的效果单独给出。"""
     effects = {}
-    for tier, mse in errors.items():
-        for mode in MODES:
-            key = f'{tier}_{mode}'
-            delta = dict(mse_reduction={k: mse[mode][k]-mse['full'][k] for k in FIELDS})
-            for stage, values in quality.items():
-                delta[stage] = {k+'_gain_db': values['full'][k]-values[key][k] for k in PSNR}
-            effects[key] = delta
+    keys = PSNR + ('retained_psnr',) if 'retained_psnr' in quality['before_coverage']['full'] else PSNR
+    for key in quality['before_coverage']:
+        if key == 'full':
+            continue
+        tier, mode = key.split('_', 1)
+        delta = {}
+        if tier in errors:
+            mse = errors[tier]
+            delta['mse_reduction'] = {k: mse[mode][k]-mse['full'][k] for k in FIELDS}
+        for stage, values in quality.items():
+            delta[stage] = {k+'_gain_db': values['full'][k]-values[key][k] for k in keys}
+            if (stage, key) in components:
+                delta[stage].update(decomposition(components[stage, key], values['full'], values[key]))
+        effects[key] = delta
     if 'after_coverage' in quality:
         effects['coverage'] = {k+'_gain_db': quality['after_coverage']['full'][k]
-                              - quality['before_coverage']['full'][k] for k in PSNR}
+                              - quality['before_coverage']['full'][k] for k in keys}
     return effects
 
 
 @torch.no_grad()
-def score_trial(scene, target, cohorts, buffers, device, chunk):
+def score_trial(scene, target, cohorts, buffers, device, chunk, *, retained=None):
     raw = {key: torch.cat(parts, dim=1).to(device) for key, parts in buffers.items()}
     if len(target) != len(cohorts) or raw['full'].shape[1] != len(target):
         raise ValueError('保留点原始顺序与译码行数不一致')
@@ -180,20 +250,25 @@ def score_trial(scene, target, cohorts, buffers, device, chunk):
         ids = torch.where(cohorts == tier)[0].to(device)
         if not len(ids):
             continue
-        for mode in MODES:
+        for mode in (MODES if retained is None else ('high_all',)):
             key = f'q{tier}_{mode}'
             if raw[key].shape[1] != len(ids):
                 raise ValueError('补丁与受益点数不一致')
             indices[key] = ids
-        errors[f'q{tier}'] = recipient_errors(raw, target, ids, tier, scene.test_cameras, device, chunk)
-    quality = paired_quality(raw, indices, scene, scene.test_cameras, device)
-    return dict(attribute_mse_before_coverage=errors, quality=quality, gains=gains(quality, errors))
+        if retained is None:
+            errors[f'q{tier}'] = recipient_errors(raw, target, ids, tier, scene.test_cameras, device, chunk)
+    quality, components = paired_quality(raw, indices, scene, scene.test_cameras, device, retained=retained)
+    result = dict(quality=quality, gains=gains(quality, errors, components))
+    if retained is None:
+        result['attribute_mse_before_coverage'] = errors
+    return result
 
 
 def mean_metrics(rows):
     if isinstance(rows[0], dict):
-        return {key: mean_metrics([row[key] for row in rows]) for key in rows[0]
-                if key != 'per_view_source_photo'}
+        return {key: (max(row[key] for row in rows) if key == 'identity_max_abs'
+                      else mean_metrics([row[key] for row in rows]))
+                for key in rows[0] if not key.startswith('per_view')}
     return fmean(rows)
 
 
@@ -228,7 +303,7 @@ def archive(run, name, identity, views, seeds):
     return rows
 
 
-def profile(rt, run, model, scene, data, layouts, seed):
+def profile(rt, run, model, scene, data, layouts, seed, *, retained_reference=False):
     """在同一批真实混档点上，对照原先的合批粒度、较小分片与整批。"""
     path = run/'profile.json'
     previous = read(path)['sizes'] if path.exists() else {}
@@ -240,7 +315,7 @@ def profile(rt, run, model, scene, data, layouts, seed):
 
     def execute(groups, n=count):
         ids, (buffers,), _ = reconstruct(model, scene.geometry, data[:n], layouts[:n], rt.settings.snr,
-                                        [seed], groups)
+                                        [seed], groups, include_single=not retained_reference)
         return torch.cat([ids.float(), *(torch.cat(buffers[k], dim=1).flatten() for k in sorted(buffers))])
 
     identity = model.identity()
@@ -255,21 +330,23 @@ def profile(rt, run, model, scene, data, layouts, seed):
 
 
 @torch.no_grad()
-def evaluate(rt, model, scene, data, layouts, target, seeds, groups, reference=None):
+def evaluate(rt, model, scene, data, layouts, target, seeds, groups, reference=None, *, retained_reference=False):
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     start = time.perf_counter()
-    cohorts, trials, batches = reconstruct(model, scene.geometry, data, layouts, rt.settings.snr, seeds, groups)
+    cohorts, trials, batches = reconstruct(model, scene.geometry, data, layouts, rt.settings.snr, seeds, groups,
+                                          include_single=not retained_reference)
     torch.cuda.synchronize()
     decoded = time.perf_counter()-start
     counts = {f'q{tier}': int((cohorts == tier).sum()) for tier in TIERS}
     print(scene.name, '受益点', counts, '合批', groups, '译码秒数', round(decoded, 2), flush=True)
-    chunk = groups*data[0].shape[0]*data[0].shape[1]
+    chunk = None if retained_reference else groups*data[0].shape[0]*data[0].shape[1]
+    retained = RetainedReferences(scene, target) if retained_reference else None
     metrics, records = [], []
     split = window_splits.get()
     for trial, (seed, buffers) in enumerate(zip(seeds, trials, strict=True)):
         rt.host.headroom('recipient_render', trial, rt.scenes.values())
-        values = score_trial(scene, target, cohorts, buffers, rt.device, chunk)
+        values = score_trial(scene, target, cohorts, buffers, rt.device, chunk, retained=retained)
         buffers.clear()
         metrics.append(values)
         row = dict(trial=trial, seed=seed, **values)
@@ -292,10 +369,14 @@ def evaluate(rt, model, scene, data, layouts, target, seeds, groups, reference=N
                 trials=records, mean=mean_metrics(metrics))
 
 
-def run_experiment(rt, run):
+def run_experiment(rt, run, *, retained_reference=False):
+    previous = rt.out/'plan.json'
+    if previous.exists() and read(previous).get('retained_reference', False) != retained_reference:
+        raise ValueError('保留图复核与原邻居消融必须使用不同的输出目录')
     hashes = verify_noise(rt.device)
     conditional = load_endpoint(rt, run, hashes)
-    models = dict(initial=rt.model, conditional_1800=conditional)
+    models = {} if retained_reference else dict(initial=rt.model)
+    models['conditional_1800'] = conditional
     cfg = rt.settings
     seeds = [cfg.seed+1000+i for i in range(cfg.trials)]
     plan = dict(source_sha256=rt.hash, codec_ids={k: model.identity() for k, model in models.items()},
@@ -308,6 +389,12 @@ def run_experiment(rt, run):
                 gain='MSE 为受限减正常，PSNR 为正常减受限。覆盖补偿为正常分支补偿后减补偿前',
                 gpu=torch.cuda.get_device_name(), free_mib=torch.cuda.mem_get_info()[0]//MIB,
                 host_mib=proc_memory())
+    if retained_reference:
+        del plan['high_base']
+        plan.update(retained_reference=True,
+                    reference='完整图为原 PLY 渲染，保留图为原 PLY 中同一批 q>0 点渲染，照片为原测试相机照片',
+                    decomposition='完整图 MSE 降幅 = 保留图 MSE 降幅 + 2·mean[(正常图−截断图)·(完整图−保留图)]',
+                    per_view='逐视角顺序与 views 相同。MSE 分解使用双精度，identity_max_abs 记录最大绝对残差')
     json_write(rt.out/'plan.json', plan)
     sizes, results = None, {}
     for name in SCENES:
@@ -319,7 +406,8 @@ def run_experiment(rt, run):
         target = retained_source(scene, layouts, rt.device)
         data = [d[..., :59] for d in cache.get('resident_batches', cache['batches'])]
         if sizes is None:
-            sizes = profile(rt, run, conditional, scene, data, layouts, seeds[0])
+            sizes = profile(rt, run, conditional, scene, data, layouts, seeds[0],
+                            retained_reference=retained_reference)
         report = dict(views=views, tier_counts=torch.bincount(labels, minlength=4).tolist(),
                       layout_sha256=hashlib.sha256(labels.numpy().tobytes()).hexdigest(),
                       attribute_complex_symbols=int(labels.new_tensor(rt.model.layer_config.rates)[labels].sum()),
@@ -329,7 +417,7 @@ def run_experiment(rt, run):
             rt.host.headroom('recipient_decode', scenes=rt.scenes.values())
             record = retry_smaller(rt, sizes, ['paired'], lambda: evaluate(
                 rt, model, scene, data, layouts, target, seeds, sizes['paired'],
-                original if label == 'conditional_1800' else None))
+                original if label == 'conditional_1800' else None, retained_reference=retained_reference))
             if (record['codec_id'] != plan['codec_ids'][label] or
                     any(v['cohort_sha256'] != record['cohort_sha256'] for v in report['models'].values())):
                 raise ValueError('模型权重发生改变或两个模型的受益点集合不同')
@@ -347,6 +435,8 @@ def main():
     parser = ArgumentParser(description=__doc__)
     for name in ('base', 'manifest', 'run', 'out'):
         parser.add_argument('--'+name, type=Path, required=True)
+    parser.add_argument('--retained-reference', action='store_true',
+                        help='仅复核 1800 步模型，加入保留点源图并分解限制全部高档邻居时的 MSE 收益')
     args = parser.parse_args()
     if args.out.resolve() in (args.base.resolve(), args.run.resolve()):
         parser.error('消融输出目录须与底座、条件化训练目录分开')
@@ -354,7 +444,8 @@ def main():
     torch.set_num_threads(4)
     seed_all(42)
     with stable_rasterization():
-        run_experiment(Runtime(args.base, args.manifest, args.out), args.run)
+        run_experiment(Runtime(args.base, args.manifest, args.out), args.run,
+                       retained_reference=args.retained_reference)
 
 
 if __name__ == '__main__':

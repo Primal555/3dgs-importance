@@ -155,7 +155,8 @@ def test_every_recipient_and_only_recipients_are_rendered(mixed, monkeypatch):
     assert 'per_view_source_photo' not in mean['quality']['after_coverage']['full']
 
 
-def test_archived_test_and_trial_summary(mixed, tmp_path, monkeypatch):
+@pytest.mark.parametrize('retained_reference', [False, True])
+def test_archived_test_and_trial_summary(mixed, tmp_path, monkeypatch, retained_reference):
     base, model, geom, f, q = mixed
     raw = to_raw(f.flatten(0, 1), geom, base)
     scene = SimpleNamespace(geometry=geom, name='fixture', test_cameras=cameras('fixture'), raw=raw,
@@ -178,7 +179,16 @@ def test_archived_test_and_trial_summary(mixed, tmp_path, monkeypatch):
     identity = model.identity()
     audit.json_write(run/'complete.json', dict(codec_id=identity, version=audit.VERSION, step=1800))
     monkeypatch.setattr(reference, 'render', synthetic_render)
-    monkeypatch.setattr(audit, 'render', synthetic_render)
+    render_counts = dict(retained=0, reconstructed=0)
+    target = raw[q.flatten() > 0]
+
+    def observe(prediction, *args):
+        render_counts['retained' if torch.equal(prediction, target) else 'reconstructed'] += 1
+        return synthetic_render(prediction, *args)
+
+    monkeypatch.setattr(audit, 'render', observe)
+    if retained_reference:
+        monkeypatch.setattr(audit, 'received_context', lambda *args, **kwargs: pytest.fail('重复计算单邻居分支'))
     cached = [masked_batch(model, f, q)]
     rows = []
     for trial in range(4):
@@ -197,10 +207,18 @@ def test_archived_test_and_trial_summary(mixed, tmp_path, monkeypatch):
     monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda: (16*2**30, 16*2**30))
     for func in ('synchronize', 'reset_peak_memory_stats', 'max_memory_allocated', 'memory_reserved'):
         monkeypatch.setattr(torch.cuda, func, lambda: 0)
-    audit.run_experiment(rt, run)
+    audit.run_experiment(rt, run, retained_reference=retained_reference)
+    with pytest.raises(ValueError, match='输出目录'):
+        audit.run_experiment(rt, run, retained_reference=not retained_reference)
     scene_row = audit.read(rt.out/'summary.json')['scenes'][scene.name]
     assert scene_row == audit.read(rt.out/scene.name/'summary.json')
     assert scene_row['attribute_complex_symbols'] == int(torch.tensor(THREE_RATES)[q].sum())
+    if retained_reference:
+        assert list(scene_row['models']) == ['conditional_1800']
+        assert render_counts == dict(retained=len(views), reconstructed=3*2*4*len(views))
+    else:
+        assert set(scene_row['models']) == {'initial', 'conditional_1800'}
+        assert render_counts == dict(retained=0, reconstructed=5*3*4*len(views))
     for label, record in scene_row['models'].items():
         assert record['recipients'] == {'q1': 4, 'q2': 2}
         assert ('coverage' in record['mean']['gains']) == (label == 'conditional_1800')
@@ -208,3 +226,34 @@ def test_archived_test_and_trial_summary(mixed, tmp_path, monkeypatch):
         if label == 'conditional_1800':
             for trial in record['trials']:
                 assert trial['normal_minus_archive_db'] == dict.fromkeys(audit.PSNR, 0.)
+                if retained_reference:
+                    for stage in audit.STAGES:
+                        assert set(trial['quality'][stage]) == {'full', 'q1_high_all', 'q2_high_all'}
+                        for key in ('q1_high_all', 'q2_high_all'):
+                            result = trial['gains'][key][stage]
+                            assert len(result['per_view']) == len(views)
+                            assert result['identity_max_abs'] < 1.e-13
+                            assert 'per_view' not in record['mean']['gains'][key][stage]
+                            for name in ('retained_psnr_gain_db', 'source_psnr_gain_db', 'photo_psnr_gain_db',
+                                         'source_mse_reduction', 'retained_mse_reduction', 'deletion_cross_term'):
+                                assert result[name] == pytest.approx(sum(v[name] for v in result['per_view'])/len(views))
+
+
+def test_deletion_cross_term_can_reverse_retained_gain(monkeypatch):
+    camera = SimpleNamespace(original_image=torch.full((3, 1, 1), .4))
+    scene = SimpleNamespace(test_cameras=[camera], degree=3, white_background=False,
+                            reference=SimpleNamespace(get=lambda *_: torch.full((3, 1, 1), .6)))
+    monkeypatch.setattr(audit, 'render', lambda points, *args: points[0, 0].expand(3, 1, 1))
+    target = torch.tensor([[.21]])
+    refs = audit.RetainedReferences(scene, target)
+    buffers = dict(full=[torch.tensor([[[.2]], [[.3]]])], q1_high_all=[torch.tensor([[[.5]], [[.5]]])])
+    metrics = audit.score_trial(scene, target, torch.tensor([1]), buffers, 'cpu', None, retained=refs)
+    for stage, normal in zip(audit.STAGES, (.2, .3)):
+        delta = metrics['gains']['q1_high_all'][stage]
+        assert delta['retained_psnr_gain_db'] > 0 > delta['source_psnr_gain_db']
+        assert delta['source_mse_reduction'] == pytest.approx((.5-.6)**2 - (normal-.6)**2)
+        assert delta['retained_mse_reduction'] == pytest.approx((.5-.21)**2 - (normal-.21)**2)
+        assert delta['deletion_cross_term'] == pytest.approx(2*(normal-.5)*(.6-.21))
+        assert delta['identity_max_abs'] < 1.e-15
+    with pytest.raises(FloatingPointError):
+        audit.decomposition([torch.tensor([.01, .02, .03])], {}, {})
