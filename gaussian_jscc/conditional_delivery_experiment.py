@@ -138,7 +138,7 @@ def training_step(rt, scene, cache, cameras, visit, step, sizes):
                           rt.scales, rt.cal, visit, step, sizes, False)
 
 
-def profile(rt):
+def profile(rt, *, training_only=False):
     """实测训练和验证的合批粒度。每项使用相同相机、噪声、原始 Morton 块及归约。"""
     scene, cache = rt.load('truck')
     model = rt.model
@@ -157,7 +157,10 @@ def profile(rt):
     model.set_scene_geometry(scene.geometry)
     from .attribute_context_layout import scene_layout
     mixed = scene_layout(sample, 3, 42+1009*4)
-    for key in ('clean', 'q1', 'q2', 'q3', 'mixed', 'eval1', 'eval2', 'eval3'):
+    keys = ('clean', 'q1', 'q2', 'q3', 'mixed')
+    if not training_only:
+        keys += ('eval1', 'eval2', 'eval3')
+    for key in keys:
         grading = key.startswith('eval')
         level = 3 if key == 'mixed' else (1 if key == 'clean' else int(key[-1]))
         if grading:
@@ -180,6 +183,8 @@ def profile(rt):
             return torch.cat((grads.new_tensor([loss]), grads)).cpu()
 
         candidates = [32, 48, 64, 96] if grading else [4, 6, 8, 10, 12]
+        if training_only:
+            candidates = [2, 3, *candidates]
         if key == 'clean':
             candidates = [4, 8, 12]
         if key in ('q1', 'clean', 'eval1'):
