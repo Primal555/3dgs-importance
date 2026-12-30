@@ -2,6 +2,8 @@
 import argparse
 import csv
 from dataclasses import asdict
+import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -214,7 +216,7 @@ def export(out, groups, links=FIXED):
             continue
         common = dict(scene=name, method=method, source_gaussians=sender['source_gaussians'],
                       received_gaussians=sender['point_count'], payload_bytes=sender['source_bytes'],
-                      payload_sha256=sender['payload_sha256'])
+                      payload_sha256=sender['payload_sha256'], **sender.get('evaluation_key', {}))
         by_snr = {}
         for item in items:
             snr = item['snr_db']
@@ -230,27 +232,42 @@ def export(out, groups, links=FIXED):
             row.update(row.pop('metrics') or {})
             trials.append(row)
         for group in sorted(summarize_trials(items), key=lambda x: x['snr_db']):
+            rows = [r for r in items if r['snr_db'] == group['snr_db']]
+            paired = {}
+            if 'first_status' in rows[0]:
+                paired = dict(first_successes=sum(r['first_status'] == 'success' for r in rows),
+                              redecoded_blocks=sum(r['redecoded_blocks'] for r in rows),
+                              recovered_blocks=sum(r['redecoded_blocks']-r['crc_error_blocks'] for r in rows),
+                              crc_redecode_iterations=rows[0]['crc_redecode_iterations'])
+            metrics = group['metrics'] or {}
+            if 'source_teacher_photo_psnr' in metrics:
+                paired['photo_loss_db'] = metrics['source_teacher_photo_psnr'] - metrics['photo_psnr']
             summary.append(dict(**common, **by_snr[group['snr_db']], snr_db=group['snr_db'], trials=group['trials'],
                                 successes=group['successes'], success_rate=group['success_rate'],
                                 complete=group['trials'] == len(SEEDS),
                                 quality_conditioning=group['quality_conditioning'],
-                                **(group['metrics'] or {})))
+                                **paired, **metrics))
     write_csv(out / 'trials.csv', trials)
     write_csv(out / 'comparison.csv', summary)
     status = dict(trials=len(trials), planned_trials=len(SCENES)*len(METHODS)*len(links)*len(SEEDS),
                   complete_rows=sum(r['complete'] for r in summary), payloads=len(groups),
                   successes=sum(r['status'] == 'success' for r in trials))
+    if trials and 'first_status' in trials[0]:
+        status.update(first_successes=sum(r['first_status'] == 'success' for r in trials),
+                      redecoded_blocks=sum(r['redecoded_blocks'] for r in trials),
+                      recovered_blocks=sum(r['redecoded_blocks']-r['crc_error_blocks'] for r in trials))
     _json(out / 'progress.json', status)
     return status
 
 
-def deliver(folder, snr, seed, config, *, execution_batch_size=None):
+def deliver(folder, snr, seed, config, *, execution_batch_size=None, crc_redecode_iterations=None):
     import torch
 
     dst = folder / ('received.zip' if not (folder / 'received.zip').exists() else 'check.zip')
     torch.cuda.reset_peak_memory_stats()
     link = transmit_file(folder / 'encoded/bins.zip', dst, config=config, snr_db=snr,
-                         seed=seed, noise_batch_size=NOISE_BATCH, execution_batch_size=execution_batch_size)
+                         seed=seed, noise_batch_size=NOISE_BATCH, execution_batch_size=execution_batch_size,
+                         crc_redecode_iterations=crc_redecode_iterations)
     link.update(peak_mib=torch.cuda.max_memory_allocated() / 2**20,
                 codewords_per_second=link['codewords'] / link['elapsed_seconds'])
     if dst.name == 'check.zip':
@@ -258,43 +275,109 @@ def deliver(folder, snr, seed, config, *, execution_batch_size=None):
     return link
 
 
-def run_method(args, groups, scene, name, method, links):
+def paired_delivery(folder, original, revised, sender, snr, seed, config, batch, iterations):
+    """新帧只发一次。历史失败帧按原始种子重建软信息，首次判决必须与原记录一致。"""
+    first = _read(original) if original.exists() else None
+    if first is not None:
+        validate_link(first, sender, snr, seed, config)
+    if revised.exists():
+        final = _read(revised)
+    elif first is not None and not first['crc_error_blocks']:
+        final = dict(first, crc_redecode_iterations=iterations, redecoded_blocks=0)
+    else:
+        final = deliver(folder, snr, seed, config, execution_batch_size=batch,
+                        crc_redecode_iterations=iterations)
+    validate_link(final, sender, snr, seed, config)
+    prior = dict(final)
+    prior.update(prior.pop('first_pass', {}))
+    count = prior.pop('redecoded_blocks')
+    if (prior.pop('crc_redecode_iterations') != iterations or count != prior['crc_error_blocks']
+            or not 0 <= final['crc_error_blocks'] <= count):
+        raise ValueError(f'CRC 复核参数与首轮不一致，{revised}')
+    validate_link(prior, sender, snr, seed, config)
+    if first is not None:
+        keys = ('status', 'failure_reasons', 'bit_errors', 'coded_bit_errors', 'crc_error_blocks',
+                'error_blocks', 'received_sha256', 'received_header_sha256', 'received_bytes',
+                'scrambler', 'noise_variance')
+        if any(prior.get(k) != first.get(k) for k in keys):
+            raise ValueError(f'首次判决或信道观测与历史记录不一致，{original}')
+    else:
+        first = prior
+        _json(original, first)
+    if not revised.exists():
+        _json(revised, final)
+    return first, final
+
+
+def trial_row(link, report, out, method, snr, i, config, metrics):
+    ok = link['status'] == 'success'
+    return dict(method=method, snr_db=snr, trial=i, seed=SEEDS[i], status=link['status'],
+                execution_batch_size=link.get('execution_batch_size', config.batch_size),
+                metrics=metrics if ok else None, total_channel_uses=link['total_channel_uses'],
+                link_report=report.relative_to(out).as_posix(),
+                failure_reasons='|'.join(link['failure_reasons']),
+                **{k: link[k] for k in ('received_sha256', 'bit_errors', 'coded_bit_errors',
+                    'crc_error_blocks', 'ber', 'block_error_rate', 'elapsed_seconds',
+                    'peak_mib', 'codewords_per_second')})
+
+
+def run_method(args, groups, scene, name, method, links, paired=None):
     folder = args.out / 'results' / name / method
     folder.mkdir(parents=True, exist_ok=True)
     sender = payload_for(args, folder, method, scene, links)
+    if 'camera_names' in scene:
+        names = json.dumps(scene['camera_names'], separators=(',', ':'), ensure_ascii=False).encode()
+        sender = dict(sender, evaluation_key=dict(source_ply_sha256=scene['source_sha256'], camera_split='test',
+                      test_views=len(scene['camera_names']), camera_names_sha256=hashlib.sha256(names).hexdigest(),
+                      resolution=2))
     items = []
     groups[name, method] = (sender, items)
+    if paired is not None:
+        revised_out, revised_groups, iterations = paired
+        revised_items = []
+        revised_groups[name, method] = (sender, revised_items)
     metrics = None
     for snr, (mode, config) in links.items():
         batch = getattr(args, 'ldpc_batches', {}).get(config.bits_per_symbol)
         for i, seed in enumerate(SEEDS):
             report = folder / 'links' / f'snr_{snr}' / f'trial_{i}.json'
             fresh = not report.exists()
-            if fresh:
+            if paired is not None:
+                revised = revised_out / report.relative_to(args.out)
+                pending = not revised.exists()
+                link, final = paired_delivery(folder, report, revised, sender, snr, seed, config,
+                                              batch, iterations)
+            elif fresh:
                 link = deliver(folder, snr, seed, config, execution_batch_size=batch)
                 validate_link(link, sender, snr, seed, config)
                 _json(report, link)
             else:
                 link = _read(report)
                 validate_link(link, sender, snr, seed, config)
-            ok = link['status'] == 'success'
+            ok = (final if paired is not None else link)['status'] == 'success'
             if ok and metrics is None:
                 metrics = quality_for(args, folder, scene, sender)
                 print(name, method, 'photo_psnr', metrics['photo_psnr'], 'source_psnr', metrics['source_psnr'])
-            items.append(dict(method=method, snr_db=snr, trial=i, seed=seed, status=link['status'],
-                              execution_batch_size=link.get('execution_batch_size', config.batch_size),
-                              metrics=metrics if ok else None, total_channel_uses=link['total_channel_uses'],
-                              link_report=report.relative_to(args.out).as_posix(),
-                              failure_reasons='|'.join(link['failure_reasons']),
-                              **{k: link[k] for k in ('received_sha256', 'bit_errors', 'coded_bit_errors',
-                                  'crc_error_blocks', 'ber', 'block_error_rate', 'elapsed_seconds',
-                                  'peak_mib', 'codewords_per_second')}))
+            items.append(trial_row(link, report, args.out, method, snr, i, config, metrics))
+            if paired is not None:
+                row = trial_row(final, revised, revised_out, method, snr, i, config, metrics)
+                row.update(first_status=link['status'], redecoded_blocks=final['redecoded_blocks'],
+                           crc_redecode_iterations=iterations)
+                revised_items.append(row)
+                if pending and (fresh or final['redecoded_blocks']):
+                    print('CRC', name, method, snr, i, link['status'], '->', final['status'],
+                          'blocks', final['redecoded_blocks'], 'remaining', final['crc_error_blocks'],
+                          'seconds', round(final['elapsed_seconds'], 2), flush=True)
+                    export(revised_out, revised_groups, links)
             if fresh:
                 print(name, method, snr, mode, i, link['status'], link['total_channel_uses'],
                       round(link['elapsed_seconds'], 2), flush=True)
                 export(args.out, groups, links)
     (folder / 'received.zip').unlink(missing_ok=True)
-    export(args.out, groups, links)
+    if paired is not None:
+        export(revised_out, revised_groups, links)
+    else:
+        export(args.out, groups, links)
     (folder / 'error.json').unlink(missing_ok=True)
 
 
@@ -308,6 +391,18 @@ def run(args):
         raise ValueError('批次参数或输入已变，请核对输出目录')
     _json(path, plan)
     groups = {}
+    paired = None
+    iterations = getattr(args, 'crc_redecode_iterations', None)
+    if iterations is not None:
+        if iterations <= max(cfg.decoder_iterations for _, cfg in links.values()):
+            raise ValueError('CRC 复核译码轮数必须大于首次译码轮数')
+        revised = args.out / f'receiver_crc{iterations}'
+        policy = dict(plan, crc_redecode_iterations=iterations, parent_plan_sha256=sha256_file(path),
+                      receiver='CRC failed words only, same LLR, fresh decoding from iteration 1')
+        if (revised / 'plan.json').exists() and _read(revised / 'plan.json') != policy:
+            raise ValueError('接收复核计划变化')
+        _json(revised / 'plan.json', policy)
+        paired = (revised, {}, iterations)
     pending = [(name, method) for name in SCENES for method in METHODS]
     # 先核对已经产生的结果，再续跑尚未完成的档位。
     pending.sort(key=lambda pair: -len(list(
@@ -319,7 +414,7 @@ def run(args):
             print(time.strftime('%F %T'), name, method, flush=True)
             try:
                 scene = prepare_scene(folder.parent, plan['scenes'][name])
-                run_method(args, groups, scene, name, method, links)
+                run_method(args, groups, scene, name, method, links, paired)
             except Exception:
                 traceback.print_exc()
                 _json(folder / 'error.json', dict(attempt=attempt + 1, error=traceback.format_exc()))
@@ -331,6 +426,11 @@ def run(args):
     if pending or status['trials'] != status['planned_trials']:
         raise RuntimeError(f'待复核的场景和方法，{pending}')
     _json(args.out / 'complete.json', status)
+    if paired is not None:
+        checked = export(revised, paired[1], links)
+        if checked['trials'] != status['trials']:
+            raise RuntimeError('复核组试次数与原组不一致')
+        _json(revised / 'complete.json', checked)
 
 
 def main():
@@ -342,6 +442,8 @@ def main():
     parser.add_argument('--ldpc-batches', nargs=3, type=int, metavar=('QPSK', '16QAM', '64QAM'),
                         help='设备实测的三个 LDPC 执行批量，保留标定配置和 AWGN 分组')
     parser.add_argument('--mcs-policy', type=Path, help='七个信噪比的实测配置。缺省保留旧五档固定链路')
+    parser.add_argument('--crc-redecode-iterations', type=int,
+                        help='仅对 CRC 错块使用相同软信息重新译码，保留首轮和复核两份记录')
     args = parser.parse_args()
     if args.ldpc_batches and any(n < 1 or n % NOISE_BATCH for n in args.ldpc_batches):
         parser.error(f'LDPC 执行批量须为 {NOISE_BATCH} 的正整数倍')

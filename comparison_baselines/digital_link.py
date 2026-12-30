@@ -14,6 +14,7 @@ import argparse
 from dataclasses import asdict, dataclass
 import hashlib
 import importlib.metadata
+import io
 import json
 import math
 from pathlib import Path
@@ -189,21 +190,53 @@ def _ldpc_pair(config, device):
         windows = base(bits, rv=[0, 1]).flatten(1)
         return windows.index_select(1, interleaved)
 
-    def decode_llrs(llrs):
+    def decode_llrs(llrs, *, num_iter=None):
         # 撤销交织。同一比特的不同观测在软判决域相加，未传位置填 0。
         flat = llrs.reshape(len(llrs), -1, q).transpose(1, 2).reshape(len(llrs), n)
         buf = torch.nn.functional.pad(flat, (0, (-n) % size)).reshape(len(llrs), -1, size).sum(1)
         windows = llrs.new_zeros((len(llrs), 2, length))
         windows[:, 0] = buf[:, :length]
         windows[:, 1, length-start:size-start] = buf[:, length:]
-        return inverse(windows, rv=[0, 1])
+        return inverse(windows, rv=[0, 1], num_iter=num_iter)
 
     return encode, decode_llrs
 
 
+def _bad_crc(packet):
+    return zlib.crc32(packet[:-_CRC.size]) != _CRC.unpack(packet[-_CRC.size:])[0]
+
+
+def _decode_crc(decoded, llrs, decoder, iterations, initial_header=None):
+    """只根据接收端 CRC 选择行。保留原始软信息，重新译码时不调用信道。"""
+    import numpy as np
+    import torch
+
+    def packets(x):
+        return np.packbits(x.to(torch.uint8).cpu().numpy(), axis=-1)
+
+    rows = packets(decoded)
+    if initial_header is not None and len(initial_header) < _HEADER.size:
+        missing = _HEADER.size - len(initial_header)
+        initial_header.extend(rows[:missing, :-_CRC.size].tobytes()[:missing])
+    failed = [i for i, row in enumerate(rows) if _bad_crc(row)]
+    if not failed or iterations is None:
+        return rows, failed, failed
+    repair = decoder(llrs[failed], num_iter=iterations)
+    candidates = packets(repair)
+    remaining = []
+    for j, i in enumerate(failed):
+        if _bad_crc(candidates[j]):
+            remaining.append(i)
+        else:
+            rows[i] = candidates[j]
+            decoded[i] = repair[j]
+    return rows, failed, remaining
+
+
 def transmit_file(source, destination, *, config: LinkConfig, snr_db: float, seed: int,
                   noiseless: bool = False, progress: Callable[[dict], None] | None = None,
-                  noise_batch_size: int | None = None, execution_batch_size: int | None = None) -> dict:
+                  noise_batch_size: int | None = None, execution_batch_size: int | None = None,
+                  crc_redecode_iterations: int | None = None) -> dict:
     """传输一个文件；有效试验返回 success/failed，依赖或程序错误抛出异常。
 
     ``progress`` 接收含 completed_codewords、total_codewords 和 crc_error_blocks 的字典。
@@ -218,6 +251,10 @@ def transmit_file(source, destination, *, config: LinkConfig, snr_db: float, see
         raise FileNotFoundError(source)
     if not isinstance(config, LinkConfig):
         raise TypeError("config 必须是 LinkConfig")
+    if crc_redecode_iterations is not None and (
+        type(crc_redecode_iterations) is not int or crc_redecode_iterations <= config.decoder_iterations
+    ):
+        raise ValueError("CRC 复核译码轮数必须大于首次译码轮数")
     batch = config.batch_size if execution_batch_size is None else execution_batch_size
     if type(batch) is not int or batch < 1:
         raise ValueError("execution_batch_size 必须为正整数")
@@ -263,6 +300,8 @@ def transmit_file(source, destination, *, config: LinkConfig, snr_db: float, see
     payload_bytes = config.k // 8 - _CRC.size
     destination.parent.mkdir(parents=True, exist_ok=True)
     bit_errors = error_blocks = crc_errors = completed = coded_bit_errors = 0
+    initial_bits = initial_errors = initial_crc = 0
+    initial_header = bytearray() if crc_redecode_iterations is not None else None
     transmitted_energy = 0.0
     try:
         with source.open("rb") as input_file, tempfile.TemporaryFile(mode="w+b", dir=destination.parent) as wire:
@@ -305,15 +344,22 @@ def transmit_file(source, destination, *, config: LinkConfig, snr_db: float, see
                     llrs = llrs * (1 - 2 * mask.to(dtype=llrs.dtype))
                     decoded = decoder(llrs)
                     differences = decoded != bits
-                    bit_errors += int(differences.sum().item())
-                    error_blocks += int(differences.any(dim=-1).sum().item())
+                    recovered, failed, remaining = _decode_crc(
+                        decoded, llrs, decoder, crc_redecode_iterations, initial_header)
+                    initial_crc += len(failed)
+                    wrong = int(differences.sum().item())
+                    blocks = int(differences.any(dim=-1).sum().item())
+                    initial_bits += wrong
+                    initial_errors += blocks
+                    if len(failed) != len(remaining):
+                        differences = decoded != bits
+                        wrong = int(differences.sum().item())
+                        blocks = int(differences.any(dim=-1).sum().item())
+                    bit_errors += wrong
+                    error_blocks += blocks
                     coded_bit_errors += int(((llrs > 0) != coded.bool()).sum().item())
-                    recovered = np.packbits(decoded.to(dtype=torch.uint8).cpu().numpy(), axis=-1)
-                    for packet in recovered:
-                        packet = packet.tobytes()
-                        payload, received_crc = packet[:-_CRC.size], packet[-_CRC.size:]
-                        crc_errors += int(zlib.crc32(payload) != _CRC.unpack(received_crc)[0])
-                        wire.write(payload)
+                    crc_errors += len(remaining)
+                    wire.write(recovered[:, :payload_bytes].tobytes())
                     completed += count
                     if progress is not None:
                         progress({"completed_codewords": completed, "total_codewords": codewords,
@@ -325,7 +371,7 @@ def transmit_file(source, destination, *, config: LinkConfig, snr_db: float, see
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     torch_release = tuple(int(part) for part in torch.__version__.split("+")[0].split(".")[:3])
-    return {
+    result = {
         "status": "failed" if received_info["failure_reasons"] else "success",
         "source": str(source), "destination": str(destination),
         "source_bytes": size, "source_sha256": source_hash, **received_info,
@@ -345,6 +391,17 @@ def transmit_file(source, destination, *, config: LinkConfig, snr_db: float, see
                      "sionna": version, "numpy": np.__version__},
         "sionna_torch_requirement": ">=2.9.1", "torch_meets_requirement": torch_release >= (2, 9, 1),
     }
+    if crc_redecode_iterations is not None:
+        result['crc_redecode_iterations'] = crc_redecode_iterations
+        result['redecoded_blocks'] = initial_crc
+        if initial_crc:
+            # 旧接收端在 CRC 失败时仅解析帧头。两个接收端各自记录判决，整帧只发一次。
+            first = _receive_file(io.BytesIO(initial_header), destination, payload_bytes=payload_bytes,
+                                  codewords=completed, crc_error_blocks=initial_crc)
+            result['first_pass'] = dict(first, status='failed', bit_errors=initial_bits,
+                                        error_blocks=initial_errors, crc_error_blocks=initial_crc,
+                                        ber=initial_bits/(completed*config.k), block_error_rate=initial_errors/completed)
+    return result
 
 
 def main(argv=None) -> int:
