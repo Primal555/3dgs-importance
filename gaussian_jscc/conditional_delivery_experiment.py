@@ -86,12 +86,13 @@ def verify_noise(device):
     return {str(k): v for k, v in expected.items()}
 
 
-def upgrade(model):
+def upgrade(model, *, separate_geometry_tiers=False):
     """载入整个 G2 模型。仅新增条件化部分和覆盖分支从恒等映射开始。"""
     if model.layer_config.conditional_decoder:
         raise ValueError('需要原始 G2 权重')
     with preserved_rng(model.attr_mean.device):
-        upgraded = PairedCodec(model.semantic, replace(model.layer_config, conditional_decoder=True))
+        upgraded = PairedCodec(model.semantic, replace(model.layer_config, conditional_decoder=True,
+                                                       separate_geometry_tiers=separate_geometry_tiers))
     result = upgraded.load_state_dict(model.state_dict(), strict=False)
     if result.unexpected_keys or not result.missing_keys or any(
             not k.startswith('delivery_decoder.') for k in result.missing_keys):
@@ -118,6 +119,19 @@ def clip_separately(model, limit):
                  if group else 0. for group in groups)
 
 
+@torch.no_grad()
+def geometry_diagnostics(model):
+    """记录更新后两档可训练几何参数的分离程度，便于配合分档画质定位变化。"""
+    branch = model.delivery_decoder.branches['geometry']
+    if branch.levels != 3:
+        return {}
+    distances = torch.stack([(a-b).norm() for a, b in (
+        (branch.condition[1], branch.condition[2]),
+        (branch.readout[1].weight, branch.readout[2].weight),
+        (branch.readout[1].bias, branch.readout[2].bias))])
+    return dict(geometry_q2_q3_l2=dict(zip(('condition', 'weight', 'bias'), distances.tolist())))
+
+
 def training_step(rt, scene, cache, cameras, visit, step, sizes):
     seed_all(rt.settings.seed + 1000003*step)
     return step_gradients(rt.model, rt.teacher, scene, cache, cameras, rt.settings,
@@ -136,6 +150,7 @@ def profile(rt):
     sample.raw = scene.raw[:sum(int((ids >= 0).sum()) for ids in sample.group_ids)]
     data = cache['resident_batches'][:n]
     profile = dict(base=rt.hash, version=VERSION, gpu=torch.cuda.get_device_name(), views=len(views),
+                   separate_geometry_tiers=model.layer_config.separate_geometry_tiers,
                    train_batches=n, eval_batches=96, sizes={}, timings={})
     sizes = profile['sizes']
     rt.teacher.set_scene_geometry(scene.geometry)
@@ -237,7 +252,7 @@ def validate(rt, step, sizes):
 def train(rt, cfg):
     hashes = verify_noise(rt.device)
     print('A4000 training and validation noise verified', flush=True)
-    rt.model = upgrade(rt.model)
+    rt.model = upgrade(rt.model, separate_geometry_tiers=cfg.separate_geometry_tiers)
     for name in SCENES[:3]:
         rt.load(name)
     plan, visits, ids = plan_for(rt, cfg.reference_rotation)
@@ -248,8 +263,9 @@ def train(rt, cfg):
     json_write(planpath, plan)
     path = rt.out/'profile.json'
     measured = read(path) if path.exists() else {}
-    if (measured.get('base'), measured.get('gpu'), measured.get('version')) == (
-            rt.hash, torch.cuda.get_device_name(), VERSION):
+    if (measured.get('base'), measured.get('gpu'), measured.get('version'),
+            measured.get('separate_geometry_tiers', False)) == (
+            rt.hash, torch.cuda.get_device_name(), VERSION, cfg.separate_geometry_tiers):
         sizes = measured['sizes']
         if (rt.out/'runtime_sizes.json').exists():
             sizes = read(rt.out/'runtime_sizes.json')['sizes']
@@ -295,6 +311,7 @@ def train(rt, cfg):
             lambda: training_step(rt, scene, cache, cameras, v, step, sizes))
         norm, coverage = clip_separately(model, rt.limit)
         opt.step()
+        stats.update(geometry_diagnostics(model))
         torch.cuda.synchronize()
         seconds = time.perf_counter()-t0
         append_json(log, dict(step=step, visit=asdict(v), scene=name, views=[str(c.image_name) for c in cameras],
@@ -318,6 +335,8 @@ def main():
         parser.add_argument('--'+arg, type=Path, required=True)
     parser.add_argument('--reference-rotation', required=True)
     parser.add_argument('--profile-only', action='store_true')
+    parser.add_argument('--separate-geometry-tiers', action='store_true',
+                        help='q2 与 q3 独立更新几何条件向量和残差输出头，保留共享的特征调制')
     cfg = parser.parse_args()
     cfg.out.mkdir(exist_ok=True, parents=True)
     torch.set_num_threads(4)

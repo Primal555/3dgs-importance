@@ -67,9 +67,13 @@ class LayerConfig:
     q1_render_sensitivity: bool = False
     q1_layout: str = 'plain'
     conditional_decoder: bool = False
+    separate_geometry_tiers: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
+        if type(self.separate_geometry_tiers) is not bool or (self.separate_geometry_tiers
+                                                              and not self.conditional_decoder):
+            raise ValueError('分档几何适配需要启用条件语义解码器')
         if type(self.conditional_decoder) is not bool or (self.conditional_decoder and (
                 self.rates != THREE_RATES or self.spatial_variant != 'split' or not self.attribute_context)):
             raise ValueError('条件语义解码使用含属性邻域的三档双分支信道')
@@ -151,6 +155,8 @@ class LayerConfig:
         config = asdict(self)
         if not self.conditional_decoder:
             del config['conditional_decoder']
+        if not self.separate_geometry_tiers:
+            del config['separate_geometry_tiers']
         # Preserve the identity of packets and checkpoints created before this option.
         if not self.neighbor_mixed_only:
             del config['neighbor_mixed_only']
@@ -385,7 +391,7 @@ class LayeredAttributeCodec(nn.Module):
         if c.conditional_decoder:
             from .conditional_attribute_decoder import ConditionalDecoder
             with torch.random.fork_rng(devices=[]):
-                self.delivery_decoder = ConditionalDecoder(self.semantic)
+                self.delivery_decoder = ConditionalDecoder(self.semantic, separate_geometry_tiers=c.separate_geometry_tiers)
         self.active_stage = None
         self.train_semantic = False
 

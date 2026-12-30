@@ -1,4 +1,5 @@
 """接收端逐点条件化语义解码。直解权重、传输适配和覆盖补偿分别管理。"""
+from copy import deepcopy
 import math
 
 import torch
@@ -95,7 +96,7 @@ class CoverageDecoder(nn.Module):
 
 
 class ConditionalDecoder(nn.Module):
-    def __init__(self, semantic):
+    def __init__(self, semantic, *, separate_geometry_tiers=False):
         super().__init__()
         decoder = semantic.semantic_decoder
         self.branches = nn.ModuleDict({
@@ -103,6 +104,12 @@ class ConditionalDecoder(nn.Module):
             for name, branch in decoder.branches.items()})
         self.geometry = slice(*decoder.slices['geometry'])
         self.coverage = CoverageDecoder(decoder.branches['geometry'].input.in_features)
+        if separate_geometry_tiers:
+            # 全部原始参数初始化后才复制，保持两组的起点和随机序列逐项一致。
+            geometry = self.branches['geometry']
+            geometry.condition.append(deepcopy(geometry.condition[1]))
+            geometry.readout.append(deepcopy(geometry.readout[1]))
+            geometry.levels = 3
 
     def select(self, layout):
         self.branches.requires_grad_(True)

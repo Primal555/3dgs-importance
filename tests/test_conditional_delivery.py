@@ -10,7 +10,7 @@ import torch
 from gaussian_jscc import progressive_attribute_experiment as entry
 from gaussian_jscc.attribute_context_layout import masked_batch, scene_layout
 from gaussian_jscc.conditional_delivery_experiment import (
-    VERSION, PairedCodec, checkpoint, clip_separately, make_optimizer, upgrade, verify_noise,
+    VERSION, PairedCodec, checkpoint, clip_separately, geometry_diagnostics, make_optimizer, upgrade, verify_noise,
 )
 from gaussian_jscc.conditional_render import retained_source
 from gaussian_jscc.data import to_raw
@@ -55,6 +55,54 @@ def delivery(content):
     assert torch.equal(torch.get_rng_state(), start)
     model.set_scene_geometry(geom)
     return old, model, geom, f, q
+
+
+def test_geometry_split_is_paired_and_serializable(delivery):
+    old, shared, geom, f, q = delivery
+    before = torch.get_rng_state()
+    split = upgrade(old, separate_geometry_tiers=True)
+    split.set_scene_geometry(geom)
+    assert torch.equal(before, torch.get_rng_state())
+    assert 'separate_geometry_tiers' not in shared.layer_config.to_dict()
+    assert LayerConfig(**split.layer_config.to_dict()) == split.layer_config
+    with pytest.raises(ValueError):
+        replace(old.layer_config, separate_geometry_tiers=True)
+    state = split.state_dict()
+    for k, value in shared.state_dict().items():
+        assert torch.equal(value, state[k]), k
+    assert all(v == 0 for v in geometry_diagnostics(split)['geometry_q2_q3_l2'].values())
+    for labels in [torch.full_like(q, 2), torch.full_like(q, 3), q]:
+        for finite in [True, False]:
+            a, b = forward(shared, f, labels, finite), forward(split, f, labels, finite)
+            assert torch.equal(a[0], b[0])
+            assert torch.equal(a[2]['received'], b[2]['received'])
+
+
+def test_geometry_split_independent_adam_state(delivery):
+    old, _, _, _, _ = delivery
+    model = upgrade(old, separate_geometry_tiers=True)
+    opt = make_optimizer(model, 1.e-4)
+    decoder = model.delivery_decoder
+    geo = decoder.branches['geometry']
+    for a, b in ((geo.condition[1], geo.condition[2]),
+                 (geo.readout[1].weight, geo.readout[2].weight),
+                 (geo.readout[1].bias, geo.readout[2].bias)):
+        assert torch.equal(a, b) and a.data_ptr() != b.data_ptr()
+    for tier in ('mixed', 2, 3, 1):
+        opt.zero_grad(set_to_none=True)
+        decoder.select(tier)
+        snapshots = [x.detach().clone() for x in geo.condition]
+        for i in range(3):
+            for param in (geo.condition[i], *geo.readout[i].parameters()):
+                assert param.requires_grad == (tier in ('mixed', i+1))
+                if param.requires_grad:
+                    param.grad = torch.ones_like(param)*(1 if i == 1 else -1)
+        opt.step()
+        for j, p in enumerate(geo.condition):
+            assert torch.equal(snapshots[j], p) == (tier not in ('mixed',j+1))
+    for i in range(3):
+        assert opt.state[geo.readout[i].weight]['step'].item() == 2
+    assert min(geometry_diagnostics(model)['geometry_q2_q3_l2'].values()) > 0
 
 
 @pytest.mark.parametrize('finite', [True, False])
