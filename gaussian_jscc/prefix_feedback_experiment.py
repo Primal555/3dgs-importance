@@ -202,15 +202,55 @@ def save(rt, plan, step, opt, lane):
         publish(target/f'step_{step:06d}.pt')
 
 
+def fork_refinement(rt, path, codec_id, visits, ids):
+    """从已验证的普通联合终点分支，保留原始场景、视角、随机数和全局步号。"""
+    from .conditional_delivery_experiment import PairedCodec, verify_noise
+    parent = torch.load(path, map_location='cpu', weights_only=True)
+    step = parent['step']
+    if step != 1800 or parent['lane'] != 'joint' or visits[step].lane != 'q1':
+        raise ValueError('精修需要第 1800 步的联合终点')
+    expected = prepare_plan(rt, 'control', visits, ids, parent['plan']['sizes'])
+    if json.loads(json.dumps(parent['plan'])) != json.loads(json.dumps(expected)):
+        raise ValueError('起点与普通联合组的底座、训练计划或轮换不匹配')
+    with preserved_rng(rt.device):
+        model = PairedCodec(rt.model.semantic, rt.model.layer_config)
+        model.load_state_dict(parent['state'], strict=True)
+        rt.model = model.to(rt.device).eval().requires_grad_(False)
+    if rt.model.identity() != codec_id:
+        raise ValueError('精修起点与联合组验证权重不匹配')
+    return dict(refine_from_step=step, refine_from_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                refine_codec_id=codec_id, reference_noise_sha256=verify_noise(rt.device),
+                feedback_start=step+1, refinement_updates=len(visits)-step)
+
+
 def train(rt, cfg):
-    role = cfg.role
-    model, args = rt.model, rt.settings
-    sizes = sizes_from(cfg.out, rt.hash)
+    role, args = cfg.role, rt.settings
     for name in SCENES[:3]:
         rt.load(name)
     visits = schedule()
     ids = list(windows(rt.scenes, visits, args))
+    origin, lineage = 0, {}
+    if getattr(cfg, 'refine_from', None):
+        if role != 'feedback' or not cfg.refine_codec_id:
+            raise ValueError('独立精修需要指定 feedback 和起点验证权重摘要')
+        lineage = fork_refinement(rt, cfg.refine_from, cfg.refine_codec_id, visits, ids)
+        origin = lineage['refine_from_step']
+        print('继承普通联合终点', lineage, flush=True)
+        path = rt.out/'profile.json'
+        report = read(path) if path.exists() else {}
+        if (report.get('refine_codec_id'), report.get('gpu')) == (cfg.refine_codec_id, torch.cuda.get_device_name()):
+            sizes = report['sizes']
+        else:
+            from .prefix_feedback_runtime import profile
+            with preserved_rng(rt.device):
+                sizes = profile(rt, role, refinement=True)
+            gc.collect()
+            torch.cuda.empty_cache()
+    else:
+        sizes = sizes_from(cfg.out, rt.hash)
+    model = rt.model
     plan = prepare_plan(rt, role, visits, ids, sizes)
+    plan.update(lineage)
     planpath = rt.out/'plan.json'
     if planpath.exists() and read(planpath) != json.loads(json.dumps(plan)):
         raise ValueError('续训计划不匹配')
@@ -222,7 +262,7 @@ def train(rt, cfg):
     latest = rt.out/'checkpoints/latest.pt'
     for folder in (log.parent,latest.parent):
         folder.mkdir(exist_ok=True)
-    start, lane = 0, None
+    start, lane = origin, None
     if latest.exists():
         p = torch.load(latest,map_location='cpu',weights_only=True)
         if p['plan'] != plan:
@@ -232,14 +272,14 @@ def train(rt, cfg):
         opt = optimizer(model,lane,args)
         opt.load_state_dict(p['optimizer'])
         del p
-    if log.exists():
-        lines = log.read_text().splitlines()[:start]
-        if len(lines)!=start:
-            raise ValueError('训练记录少于存档步数')
+    if log.exists() or start > origin:
+        lines = log.read_text().splitlines()[:start-origin]
+        if len(lines)!=start-origin or any(json.loads(row)['step']!=i for i,row in enumerate(lines, origin+1)):
+            raise ValueError('训练记录与存档步数不一致')
         tmp = log.with_suffix('.tmp')
         tmp.write_text(''.join(line+'\n' for line in lines))
         tmp.replace(log)
-    if start in CHECKS and not (rt.out/'evaluation'/f'{start:06d}.done').exists():
+    if start > origin and start in CHECKS and not (rt.out/'evaluation'/f'{start:06d}.done').exists():
         retry_smaller(rt,sizes,['eval1','eval2','eval3'],lambda: evaluate(rt,start,role,sizes,cfg.base))
     for step in range(start+1,len(visits)+1):
         v = visits[step-1]
@@ -249,7 +289,7 @@ def train(rt, cfg):
         if lane != v.lane:
             lane = v.lane
             opt = optimizer(model,lane,args)
-        if step==1 or step%5==0:
+        if step==origin+1 or step%5==0:
             rt.host.headroom('train',step,rt.scenes.values())
         seed = args.seed+1000003*step
         seed_all(seed)
@@ -276,7 +316,7 @@ def train(rt, cfg):
         print(step,lane,name,v.layout,'finite' if v.finite else 'awgn',f'main={loss:.7g}',
               'feedback',None if ratio is None else round(ratio,5),
               f'grad={float(norm):.5f} peak={peak:.0f} MiB {sec:.2f}s',flush=True)
-        if step in CHECKS or step%25==0 or step==1:
+        if step in CHECKS or step%25==0 or step==origin+1:
             save(rt,plan,step,opt,lane)
         if step in CHECKS:
             model.zero_grad(set_to_none=True)
@@ -290,6 +330,8 @@ def main():
     for flag in ('base','manifest','out'):
         parser.add_argument('--'+flag,type=Path,required=True)
     parser.add_argument('--role',choices=ROLES,required=True)
+    parser.add_argument('--refine-from', type=Path)
+    parser.add_argument('--refine-codec-id')
     cfg = parser.parse_args()
     folder = cfg.out/cfg.role
     folder.mkdir(parents=True,exist_ok=True)

@@ -12,7 +12,8 @@ from gaussian_jscc import progressive_attribute_experiment as entry
 from gaussian_jscc.context_alternation import select_parameters
 from gaussian_jscc.data import to_raw
 from gaussian_jscc.prefix_feedback import RATIO, Visit, extend, schedule, step_gradients
-from gaussian_jscc.prefix_feedback_experiment import (SCENES, evaluate_scene, optimizer, save, windows)
+from gaussian_jscc.prefix_feedback_experiment import (SCENES, evaluate_scene, fork_refinement,
+                                                      optimizer, prepare_plan, save, windows)
 from gaussian_jscc.progressive_attribute_channel import LayeredAttributeCodec
 from test_semantic_attribute_controls import Reference, cameras, synthetic_render
 from test_spatial_content import activate, content
@@ -152,3 +153,28 @@ def test_paired_validation_and_checkpoint(content, tmp_path):
     restored = torch.load(tmp_path/'checkpoints/latest.pt',weights_only=True)
     assert restored['step'] == 72
     opt.load_state_dict(restored['optimizer'])
+
+
+def test_fork_ordinary_joint_for_feedback(content, tmp_path):
+    model, _, f, _ = content
+    visits = schedule()
+    scene = SimpleNamespace(name='truck', cameras=cameras('fixture', split='train'))
+    rt = SimpleNamespace(device=f.device, model=model, scenes=dict.fromkeys(SCENES[:3], scene),
+        settings=SimpleNamespace(seed=42, views_per_step=2), hash='base', limit=1., cal={},
+        source=dict(total_updates=57366, channel={}, semantic_slot={}))
+    ids = list(windows(rt.scenes, visits, rt.settings))
+    plan = prepare_plan(rt, 'control', visits, ids, {'q1': 2})
+    path = tmp_path/'joint.pt'
+    identity = model.identity()
+    torch.save(dict(plan=plan, state=model.state_dict(), step=1800, lane='joint'), path)
+    with torch.no_grad():
+        next(model.encoders[0].parameters()).add_(1.)
+    rng = torch.get_rng_state()
+    with patch('gaussian_jscc.conditional_delivery_experiment.verify_noise', return_value={}):
+        lineage = fork_refinement(rt, path, identity, visits, ids)
+        assert rt.model.identity() == identity and torch.equal(torch.get_rng_state(), rng)
+        assert lineage['feedback_start'] == 1801 and lineage['refinement_updates'] == 1683
+        with pytest.raises(ValueError, match='权重'):
+            fork_refinement(rt, path, 'wrong', visits, ids)
+        with pytest.raises(ValueError, match='轮换'):
+            fork_refinement(rt, path, identity, visits, [[]]+ids[1:])

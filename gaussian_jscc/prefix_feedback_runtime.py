@@ -130,8 +130,8 @@ def measure(runtime, name, candidates, execute, reserve):
     return rows, min(valid, key=lambda x:x['seconds'])['groups']
 
 
-def profile(rt, role):
-    # 两张卡分别实测不同路径，再用同一份配置跑两组。无优化器更新。
+def profile(rt, role, *, refinement=False):
+    # 精修直接承接联合终点，在本卡上实测全部路径。无优化器更新。
     model, args = rt.model, rt.settings
     scene, cache = rt.load('truck')
     model.set_scene_geometry(scene.geometry)
@@ -146,10 +146,14 @@ def profile(rt, role):
                   views=len(views), train_batches=n, eval_batches=96, sizes={}, timings={})
     keys = ('q1','q2','q3','mixed','eval1') if role == 'control' else (
         'clean','h12','h13','h23','eval2','eval3')
+    if refinement:
+        keys = ('clean','q1','q2','q3','h12','h13','h23','eval1','eval2','eval3')
+        report.update(refine_codec_id=origin)
+        mask = scene_layout(sample, 3, 42)
     for key in keys:
         cap = 3 if key == 'mixed' else (1 if key == 'clean' else int(key[1] if key[0]=='h' else key[-1]))
         feedback = key[0]=='h'
-        v = Visit('joint', 'mixed' if key == 'mixed' else cap, False, cap,
+        v = Visit(f'q{cap}' if refinement else 'joint', 'mixed' if key == 'mixed' else cap, False, cap,
                   int(key[-1]) if feedback else 0, 0)
         select_parameters(model, v.lane, v.layout)
         if feedback:
@@ -157,6 +161,7 @@ def profile(rt, role):
         sample_data = data
         eval_only = key.startswith('eval')
         if eval_only:
+            model.active_stage = None
             layouts = layout_for(scene, cap, 42, layers=3)[:96]
             sample_data = [x[..., :59+model.cfg.latent_dim] for x in cache['resident_batches'][:96]]
         elif key == 'mixed':
@@ -170,6 +175,8 @@ def profile(rt, role):
                 model.spatial_eval_groups = size
                 return decode_cached(model, scene, sample_data, layouts, args.snr, 1042)[0]
             if key == 'clean':
+                if refinement:
+                    return torch.cat([x.flatten() for x in masked_inputs(rt.teacher, data, mask, size)])
                 loss, _ = clean_pass(model, sample, sample_data, views, size)
             elif feedback:
                 loss, _ = high_pass(model, sample, sample_data, layouts, views, size, args, v)
@@ -181,10 +188,10 @@ def profile(rt, role):
                 raise RuntimeError(f'{key} 未收到梯度')
             return torch.cat((loss.reshape(1),grad)).cpu()
 
-        options = [16,32,48,64,96] if eval_only else [2,4,6,8,12]
+        options = [16,32,48,64,96] if eval_only else [2,4,6,8,10,12]
         if key == 'clean':
             options = [4,8,12]
-        if key == keys[0]:
+        if key == keys[0] or (refinement and key in ('q1', 'h12', 'eval1')):
             with preserved_rng(rt.device):
                 run(options[0])
         rows, size = measure(rt, key, options, run, reserve=2048)
@@ -196,6 +203,7 @@ def profile(rt, role):
         raise RuntimeError('测速改变了模型')
     json_write(rt.out/'profile.json', report)
     print('profile complete', report['sizes'], flush=True)
+    return report['sizes']
 
 
 if __name__ == '__main__':
