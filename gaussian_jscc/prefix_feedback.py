@@ -16,7 +16,7 @@ from .render_objective import MultiViewRenderTask
 from .rendering import RenderReference
 from .semantic_attribute_codec import attribute_objective, render_geometry_batches
 from .semantic_attribute_metrics import directions_for
-from .training import full_scene_step
+from .training import PhaseTimer, full_scene_step
 
 
 RATIO = .5
@@ -131,18 +131,20 @@ def high_pass(model, scene, data, layouts, cameras, groups, settings, v):
     return scene_pass(model, scene, data, high, cameras, groups, forward, task)
 
 
-def primary_pass(model, scene, data, layouts, cameras, groups, settings, scales, v, step, cal, cache):
+def primary_pass(model, scene, data, layouts, cameras, groups, settings, scales, v, step, cal, cache,
+                 *, full_support=False):
     centers = torch.stack([c.camera_center for c in scene.cameras]).to(data[0].device)
     model.surface_weight = cal[str(v.cap)]['surface_weight']
     model.wire_weight = cal[str(v.cap)]['weight']
     conditioned = getattr(model, 'delivery_decoder', None) is not None
-    separate = conditioned and v.layout == 'mixed'
+    mixed = conditioned and v.layout == 'mixed'
+    separate = mixed and not full_support
 
     def forward(batch, q, context):
         chunks, surface = context
         f, y = batch[..., :59], batch[..., 59:59+model.cfg.latent_dim]
         result = model.forward_cached(f, y, q, settings.snr, noiseless=v.finite,
-                                      surface_batch=surface, render_chunks=chunks, separate_coverage=separate)
+                                      surface_batch=surface, render_chunks=chunks, separate_coverage=mixed)
         raw, aux, terms = batch_objective(model, scene, batch, q, cameras, scales, settings,
             response_centers=centers, response_seed=settings.seed+900001*step, reconstruction=result,
             noiseless=v.finite, render_chunks=chunks)
@@ -169,8 +171,8 @@ def primary_pass(model, scene, data, layouts, cameras, groups, settings, scales,
         task = paired_task(scene, layouts, cameras, settings, data[0].device)
     else:
         task = image_task(scene, cameras, settings, data[0].device)
-    # 混档每次重新拟合，仅在同一步重放时复用。
-    planes = {} if v.layout == 'mixed' else cache.setdefault(('g2', groups), {})
+    # 只有删点才改变几何邻域。保留所有点的混档可复用同分片的单档平面。
+    planes = {} if v.layout == 'mixed' and not full_support else cache.setdefault(('g2', groups), {})
     loss, stats = scene_pass(model, scene, data, layouts, cameras, groups, forward, task, planes=planes)
     stats.update({key: task.stats[key] for key in ('image_mse', 'image_ssim_loss')})
     if separate:
@@ -179,18 +181,83 @@ def primary_pass(model, scene, data, layouts, cameras, groups, settings, scales,
     return loss, stats
 
 
-def step_gradients(model, teacher, scene, cache, cameras, settings, scales, cal, v, step, sizes, feedback):
+def coverage_pass(model, teacher, scene, batches, layouts, cameras, groups, settings, finite):
+    """删点改变了语义编码和邻域。重新收包一次，反传只保留覆盖网络的计算图。"""
+    device = batches[0].device
+    timer = PhaseTimer(device, True)
+    if device.type == 'cuda':
+        torch.cuda.reset_peak_memory_stats(device)
+    model.requires_grad_(False)
+    model.delivery_decoder.coverage.requires_grad_(True)
+    data, tiers, chunks = group_render_batches([b[..., :59] for b in batches], layouts, groups)
+    rows = []
+    for features, q, parts in zip(data, tiers, chunks, strict=True):
+        q = q.to(device)
+        active = q > 0
+        with torch.no_grad():
+            y = teacher.encode(features, active)
+        _, _, details = model.forward_cached(features, y, q, settings.snr, noiseless=finite,
+                                             render_chunks=parts, separate_coverage=True)
+        rows.append(to_raw(details['coverage_prediction'][active], scene.geometry, model))
+        del details
+    raw = torch.cat(rows)
+    del rows, data
+    timer.mark('codec_forward_seconds')
+    task = image_task(scene, cameras, settings, device)
+    leaf = raw.detach().requires_grad_()
+    loss = task.backward_scene(leaf)
+    if not torch.isfinite(leaf.grad).all():
+        raise FloatingPointError('覆盖分支的整场渲染梯度异常')
+    timer.mark('coverage_render_seconds')
+    raw.backward(leaf.grad)
+    timer.mark('coverage_backward_seconds')
+    stats = dict(retained_gaussians=len(raw), codec_batches=len(chunks),
+                 image_mse=task.stats['image_mse'], **timer.values)
+    if device.type == 'cuda':
+        stats.update(peak_allocated_mib=torch.cuda.max_memory_allocated(device) / 2**20)
+    return loss, stats
+
+
+def spatial_mixed_gradients(model, teacher, scene, cache, cameras, settings, scales, cal, v, step, sizes):
+    """同次布局抽样、同一组噪声。全点混档更新邻域，原始稀疏收包更新覆盖。"""
+    batches = cache['resident_batches']
+    seed = settings.seed + 1009*step
+    full = scene_layout(scene, v.cap, seed, retain_all=True)
+    sparse = scene_layout(scene, v.cap, seed)
+    # 主链沿用单档训练的全点语义缓存。共享码字映射和语义读出不接受混档梯度。
+    model.requires_grad_(False)
+    model.attribute_context.requires_grad_(True)
+    with preserved_rng(batches[0].device):
+        loss, stats = primary_pass(model, scene, batches, full, cameras, sizes['mixed'], settings,
+                                   scales, v, step, cal, cache, full_support=True)
+    coverage, report = coverage_pass(model, teacher, scene, batches, sparse, cameras, sizes['coverage'],
+                                     settings, v.finite)
+    model.attribute_context.requires_grad_(True)
+    stats.update(transport_render=stats['render_loss'], coverage_render=float(coverage),
+                 coverage_stats=report, full_after_mse=report['image_mse'])
+    if 'peak_allocated_mib' in report:
+        stats['peak_allocated_mib'] = max(stats['peak_allocated_mib'], report['peak_allocated_mib'])
+    return float(loss + coverage), stats
+
+
+def step_gradients(model, teacher, scene, cache, cameras, settings, scales, cal, v, step, sizes, feedback,
+                   *, spatial_mixed=False):
     """两组共用相同训练输入和随机流。附加分支不消耗下一步的噪声。"""
     model.zero_grad(set_to_none=True)
     model.set_scene_geometry(scene.geometry)
     teacher.set_scene_geometry(scene.geometry)
     select_parameters(model, v.lane, v.layout)
     conditioned = getattr(model, 'delivery_decoder', None) is not None
+    if spatial_mixed and not conditioned:
+        raise ValueError('分离混档训练需要条件解码器')
     if conditioned:
         if v.lane != 'joint' or feedback:
             raise ValueError('条件解码器使用独立的联合训练轮换')
         model.semantic.eval().requires_grad_(False)
         model.delivery_decoder.select(v.layout)
+        if spatial_mixed and v.layout == 'mixed':
+            return spatial_mixed_gradients(model, teacher, scene, cache, cameras, settings, scales,
+                                           cal, v, step, sizes)
     all_data = cache['resident_batches']
     device = all_data[0].device
     layout_seed = settings.seed + 1009*step

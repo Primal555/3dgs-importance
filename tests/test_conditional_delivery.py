@@ -172,7 +172,8 @@ def test_joint_endpoint_requires_completed_test(delivery, tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize('finite', [True, False])
-def test_isolated_coverage_and_batching(delivery, finite):
+@pytest.mark.parametrize('spatial', [True, False])
+def test_isolated_coverage_and_batching(delivery, finite, spatial):
     _, model, geom, f, _ = delivery
     opt = make_optimizer(model, 1.e-4)
     teacher = deepcopy(model.semantic).requires_grad_(False).eval()
@@ -189,13 +190,18 @@ def test_isolated_coverage_and_batching(delivery, finite):
                            local_response_weight=.1, ssim_weight=1/3, surface_consistency=True)
     cal = {str(i): dict(surface_weight=.1, weight=.04*i) for i in range(1, 4)}
 
-    def run(groups, target, layout='mixed'):
+    def run(groups, target, layout='mixed', sparse_seed=None):
         torch.manual_seed(268)
         scene.reference = Reference(target)
         visit = Visit('joint', layout, finite, 3 if layout == 'mixed' else layout, 0, 0)
-        with patch('gaussian_jscc.rendering.render', side_effect=synthetic_render):
+        def layouts(scene, cap, seed, *, retain_all=False):
+            return scene_layout(scene, cap, seed if retain_all or sparse_seed is None else sparse_seed,
+                                retain_all=retain_all)
+        with patch('gaussian_jscc.rendering.render', side_effect=synthetic_render), \
+                patch('gaussian_jscc.prefix_feedback.scene_layout', side_effect=layouts):
             _, stats = step_gradients(model, teacher, scene, cache, cams, args, scales, cal, visit,
-                                      2, dict(mixed=groups, clean=groups, q1=groups), False)
+                                      2, dict(mixed=groups, clean=groups, coverage=groups, q1=groups), False,
+                                      spatial_mixed=spatial)
         main, coverage = clip_separately(model, .001)
         assert main > 0 and (coverage > 0) == (layout == 'mixed')
         grads = {k: p.grad.clone() for k, p in model.named_parameters() if p.grad is not None}
@@ -204,14 +210,22 @@ def test_isolated_coverage_and_batching(delivery, finite):
         return grads, stats
 
     a, first = run(1, raw)
+    state = torch.get_rng_state()
     b, _ = run(2, raw)
-    assert first['full_before_mse'] == pytest.approx(first['full_after_mse'])
+    assert torch.equal(state, torch.get_rng_state())
+    if spatial:
+        assert first['retained_gaussians'] == len(raw) > first['coverage_stats']['retained_gaussians']
+        assert all(k.startswith(('attribute_context.', 'delivery_decoder.coverage.')) for k in a)
+        for side in ('sender', 'receiver'):
+            assert any(f'.{side}.' in k and g.norm() > 0 for k, g in a.items())
+    else:
+        assert first['full_before_mse'] == pytest.approx(first['full_after_mse'])
     assert a.keys() == b.keys()
     for k in a:
         torch.testing.assert_close(a[k], b[k], atol=2.e-6, rtol=2.e-5)
     shifted = raw.clone()
     shifted[:, 11:14] += 2
-    c, second = run(1, shifted)
+    c, second = run(1, raw, sparse_seed=768) if spatial else run(1, shifted)
     assert first['transport_render'] == second['transport_render']
     assert first['coverage_render'] != second['coverage_render']
     changed = [k for k in a if not torch.equal(a[k], c[k])]
@@ -226,3 +240,9 @@ def test_isolated_coverage_and_batching(delivery, finite):
     assert torch.equal(snapshot, frozen)
     for k, value in teacher.state_dict().items():
         assert torch.equal(value, model.semantic.state_dict()[k])
+    if spatial:
+        # 单档刚更新过编码器，混档步也不能通过 Adam 的历史动量改写它。
+        before = state_digest(model.encoders.state_dict())
+        run(2, raw)
+        opt.step()
+        assert before == state_digest(model.encoders.state_dict())

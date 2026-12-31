@@ -17,7 +17,7 @@ from .conditional_attribute_decoder import VERSION
 from .context_alternation import select_parameters
 from .modular_experiment import json_write
 from .optimization import preserved_rng
-from .prefix_feedback import Visit, masked_inputs, schedule, step_gradients
+from .prefix_feedback import Visit, coverage_pass, masked_inputs, schedule, step_gradients
 from .prefix_feedback_experiment import (evaluate_scene, prepare_plan, read, retry_smaller, windows)
 from .prefix_feedback_runtime import Runtime, SCENES, measure
 from .progressive_attribute_channel import EIGHT_RATES, LayeredAttributeCodec, state_digest
@@ -135,7 +135,8 @@ def geometry_diagnostics(model):
 def training_step(rt, scene, cache, cameras, visit, step, sizes):
     seed_all(rt.settings.seed + 1000003*step)
     return step_gradients(rt.model, rt.teacher, scene, cache, cameras, rt.settings,
-                          rt.scales, rt.cal, visit, step, sizes, False)
+                          rt.scales, rt.cal, visit, step, sizes, False,
+                          spatial_mixed=getattr(rt, 'spatial_mixed', False))
 
 
 def profile(rt, *, training_only=False):
@@ -149,7 +150,9 @@ def profile(rt, *, training_only=False):
     sample.groups, sample.group_ids = scene.groups[:n], scene.group_ids[:n]
     sample.raw = scene.raw[:sum(int((ids >= 0).sum()) for ids in sample.group_ids)]
     data = cache['resident_batches'][:n]
+    spatial = getattr(rt, 'spatial_mixed', False)
     profile = dict(base=rt.hash, version=VERSION, gpu=torch.cuda.get_device_name(), views=len(views),
+                   spatial_mixed=spatial,
                    separate_geometry_tiers=model.layer_config.separate_geometry_tiers,
                    train_batches=n, eval_batches=96, sizes={}, timings={})
     sizes = profile['sizes']
@@ -157,12 +160,19 @@ def profile(rt, *, training_only=False):
     model.set_scene_geometry(scene.geometry)
     from .attribute_context_layout import scene_layout
     mixed = scene_layout(sample, 3, 42+1009*4)
-    keys = ('clean', 'q1', 'q2', 'q3', 'mixed')
+    if spatial:
+        # 覆盖分支只保留小网络的计算图，可以独立合并更多原始批次。
+        cover = copy(scene)
+        cover.groups, cover.group_ids = scene.groups[:96], scene.group_ids[:96]
+        cover_data = cache['resident_batches'][:96]
+        sparse = scene_layout(cover, 3, 42+1009*4)
+        profile['coverage_batches'] = len(cover_data)
+    keys = ('coverage' if spatial else 'clean', 'q1', 'q2', 'q3', 'mixed')
     if not training_only:
         keys += ('eval1', 'eval2', 'eval3')
     for key in keys:
         grading = key.startswith('eval')
-        level = 3 if key == 'mixed' else (1 if key == 'clean' else int(key[-1]))
+        level = 3 if key in ('mixed', 'coverage') else (1 if key == 'clean' else int(key[-1]))
         if grading:
             model.active_stage = None
             layouts = layout_for(scene, level, 42, layers=3)[:96]
@@ -171,6 +181,15 @@ def profile(rt, *, training_only=False):
             if key == 'clean':
                 frozen = masked_inputs(rt.teacher, data, mixed, groups)
                 return torch.cat([f.flatten() for f in frozen])
+            if key == 'coverage':
+                select_parameters(model, 'joint', 'mixed')
+                model.semantic.eval()
+                loss, _ = coverage_pass(model, rt.teacher, cover, cover_data, sparse, views,
+                                         groups, rt.settings, False)
+                grads = torch.cat([p.grad.flatten() for p in model.parameters() if p.grad is not None])
+                if not grads.norm() > 0:
+                    raise RuntimeError('未收到覆盖梯度')
+                return torch.cat((loss.reshape(1), grads)).cpu()
             if grading:
                 model.spatial_eval_groups = groups
                 return decode_cached(model, scene, inputs, layouts, rt.settings.snr, 1042)[0]
@@ -187,7 +206,9 @@ def profile(rt, *, training_only=False):
             candidates = [2, 3, *candidates]
         if key == 'clean':
             candidates = [4, 8, 12]
-        if key in ('q1', 'clean', 'eval1'):
+        if key == 'coverage':
+            candidates = [8, 16, 24, 32, 48, 64, 96]
+        if key in ('q1', 'clean', 'eval1', 'coverage'):
             with preserved_rng(rt.device):
                 execute(candidates[0])
         rows, size = measure(rt, key, candidates, execute, reserve=1800)
@@ -220,6 +241,11 @@ def plan_for(rt, reference_sha):
                 transport='retained source render, original G2 latent, attribute, local, wire and surface objectives',
                 coverage='mixed only, full source render, detached inputs, separate gradient clipping',
                 validation=original['validation'], noise=original['noise'])
+    if getattr(rt, 'spatial_mixed', False):
+        plan.update(spatial_mixed=True,
+                    transport='full support mixed, update attribute_context only, original G2 losses',
+                    coverage='original sparse layout, same draws and cameras, update detached coverage only',
+                    checks=sorted((*CHECKS, n-3)))
     return plan, visits[:n], indices[:n]
 
 
@@ -232,7 +258,7 @@ def checkpoint(rt, plan, step, optimizer):
     torch.save(dict(family=VERSION, state=rt.model.state_dict(), plan=plan, progress=progress,
                     optimizer=optimizer.state_dict()), tmp)
     tmp.replace(folder/'latest.pt')
-    if step in CHECKS:
+    if step in plan.get('checks', CHECKS):
         target = folder/f'step_{step:06d}.pt'
         if not target.exists():
             target.hardlink_to(folder/'latest.pt')
@@ -255,6 +281,7 @@ def validate(rt, step, sizes):
 
 
 def train(rt, cfg):
+    rt.spatial_mixed = cfg.spatial_mixed
     hashes = verify_noise(rt.device)
     print('A4000 training and validation noise verified', flush=True)
     rt.model = upgrade(rt.model, separate_geometry_tiers=cfg.separate_geometry_tiers)
@@ -269,8 +296,8 @@ def train(rt, cfg):
     path = rt.out/'profile.json'
     measured = read(path) if path.exists() else {}
     if (measured.get('base'), measured.get('gpu'), measured.get('version'),
-            measured.get('separate_geometry_tiers', False)) == (
-            rt.hash, torch.cuda.get_device_name(), VERSION, cfg.separate_geometry_tiers):
+            measured.get('separate_geometry_tiers', False), measured.get('spatial_mixed', False)) == (
+            rt.hash, torch.cuda.get_device_name(), VERSION, cfg.separate_geometry_tiers, rt.spatial_mixed):
         sizes = measured['sizes']
         if (rt.out/'runtime_sizes.json').exists():
             sizes = read(rt.out/'runtime_sizes.json')['sizes']
@@ -302,14 +329,14 @@ def train(rt, cfg):
         temp = log.with_suffix('.tmp')
         temp.write_text(''.join(line+'\n' for line in lines))
         temp.replace(log)
-    if start in CHECKS and not (rt.out/'evaluation'/f'{start:06d}.done').exists():
+    if start in plan['checks'] and not (rt.out/'evaluation'/f'{start:06d}.done').exists():
         validate(rt, start, sizes)
     for step in range(start+1, len(visits)+1):
         v = visits[step-1]
         name = SCENES[v.scene]
         scene, cache = rt.load(name)
         cameras = [scene.cameras[i] for i in ids[step-1]]
-        keys = ['mixed', 'clean'] if v.layout == 'mixed' else [f'q{v.cap}']
+        keys = ['mixed', 'coverage' if rt.spatial_mixed else 'clean'] if v.layout == 'mixed' else [f'q{v.cap}']
         rt.host.headroom('train', step, rt.scenes.values())
         t0, splits = time.perf_counter(), window_splits.get()
         loss, stats = retry_smaller(rt, sizes, keys,
@@ -327,9 +354,9 @@ def train(rt, cfg):
         print(step, name, v.layout, 'finite' if v.finite else 'awgn',
               f'loss={loss:.7g} grad={norm:.5g} coverage={coverage:.5g} '
               f'peak={stats["peak_allocated_mib"]:.0f} MiB {seconds:.2f}s', flush=True)
-        if step in CHECKS or step%25==0 or step==1:
+        if step in plan['checks'] or step%25==0 or step==1:
             checkpoint(rt, plan, step, opt)
-        if step in CHECKS:
+        if step in plan['checks']:
             validate(rt, step, sizes)
     json_write(rt.out/'complete.json', dict(step=len(visits), version=VERSION, codec_id=model.identity()))
 
@@ -340,6 +367,8 @@ def main():
         parser.add_argument('--'+arg, type=Path, required=True)
     parser.add_argument('--reference-rotation', required=True)
     parser.add_argument('--profile-only', action='store_true')
+    parser.add_argument('--spatial-mixed', action='store_true',
+                        help='全点混档训练收发邻域，同步用原删点布局独立训练覆盖补偿')
     parser.add_argument('--separate-geometry-tiers', action='store_true',
                         help='q2 与 q3 独立更新几何条件向量和残差输出头，保留共享的特征调制')
     cfg = parser.parse_args()
