@@ -115,6 +115,8 @@ def parser():
                    help='空间交互模型验证和测试的合批数，分帧仍按原始批次')
     p.add_argument('--surface-consistency', action='store_true',
                    help='只在训练时监督源高斯的切向覆盖和局部法向厚度')
+    p.add_argument('--channel-prefix-feedback', action='store_true',
+                   help='将三档渲染周期一分为二，在三档建好后引入高档反馈，混档只更新当前层属性邻域')
     p.add_argument('--wire-recalibrate-from', metavar='Q1_CHECKPOINT',
                    help='继承内部空间交互组 q1，q2、q3 分别在首次预训练验证步重新校准一次码字监督')
     p.add_argument('--low-modulation-from', metavar='Q1_CHECKPOINT',
@@ -187,6 +189,9 @@ def schedule(args, layers):
             rows.append(row)
     if args.neighbor_steps:
         rows.append(dict(stage=layers+1, phase='neighbor', steps=args.neighbor_steps, lr=args.neighbor_lr))
+    if getattr(args, 'channel_prefix_feedback', False):
+        from .channel_prefix_training import split_schedule
+        return split_schedule(rows, args)
     return rows
 
 
@@ -368,7 +373,7 @@ def prepare(args):
                                'q1_render_groups', 'spatial_render_groups', 'spatial_eval_groups',
                                'dynamic_direction_from', 'sensitive_subspace', 'direction_head_only',
                                'joint_direction', 'profile_joint', 'joint_profile', 'stop_after_tier',
-                               'pause_after_q1_bootstrap')},
+                               'pause_after_q1_bootstrap', 'channel_prefix_feedback')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -588,6 +593,9 @@ def prepare(args):
         plan['prefix_training'] = 'freeze the semantic model; average the three prefix gradients before each channel update'
         plan['supervision_per_tier'] = dict(bootstrap=args.bootstrap_steps, render=args.render_steps)
         plan['trainable_prefixes'] = list(cfg.rates[1:])
+    if args.channel_prefix_feedback:
+        from .channel_prefix_training import describe
+        describe(plan)
     if args.dry_run and not args.semantic_checkpoint:
         if not three:
             from .semantic_attribute_codec import SPLIT128_LAYOUTS
@@ -878,7 +886,7 @@ def train_update(model, scene, cache, phase, visit, cameras, scales, args, index
         if mixed:
             generator = torch.Generator().manual_seed(args.seed + 1009*visit + 100003*layer + index)
             q = sample_layout(data, active, layer, scene.geometry.span, generator)
-            if online:
+            if online or getattr(args, 'channel_prefix_feedback', False):
                 data = data.to(device)
             data = masked_batch(model, data, q, local_response=bool(args.local_response_weight))
             probe['tier_counts'] = torch.bincount(q[active], minlength=4).tolist()
@@ -1443,6 +1451,10 @@ def run(args, max_updates, semantic, source, plan):
              ['self-test', '--device', args.digital_device, '--snr-db', 30], out/'digital_preflight.log')
     host.record('ready')
     host.check_gpu(progress['step'])
+    staged = None
+    if args.channel_prefix_feedback:
+        from .channel_prefix_training import ChannelRuntime, restore_render_adam, rotation, upper_tiers
+        staged = ChannelRuntime(model, train_scenes, caches, scales, args, out, train_update)
     if args.joint_direction and device.type == 'cuda':
         from .joint_direction_profile import prepare_runtime
         if args.profile_joint:
@@ -1456,7 +1468,7 @@ def run(args, max_updates, semantic, source, plan):
         tier_phases[pi] = []
         for tier in tiers:
             # Match the frozen run's camera cycle seed for each tier/objective pair.
-            cycle_phase = 2*(tier-1)+pi if joint else (2*layers if args.three_tier_joint else pi)
+            cycle_phase = 2*(tier-1)+pi if joint else (2*layers if args.three_tier_joint else phase.get('cycle', pi))
             tier_phases[pi].append((cycle_phase, dict(phase, stage=tier)))
             for scene in train_scenes:
                 key = f'{cycle_phase}/{scene.name}'
@@ -1519,6 +1531,9 @@ def run(args, max_updates, semantic, source, plan):
         clean_steps = phase.get('finite_noiseless_steps', 0)
         visits = (context_visits(phase['uniform_awgn_steps']//len(train_scenes),
                                  phase['uniform_finite_steps']//len(train_scenes)) if args.attribute_context else None)
+        if staged:
+            visits = rotation(phase, args)
+            upper = upper_tiers(phase, visits)
         feedback_visits = set()
         direction_steps = set()
         if args.sensitive_subspace:
@@ -1544,6 +1559,8 @@ def run(args, max_updates, semantic, source, plan):
             feedback_visits = selected_visits(visits)
         if saved and saved['optimizer'] is not None and pi == progress['phase_index']:
             optimizer.load_state_dict(saved['optimizer'])
+        elif staged and phase.get('render_pass') == 2:
+            restore_render_adam(out, phase, plan, optimizer)
         saved = None
         if progress['frozen'] is None:
             progress['frozen'] = frozen_digest(model)
@@ -1568,6 +1585,8 @@ def run(args, max_updates, semantic, source, plan):
                 if cal[str(tier)].get('after_bootstrap_step') != (refresh_at if refreshed else None):
                     raise ValueError('存档的码字校准时机与训练进度不符')
                 json_write(out/'wire_calibration.json', cal)
+        if staged:
+            staged.prepare(phase, cal)
         shape_weight = None
         if args.q1_shape_supervision:
             calibration = progress.setdefault('shape_calibration', {})
@@ -1584,7 +1603,8 @@ def run(args, max_updates, semantic, source, plan):
             if not step:
                 return
             current = [task['stage'] for _, task in tasks]
-            if phase['phase'] != 'bootstrap' and step % args.validate_every == 0 and step != phase['steps']:
+            render_step = step + phase.get('visit_offset', 0)*len(train_scenes)
+            if phase['phase'] != 'bootstrap' and render_step % args.validate_every == 0 and step != phase['steps']:
                 validation(f'monitor_{progress["step"]:06d}',
                            ['mixed'] if phase['phase'] == 'neighbor' else current)
             if phase['phase'] == 'bootstrap' and (step in plan.get('bootstrap_validation_steps', ()) or
@@ -1614,7 +1634,7 @@ def run(args, max_updates, semantic, source, plan):
             optimizer.zero_grad(set_to_none=True)
             if device.type == 'cuda':
                 torch.cuda.synchronize(device)
-                if args.joint_direction:
+                if args.joint_direction or staged:
                     torch.cuda.reset_peak_memory_stats(device)
             started = time.perf_counter()
             if power is not None:
@@ -1624,11 +1644,15 @@ def run(args, max_updates, semantic, source, plan):
                 tier = task['stage']
                 cycle = cycles[f'{cycle_phase}/{scene.name}']
                 cameras = [scene.cameras[i] for i in cycle.next(args.views_per_step)]
-                loss, metrics = train_update(model, scene, caches[scene.name], task, visit, cameras, scales,
-                                             args, index, global_step=progress['step']+1, shape_weight=shape_weight,
-                                             noiseless=noiseless, mixed=mixed, feedback=visit in feedback_visits,
-                                             direction_calibration=direction_cal if step in direction_steps else None,
-                                             contrast=contrast if visit in contrast_visits else None)
+                if staged:
+                    loss, metrics = staged.update(task, scene, cameras, cal, visit+task.get('visit_offset', 0),
+                                                   upper[visit-1], mixed, noiseless, index, step)
+                else:
+                    loss, metrics = train_update(model, scene, caches[scene.name], task, visit, cameras, scales,
+                                                 args, index, global_step=progress['step']+1, shape_weight=shape_weight,
+                                                 noiseless=noiseless, mixed=mixed, feedback=visit in feedback_visits,
+                                                 direction_calibration=direction_cal if step in direction_steps else None,
+                                                 contrast=contrast if visit in contrast_visits else None)
                 if not torch.isfinite(loss):
                     raise RuntimeError(f'nonfinite training loss at layer {tier}')
                 results[tier] = dict(loss=float(loss), views=[str(c.image_name) for c in cameras],
@@ -1710,8 +1734,9 @@ def run(args, max_updates, semantic, source, plan):
                 power.finish_step()
             if device.type == 'cuda':
                 torch.cuda.synchronize(device)
-                if args.joint_direction:
-                    metrics['update_peak_mib'] = torch.cuda.max_memory_allocated(device)/2**20
+                if args.joint_direction or staged:
+                    metrics['update_peak_mib'] = max(metrics.get('peak_allocated_mib', 0.),
+                                                     torch.cuda.max_memory_allocated(device)/2**20)
             progress['step'] += 1; progress['phase_step'] = step
             row = dict(step=progress['step'], phase=phase['phase'], layer=phase['stage'], phase_step=step,
                 scene=scene.name, grad_norm=float(norm), seconds=time.perf_counter()-started, **metrics)
@@ -1719,6 +1744,8 @@ def run(args, max_updates, semantic, source, plan):
                 row['path'] = 'finite_noiseless' if noiseless else 'awgn'
             if visits is not None:
                 row['layout'] = ('retention' if phase['stage'] == 1 else 'mixed') if mixed else 'uniform'
+                if staged and mixed and phase['stage'] > 1 and phase['phase'] == 'render':
+                    row['layout'] = 'mixed_full_support'
             if power is not None and (step == 1 or step % 250 == 0):
                 row['symbol_gains'] = power.gains().detach()[::2].tolist()
                 if power.strength_logit is not None:
@@ -1739,7 +1766,7 @@ def run(args, max_updates, semantic, source, plan):
             refresh = phase['phase'] == 'bootstrap' and step == refresh_at
             if refresh:
                 refresh_wire_weight(model, train_scenes, caches, tier, scales, args, progress)
-            if refresh or step % args.save_every == 0 or step == phase['steps']:
+            if refresh or step % args.save_every == 0 or step == phase['steps'] or (staged and step == 1):
                 if frozen_digest(model) != progress['frozen']:
                     raise RuntimeError('frozen semantic/prior channel layers changed')
                 checkpoint()
@@ -1758,12 +1785,16 @@ def run(args, max_updates, semantic, source, plan):
         if phase['phase'] != 'bootstrap':
             stage = phase['stage']
             label = 'joint_render' if joint else f'layer_{stage:02d}'
+            if phase.get('render_pass') == 1:
+                label = f'initial_{stage:02d}'
             checkpoint(label)
             checked = ['mixed'] if phase['phase'] == 'neighbor' else [task['stage'] for _, task in tasks]
             if args.three_tier_scratch and phase['phase'] == 'render' and stage > 1:
                 checked = [stage-1, stage]
+            if staged and (phase.get('render_pass') == 2 or stage == 3):
+                checked = [1, 2, 3]
             validation(label, checked+(['mixed'] if args.attribute_context else []),
-                       stage if args.attribute_context else None)
+                       (3 if phase.get('render_pass') == 2 else stage) if args.attribute_context else None)
         progress.update(phase_index=pi+1, phase_step=0, frozen=None)
         optimizer = None; checkpoint()
         if args.stop_after_tier == phase['stage'] and phase['phase'] == 'render':
