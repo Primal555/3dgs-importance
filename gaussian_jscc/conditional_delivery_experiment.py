@@ -199,7 +199,8 @@ def profile(rt, *, training_only=False):
             grads = torch.cat([p.grad.flatten() for p in model.parameters() if p.grad is not None])
             if not grads.norm() > 0 or (key == 'mixed' and 'coverage_render' not in stats):
                 raise RuntimeError('未收到预期的联合梯度')
-            return torch.cat((grads.new_tensor([loss]), grads)).cpu()
+            vector = torch.cat((grads.new_tensor([loss]), grads)).cpu()
+            return (vector, stats['peak_allocated_mib']) if spatial and key == 'mixed' else vector
 
         candidates = [32, 48, 64, 96] if grading else [4, 6, 8, 10, 12]
         if training_only:

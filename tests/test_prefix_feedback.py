@@ -14,6 +14,7 @@ from gaussian_jscc.data import to_raw
 from gaussian_jscc.prefix_feedback import RATIO, Visit, extend, schedule, step_gradients
 from gaussian_jscc.prefix_feedback_experiment import (SCENES, evaluate_scene, fork_refinement,
                                                       optimizer, prepare_plan, save, windows)
+from gaussian_jscc.prefix_feedback_runtime import MIB, measure
 from gaussian_jscc.progressive_attribute_channel import LayeredAttributeCodec
 from test_semantic_attribute_controls import Reference, cameras, synthetic_render
 from test_spatial_content import activate, content
@@ -35,6 +36,18 @@ def test_cycle():
             q = torch.tensor([0, 1, 2]).clamp_max(v.cap)
             ext = extend(q, v.cap, v.upper)
             assert torch.equal(ext.clamp_max(v.cap), q)
+
+
+def test_profile_remembers_peak_before_coverage(monkeypatch):
+    rt = SimpleNamespace(model=torch.nn.Linear(1, 1), device=torch.device('cpu'))
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+    monkeypatch.setattr(torch.cuda, 'reset_peak_memory_stats', lambda: None)
+    monkeypatch.setattr(torch.cuda, 'max_memory_allocated', lambda: 4*MIB)
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda: (24*MIB, 24*MIB))
+    monkeypatch.setattr(torch.cuda, 'memory_reserved', lambda: 0)
+    rows, size = measure(rt, 'mixed', [4, 8], lambda n: (torch.ones(1), n*3), reserve=2)
+    assert size == 4 and [row['peak_mib'] for row in rows] == [12, 24]
+    assert [row['valid'] for row in rows] == [True, False]
 
 
 @pytest.mark.parametrize('lane,layout,cap,high', [

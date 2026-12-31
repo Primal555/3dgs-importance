@@ -107,6 +107,10 @@ def measure(runtime, name, candidates, execute, reserve):
                 torch.cuda.synchronize()
                 sec = time.perf_counter()-start
                 peak = torch.cuda.max_memory_allocated()/MIB
+                # 多段训练在各段入口独立清零计数，实测必须同时包含前面各段的峰值。
+                if isinstance(vector, tuple):
+                    vector, step_peak = vector
+                    peak = max(peak, step_peak)
                 free = (torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved())/MIB
                 if not torch.isfinite(vector).all():
                     raise FloatingPointError(name)
