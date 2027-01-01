@@ -214,7 +214,9 @@ def evaluate(args, plan, bundle, prior, net, scene, folder, test):
         base, bids = anchor(policy, old, ref, residual, args.device, percent=percent)
         path = args.out/'prior'/split/scene.name/key
         if not (path/'summary.json').is_file():
-            baseline = two_passes(prior, policy.data, base, bids, cap, old['gaps'], args.device)['second']
+            q_prior, cost_prior, _ = two_passes(prior, policy.data, base, bids, cap,
+                                                old['gaps'], args.device)['second']
+            baseline = q_prior, cost_prior
         else:
             prev = read(path/'summary.json')
             tier = torch.from_numpy(np.load(path/'tiers.npy', allow_pickle=False)).long()

@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import torch
 
+from gaussian_jscc import priority_exchange_experiment as experiment
 from gaussian_jscc.context_allocation_cost import AllocationUses
 from gaussian_jscc.context_keep import Inputs, blocks, original_order
 from gaussian_jscc.online_geometry_scene import decoded_scene
@@ -295,6 +296,32 @@ def test_four_scenes_reuses_original_assignments_and_excludes_heldout():
     assert validation_score(rows, train) == pytest.approx(1.01)
     with pytest.raises(ValueError):
         validation_score(rows, train+held)
+
+
+def test_fresh_prior_evaluation_omits_second_pass_timing(case, tmp_path, monkeypatch):
+    scene, data, base, bids, _ = case
+    scene.name = 'truck'
+    args = SimpleNamespace(device='cpu', out=tmp_path, blocks=16)
+    config = SimpleNamespace(attribute_batch=1)
+    bundle = None, SimpleNamespace(attr_mean=torch.zeros(1)), config, None, dict(gaps=[.13, .1]), None, None
+    prior, net = AllocationDelta(199, .25), ExchangePolicy(199, .25)
+    ref = sum(AllocationUses(scene, original_order(scene, base), 3).fields.values())
+    monkeypatch.setattr(experiment, 'make_policy', lambda *a: (SimpleNamespace(data=data), ref, None))
+    monkeypatch.setattr(experiment, 'anchor', lambda *a, **k: (base, bids))
+    monkeypatch.setattr(experiment, 'specs_for', lambda *a, **k: [None])
+    monkeypatch.setattr(experiment, 'reference_views', lambda *a, **k: None)
+    monkeypatch.setattr(experiment, 'compare', lambda *a: {})
+    calls = []
+
+    def measure(scene, bundle, specs, measure, q, uses, cap, ref, folder, blocks, host):
+        assert uses <= cap == ref and blocks == args.blocks
+        calls.append((q, uses))
+        return dict(distortion=1., uses=uses)
+
+    monkeypatch.setattr(experiment, 'measured', measure)
+    plan = dict(trials=3, budgets=[100], snr_db=10.)
+    experiment.evaluate(args, plan, bundle, prior, net, scene, tmp_path, False)
+    assert len(calls) == 2 and torch.equal(calls[0][0], calls[1][0]) and calls[0][1] == calls[1][1]
 
 
 @torch.no_grad()
