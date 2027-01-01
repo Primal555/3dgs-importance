@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 
-from gaussian_jscc import priority_exchange_experiment as experiment
+from gaussian_jscc import mask_checks, priority_exchange_experiment as experiment
 from gaussian_jscc.context_allocation_cost import AllocationUses
 from gaussian_jscc.context_keep import Inputs, blocks, original_order
 from gaussian_jscc.online_geometry_scene import decoded_scene
@@ -150,17 +150,57 @@ def test_choice_retains_sizes_of_two_negative_changes(case):
     assert grad[0] > 0 and grad[1] < 0 and grad[2] < 0
 
 
+@torch.no_grad()
+def test_mask_preflight_checks_gradient_without_consuming_rng(monkeypatch):
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (8, 6))
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda device: None)
+    stats = dict(ordinary_vs_masked_max_abs=0., zero_mask_gradient_norm=.04, zero_mask_nonzero_count=1)
+
+    def probe(raw, camera, degree):
+        assert torch.is_grad_enabled() and degree == 0
+        assert raw.shape == (1, 14) and camera.original_image.shape == (3, 32, 32)
+        return stats
+
+    monkeypatch.setattr(mask_checks, 'check_masked_renderer', probe)
+    rng = torch.get_rng_state()
+    result = mask_checks.check_mask_backend('cpu')
+    assert result == dict(stats, architecture='sm_86')
+    assert torch.equal(rng, torch.get_rng_state()) and not torch.is_grad_enabled()
+    for bad in (0., float('nan'), float('inf')):
+        stats['zero_mask_gradient_norm'] = bad
+        with pytest.raises(RuntimeError, match='梯度'):
+            mask_checks.check_mask_backend('cpu')
+
+
+def test_mask_backend_failure_does_not_retry_full_scene(monkeypatch):
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (8, 6))
+
+    def fail(*args):
+        raise torch.cuda.OutOfMemoryError('invalid bin buffer size')
+
+    monkeypatch.setattr(mask_checks, 'check_masked_renderer', fail)
+    trace = []
+    with pytest.raises(RuntimeError, match='sm_86.*invalid bin buffer') as caught:
+        with_memory_retry(lambda *_: mask_checks.check_mask_backend('cpu'), 384, 16, trace=trace)
+    assert len(trace) == 1 and isinstance(caught.value.__cause__, torch.cuda.OutOfMemoryError)
+
+
 def test_memory_retry_keeps_noise_batch():
     executed = []
+    geometry = SimpleNamespace(detail_nodes=16384)
 
     def run(blocks, host):
         if blocks > 48:
-            raise torch.cuda.OutOfMemoryError()
+            raise torch.cuda.OutOfMemoryError('test allocation')
+        assert geometry.detail_nodes == 4096
         return blocks, host
 
-    assert with_memory_retry(run, 192, 16, trace=executed) == (48, True)
+    assert with_memory_retry(run, 192, 16, trace=executed, geometry=geometry) == (48, True)
     assert [r['blocks'] for r in executed] == [192, 192, 96, 48]
+    assert [r['detail_nodes'] for r in executed] == [16384, 16384, 8192, 4096]
+    assert geometry.detail_nodes == 16384
     assert all(r['error'] == 'CUDA OOM' for r in executed[:-1])
+    assert all(r['message'] == 'test allocation' for r in executed[:-1])
 
 
 def test_training_cycle_reuses_only_matched_labels(case, monkeypatch, tmp_path):
@@ -202,7 +242,7 @@ def test_training_cycle_reuses_only_matched_labels(case, monkeypatch, tmp_path):
 
     monkeypatch.setattr(run, 'collect', collect)
     monkeypatch.setattr(renderer, 'PairedPackets', Packets)
-    args = SimpleNamespace(device='cpu', blocks=32, memory_fraction=1.)
+    args = SimpleNamespace(device='cpu', blocks=32, policy_blocks=16, memory_fraction=1.)
     plan = dict(ply={'truck': 'sha'}, protection={'step': 57366}, snr_db=10., radius=1.)
     bundle = None, None, SimpleNamespace(attribute_batch=16), None, dict(gaps=[1., 1.]), None, None
     inputs = args, plan, bundle, prior, net, scene, task, tmp_path
@@ -301,7 +341,7 @@ def test_four_scenes_reuses_original_assignments_and_excludes_heldout():
 def test_fresh_prior_evaluation_omits_second_pass_timing(case, tmp_path, monkeypatch):
     scene, data, base, bids, _ = case
     scene.name = 'truck'
-    args = SimpleNamespace(device='cpu', out=tmp_path, blocks=16)
+    args = SimpleNamespace(device='cpu', out=tmp_path, blocks=16, policy_blocks=16)
     config = SimpleNamespace(attribute_batch=1)
     bundle = None, SimpleNamespace(attr_mean=torch.zeros(1)), config, None, dict(gaps=[.13, .1]), None, None
     prior, net = AllocationDelta(199, .25), ExchangePolicy(199, .25)

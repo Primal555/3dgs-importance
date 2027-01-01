@@ -71,6 +71,9 @@ def recompute(function, *args, **kwargs):
 
 
 class OnlineGeometry(nn.Module):
+    # 只影响接收端逐节点后验的执行分片。每 32 个节点共享的量程须完整保留。
+    detail_nodes = 512
+
     def __init__(self):
         super().__init__()
         self.center = CenterJSCC()
@@ -211,6 +214,9 @@ class OnlineGeometry(nn.Module):
         return c[:, 0], c[:, 0]+gate*(proposal-c[:, 0]), gate
 
     def lower(self, wire, counts, extra, logs, power, span, support, *, bins=None, relative_probe=None):
+        batch = self.detail_nodes
+        if batch <= 0 or batch % 32:
+            raise ValueError('位移解码分片必须是 32 个节点的正整数倍')
         net, heads = self.net, self.heads
         if self.vector is not None:
             net = [*self.vector.features, *list(net)[3:]]
@@ -239,12 +245,12 @@ class OnlineGeometry(nn.Module):
             peer = peer_features(previews[j], sizes, logs[j], j, power)
             features = torch.cat((peer, context[j].reshape(-1, 36)), 1)
             units = scales[j].exp2()/65535.
-            for i in range(0, len(units), 512):
-                n = min(512, len(units)-i)
+            for i in range(0, len(units), batch):
+                n = min(batch, len(units)-i)
                 sl = slice(3*i, 3*(i+n))
                 u = units[i:i+n]
                 if self.relative_tail is not None and j >= 3:
-                    # 高五层每 32 个节点共享量程。512 个节点的分片不会拆开共享组。
+                    # 高五层每 32 个节点共享量程，末尾允许不足一组。
                     candidates, probs, *indices = prefix_candidates(
                         obs[sl], refs, values, prior, power, features[sl], self.local, self.tree,
                         return_indices=relative_probe is not None)

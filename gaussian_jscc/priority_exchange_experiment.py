@@ -11,6 +11,7 @@ from .budgeted_allocation_evaluation import tier_hash
 from .context_curve_experiment import make_policy, point_report, specs_for, start
 from .context_keep import blocks as pad_blocks, original_order
 from .displacement_evaluation import reference_views
+from .mask_checks import check_mask_backend
 from .online_geometry_training import digest, load, read, write
 from .priority_cache import SenderCache, resident_limit
 from .priority_exchange import ExchangePolicy, decisions
@@ -34,6 +35,8 @@ def configure(parser):
     parser.add_argument('--four-scenes', action='store_true',
                         help='仅训练 Truck、Playroom、Bonsai，选模后额外测试 DrJohnson')
     parser.add_argument('--blocks', type=int, default=192, help='整场收发的执行分片，噪声仍按原始批次抽取')
+    parser.add_argument('--policy-blocks', type=int, help='单独保持分档评分的执行批量，默认跟随收发分片')
+    parser.add_argument('--detail-nodes', type=int, default=512, help='坐标接收端单批处理的位移节点数')
     parser.set_defaults(memory_fraction=1.)
 
 
@@ -55,9 +58,16 @@ def select_schedule(schedule, train):
 
 
 def setup(args):
+    if args.policy_blocks is None:
+        args.policy_blocks = args.blocks
+    if args.policy_blocks < 1:
+        raise ValueError('分档评分批量必须为正')
+    if args.detail_nodes <= 0 or args.detail_nodes % 32:
+        raise ValueError('位移解码分片必须是 32 个节点的正整数倍')
     train, heldout = scope(args.four_scenes)
     active = train+heldout
     legacy, records, bundle, prior, protected = endpoint(args, active=active)
+    bundle[0].detail_nodes = args.detail_nodes
     if args.blocks < bundle[2].attribute_batch or args.blocks % bundle[2].attribute_batch:
         raise ValueError('运行分片必须是原始噪声批次的正整数倍')
     plan = dict(version='priority_cross_increment_g2_v1', schedule=select_schedule(legacy['schedule'], train),
@@ -77,24 +87,34 @@ def setup(args):
     return plan, records, bundle, prior, net
 
 
-def with_memory_retry(fn, blocks, minimum, *, host=False, trace=None):
+def with_memory_retry(fn, blocks, minimum, *, host=False, trace=None, geometry=None):
     """显存不足先移出缓存，之后只降低执行分片。保留噪声批次和所有监督样本。"""
+    nodes = original = geometry.detail_nodes if geometry is not None else None
     while True:
         attempt = dict(blocks=blocks, host=host)
+        if geometry is not None:
+            attempt['detail_nodes'] = geometry.detail_nodes = nodes
         if trace is not None:
             trace.append(attempt)
         try:
             return fn(blocks, host)
-        except torch.cuda.OutOfMemoryError:
+        except torch.cuda.OutOfMemoryError as exc:
             attempt['error'] = 'CUDA OOM'
+            attempt['message'] = str(exc)
+            print('CUDA OOM at blocks', blocks, 'host cache', host, str(exc), flush=True)
             if host and blocks == minimum:
                 raise
+        finally:
+            if geometry is not None:
+                geometry.detail_nodes = original
         gc.collect()
         torch.cuda.empty_cache()
         if host:
             blocks = max(minimum, blocks//(2*minimum)*minimum)
+            if nodes is not None and nodes > 512:
+                nodes = max(512, nodes//64*32)
         host = True
-        print('CUDA OOM, host cache, retry blocks', blocks, flush=True)
+        print('host cache, retry blocks', blocks, 'detail nodes', nodes, flush=True)
 
 
 def training_sample(args, plan, bundle, prior, net, scene, task, folder, parent):
@@ -112,7 +132,7 @@ def training_sample(args, plan, bundle, prior, net, scene, task, folder, parent)
     base, bids = anchor(policy, old, ref, residual, args.device, percent=percent)
     valid = policy.data.valid
     layouts, features, old_price, current = decisions(net, prior, policy.data, base, bids, cap,
-                                                       old['gaps'], percent, plan['snr_db'], args.blocks)
+                                                       old['gaps'], percent, plan['snr_db'], args.policy_blocks)
     first, first_cost = layouts['first']
     q, uses = layouts['second']
     large.ledger(scene, first, first_cost, cap)
@@ -133,7 +153,7 @@ def training_sample(args, plan, bundle, prior, net, scene, task, folder, parent)
                        schedule=(task['panels'], task['first_draw']), offload=host)
 
     batch_log = dict(same=[], cross=[])
-    feedback = with_memory_retry(same, args.blocks, config.attribute_batch, trace=batch_log['same'])
+    feedback = with_memory_retry(same, args.blocks, config.attribute_batch, trace=batch_log['same'], geometry=model)
     labels, stats, groups = supervision(q, valid, old_price, feedback, plan['radius'], return_groups=True)
     options = list(candidates(q, valid, policy.data, current, feedback.pop('shadow')))
     del policy
@@ -144,7 +164,7 @@ def training_sample(args, plan, bundle, prior, net, scene, task, folder, parent)
         limit = 0 if host else max(0, resident_limit(args.memory_fraction)-max(0, len(scene.raw)-700000)*4608)
         return render_proposals(scene, bundle, q, fields, options, feedback, blocks, limit, folder)
 
-    report = with_memory_retry(cross, args.blocks, config.attribute_batch, trace=batch_log['cross'])
+    report = with_memory_retry(cross, args.blocks, config.attribute_batch, trace=batch_log['cross'], geometry=model)
     write(folder/'probes.json', report)
     sample = compact(features, valid, labels, groups, options, report, old_price, plan['radius'], scene.name)
     write(folder/'training.json', dict(**stats, rows=len(sample['x']), executed=batch_log))
@@ -205,7 +225,7 @@ def evaluate(args, plan, bundle, prior, net, scene, folder, test):
     def assess(path, layout, cap):
         return with_memory_retry(lambda size, host: measured(scene, bundle, specs, measure, *layout, cap,
                                                            ref, path, size, host),
-                                 args.blocks, config.attribute_batch)
+                                 args.blocks, config.attribute_batch, geometry=bundle[0])
 
     if test:
         result['q2'] = assess(folder/'q2', (policy.data.valid.long()*2, ref), ref)
@@ -225,7 +245,7 @@ def evaluate(args, plan, bundle, prior, net, scene, folder, test):
             baseline = pad_blocks(tier[scene.order]), prev['uses']
         initial = assess(path, baseline, cap)
         layouts = decisions(net, prior, policy.data, base, bids, cap, old['gaps'],
-                            percent, plan['snr_db'], args.blocks)[0]
+                            percent, plan['snr_db'], args.policy_blocks)[0]
         q, _ = layouts['second']
         after = assess(folder/key/'second', layouts['second'], cap)
         entry = result[key] = dict(prior=initial, second=after, relative=after['distortion']/initial['distortion'],
@@ -255,13 +275,23 @@ def run(args):
     torch.set_num_threads(3)
     torch.backends.cuda.matmul.allow_tf32 = False
     free, total = torch.cuda.mem_get_info()
-    print('GPU', torch.cuda.get_device_name(), 'free MiB', free//2**20, 'blocks', args.blocks, flush=True)
+    print('GPU', torch.cuda.get_device_name(), 'free MiB', free//2**20, 'blocks', args.blocks,
+          'detail nodes', args.detail_nodes, flush=True)
     # 共享卡为已有进程与渲染扩展留出余量。独占卡按本机实际空闲量使用。
     args.memory_fraction = min(args.memory_fraction, (free-1024**3)/total)
     if args.memory_fraction <= 0:
         raise RuntimeError('空闲显存不足以加载收发模型')
     torch.cuda.set_per_process_memory_fraction(args.memory_fraction)
+    backend = check_mask_backend(args.device)
+    print('mask renderer', backend['architecture'], 'forward error', backend['ordinary_vs_masked_max_abs'],
+          'zero-mask gradient', backend['zero_mask_gradient_norm'], 'memory limit MiB',
+          int(total*args.memory_fraction)//2**20, flush=True)
     plan, records, bundle, prior, net = setup(args)
+    write(args.out/'renderer_check.json', dict(**backend, free_mib=free//2**20, total_mib=total//2**20,
+                                               limit_mib=int(total*args.memory_fraction)//2**20,
+                                               blocks=args.blocks, policy_blocks=args.policy_blocks,
+                                               detail_nodes=args.detail_nodes,
+                                               noise_batch=plan['noise_batch']))
     opt = torch.optim.AdamW(net.parameters(), lr=plan['lr'])
     parent = plan['protection']['prior']
     best, selected, history = float('inf'), None, []

@@ -64,14 +64,25 @@ def source_order(q):
     ids = np.flatnonzero(q)
     original, counts = np.unique(ids // BLOCK, return_counts=True)
     order = ids.copy()
-    for i, n in chunks(counts):
-        pairs = ids[i:i+2*(n//2)].reshape(-1, 2).copy()
-        labels = q[pairs]
-        swap = labels[:, 0] < labels[:, 1]
-        pairs[swap] = pairs[swap, ::-1]
-        high, low = q[pairs].astype(np.int64).T
-        kind = high * (high-1)//2 + low-1
-        order[i:i+2*len(pairs)] = pairs[np.argsort(kind, kind='stable')].ravel()
+    # 仍在每个原块的 32 点段内稳定排序。批量处理段，奇数尾点留在原槽。
+    lengths = np.minimum(counts[:, None] - np.arange(0, BLOCK, CHUNK), CHUNK)
+    lengths = lengths[lengths > 0]
+    starts = lengths.cumsum() - lengths
+    lanes = np.arange(CHUNK//2)
+    for i in range(0, len(starts), 8192):
+        part = slice(i, i+8192)
+        valid = lanes < lengths[part, None]//2
+        left = (starts[part, None] + 2*lanes)[valid]
+        x, y = q[ids[left]], q[ids[left+1]]
+        # 六种点对按高档、低档的字典序排列。无效槽始终排在末尾。
+        keys = np.full(valid.shape, 255, dtype=np.uint8)
+        keys[valid] = 4*np.maximum(x, y) + np.minimum(x, y)
+        rank = np.argsort(keys, axis=1, kind='stable')
+        source = (starts[part, None] + 2*rank)[valid]
+        a, b = ids[source], ids[source+1]
+        swap = q[a] < q[b]
+        order[left] = np.where(swap, b, a)
+        order[left+1] = np.where(swap, a, b)
     return order, original, counts
 
 

@@ -51,6 +51,21 @@ def test_old_and_new_receivers_agree(signals):
     assert rx.fields == dict(fields, pilot=32, gain=3*2*gains.numel())
 
 
+@torch.no_grad()
+def test_detail_batch_preserves_reception_and_noise(signals):
+    model, args = signals
+    model.detail_nodes = 32
+    reference = model(*args)
+    model.detail_nodes = 16384
+    actual = model(*args)
+    assert actual.fields == reference.fields and actual.power == reference.power
+    torch.testing.assert_close(actual.gains, reference.gains, atol=0., rtol=0.)
+    torch.testing.assert_close(actual.unit, reference.unit, atol=1e-6, rtol=0.)
+    model.detail_nodes = 48
+    with pytest.raises(ValueError, match='32'):
+        model(*args)
+
+
 def test_stages_and_replay(signals):
     model, args = signals
     baseline = None

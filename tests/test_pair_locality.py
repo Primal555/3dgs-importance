@@ -7,10 +7,33 @@ import torch
 
 from gaussian_jscc.data import Geometry
 from gaussian_jscc.online_geometry_scene import packet
-from gaussian_jscc.pair_frame import BLOCK, TILE, arrange, read_schedule
+from gaussian_jscc.pair_frame import BLOCK, TILE, arrange, chunks, read_schedule, source_order
 from gaussian_jscc.pair_locality import _bands, _changes, check_order, compact_order
 from gaussian_jscc.pair_locality_evaluation import verify_pair
 from gaussian_jscc.sibling_position_channel import analyze
+
+
+def test_batched_source_order_preserves_rows_and_every_odd_tail():
+    rng = np.random.default_rng(515)
+    labels = rng.integers(1, 4, (1300, BLOCK), dtype=np.uint8)
+    lengths = np.arange(BLOCK+1)
+    labels[:len(lengths)][np.arange(BLOCK) >= lengths[:, None]] = 0
+    labels[800:900] = 0
+    q = labels.ravel()[:-13]
+    ids = np.flatnonzero(q)
+    blocks, counts = np.unique(ids//BLOCK, return_counts=True)
+    reference = ids.copy()
+    for i, n in chunks(counts):
+        pairs = ids[i:i+2*(n//2)].reshape(-1, 2).copy()
+        swap = q[pairs[:, 0]] < q[pairs[:, 1]]
+        pairs[swap] = pairs[swap, ::-1]
+        high, low = q[pairs].astype(np.int64).T
+        kind = high*(high-1)//2+low-1
+        reference[i:i+2*len(pairs)] = pairs[np.argsort(kind, kind='stable')].ravel()
+    for dtype in (np.int64, np.uint8):
+        for actual, expected in zip(source_order(q.astype(dtype)), (reference, blocks, counts)):
+            np.testing.assert_array_equal(actual, expected)
+    assert all(not len(t) for t in source_order(np.zeros(BLOCK, dtype=np.int64)))
 
 
 def direct(points, span):
