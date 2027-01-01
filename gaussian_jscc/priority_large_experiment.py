@@ -26,7 +26,7 @@ from .priority_second_pass import two_passes
 from .value_experiment import TRAIN, assess, codec, save
 
 
-def scene_records(args, original):
+def scene_records(args, original, *, inactive_ply=None):
     records = load(args.attribute)['plan']['scene_records']
     entries = {}
     for path in (args.manifest, args.mip_manifest):
@@ -41,7 +41,9 @@ def scene_records(args, original):
         if (entry['role'] != ('heldout' if held else 'train') or not info['test_view_names']
                 or bool(info['train_view_names']) == held or bool(info['validation_view_names']) == held):
             raise ValueError(f'{name} 的留出划分与属性模型不一致')
-        sha = digest(args.root/entry['ply'])
+        # 复核旧先验时，未参与当前实验的场景只用存档摘要重建父计划。
+        sha = (inactive_ply[name] if inactive_ply and name in inactive_ply
+               else digest(args.root/entry['ply']))
         row = dict(info, ply_sha256=sha)
         if name in original and any(row[k] != original[name][k] for k in
                                     ('ply_sha256', 'train_view_names', 'validation_view_names', 'test_view_names')):
@@ -61,7 +63,9 @@ def fetch(args, records, name, *, test=False):
     return scene
 
 
-def setup(args, *, persist=True):
+def setup(args, *, persist=True, inactive_ply=None):
+    if persist and inactive_ply:
+        raise ValueError('训练完整分配器需要核对全部点云')
     args.phase = 'fit'
     model, attr, original, config, objective, identity = codec(args, TRAIN)
     old = read(args.center_run/'plan.json')
@@ -82,7 +86,7 @@ def setup(args, *, persist=True):
     net = AllocationDelta(initial['input_dim'], parent['radius'])
     net.load_state_dict(initial['state'])
     net.to(args.device).eval()
-    records, entries = scene_records(args, original)
+    records, entries = scene_records(args, original, inactive_ply=inactive_ply)
     schedule = [[assignment(s, t, parent['seed'], records[s]) for s in TRAINING]
                 for t in range(1, len(PERCENTS)+1)]
     plan = dict(version='priority_two_pass_multiscene_v1', identity=identity, passes=2,

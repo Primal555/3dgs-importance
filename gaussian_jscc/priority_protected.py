@@ -22,13 +22,15 @@ class PacketProtection:
         return transform(x, tiers, counts, self.bank[:depth], variance, self.chunk)
 
 
-def endpoint(args):
+def endpoint(args, *, active=None):
     """原分配器的身份只用于还原几何和排序先验，属性路径由 G2 独立校验。"""
-    parent, records, components, prior = setup(args, persist=False)
+    archive = read(args.prior_run/'plan.json')
+    inactive = {k: v for k, v in archive['ply'].items() if active is not None and k not in active}
+    parent, records, components, prior = setup(args, persist=False, inactive_ply=inactive)
     geo, _, config, objective, old, frozen, residual = components
     path = args.prior_run/'selected.pt'
     snapshot = load(path)
-    if (snapshot['plan'] != parent or read(args.prior_run/'plan.json') != parent
+    if (snapshot['plan'] != parent or archive != parent
             or not 1 <= snapshot['selected'] <= len(parent['schedule'])):
         raise ValueError('八场景排序先验与原训练计划不符')
     selected = args.prior_run/f"round_{snapshot['selected']:02d}"/'model.pt'
@@ -49,6 +51,8 @@ def endpoint(args):
             or proof['ply'] != parent['ply']['truck'] or proof['point_alpha'] != .5
             or not all(load(run/f'q{k}'/'train'/'final.pt')['plan'].get('efficiency') for k in (2, 3))):
         raise ValueError('三档方向保护与双分支 G2、坐标或块增益的来源不一致')
+    if active is not None:
+        records = {name: records[name] for name in active}
     attr = restore_context(state, records, torch.device(args.device), through=3)
     attr.allocation_protection = PacketProtection(tuple(bank), proof['chunk'])
     identity = dict(base=hashes, prefix=ids, step=proof['checkpoint_step'], point_alpha=proof['point_alpha'],

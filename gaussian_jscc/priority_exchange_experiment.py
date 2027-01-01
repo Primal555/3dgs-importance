@@ -31,18 +31,40 @@ from .value_experiment import save
 def configure(parser):
     parser.add_argument('--protected-run', type=Path, required=True)
     parser.add_argument('--prior-run', type=Path, required=True)
+    parser.add_argument('--four-scenes', action='store_true',
+                        help='仅训练 Truck、Playroom、Bonsai，选模后额外测试 DrJohnson')
     parser.add_argument('--blocks', type=int, default=192, help='整场收发的执行分片，噪声仍按原始批次抽取')
     parser.set_defaults(memory_fraction=1.)
 
 
+def scope(four_scenes):
+    if four_scenes:
+        return ('truck', 'playroom', 'bonsai'), ('drjohnson',)
+    return TRAINING, HELDOUT
+
+
+def select_schedule(schedule, train):
+    """保留原场景的预算、视角与噪声编号，避免缩减场景后重新抽样。"""
+    rounds = [[row for row in tasks if row['name'] in train] for tasks in schedule]
+    if (not train or not set(train).issubset(TRAINING)
+            or any(tuple(row['name'] for row in tasks) != tuple(train) for tasks in rounds)
+            or any(sorted(tasks[i]['percent'] for tasks in rounds) != sorted(PERCENTS)
+                   for i in range(len(train)))):
+        raise ValueError('训练场景或预算轮换不完整')
+    return rounds
+
+
 def setup(args):
-    legacy, records, bundle, prior, protected = endpoint(args)
+    train, heldout = scope(args.four_scenes)
+    active = train+heldout
+    legacy, records, bundle, prior, protected = endpoint(args, active=active)
     if args.blocks < bundle[2].attribute_batch or args.blocks % bundle[2].attribute_batch:
         raise ValueError('运行分片必须是原始噪声批次的正整数倍')
-    plan = dict(version='priority_cross_increment_g2_v1', schedule=legacy['schedule'],
-                geometry=legacy['identity'], protection=protected, ply=legacy['ply'],
-                entries=legacy['entries'], snr_db=10., radius=legacy['radius'], passes=2,
-                seed=legacy['seed'], train=list(TRAINING), heldout=list(HELDOUT),
+    plan = dict(version='priority_cross_increment_g2_v1', schedule=select_schedule(legacy['schedule'], train),
+                geometry=legacy['identity'], protection=protected, ply={k: legacy['ply'][k] for k in active},
+                entries={k: v for k, v in legacy['entries'].items() if k in active},
+                snr_db=10., radius=legacy['radius'], passes=2,
+                seed=legacy['seed'], train=list(train), heldout=list(heldout),
                 budgets=sorted(PERCENTS), trials=legacy['trials'], epochs=legacy['epochs'],
                 lr=legacy['lr'], noise_batch=bundle[2].attribute_batch, pair_batch=PAIR_BATCH,
                 exchange='paired by original Gaussian, subtree first leaf and per-block gain',
@@ -217,8 +239,10 @@ def evaluate(args, plan, bundle, prior, net, scene, folder, test):
     return result
 
 
-def validation_score(results):
-    ratios = [results[name][f'b{percent}']['relative'] for name in TRAINING for percent in PERCENTS]
+def validation_score(results, train=TRAINING):
+    if not train or not set(train).issubset(TRAINING):
+        raise ValueError('选模只能使用训练场景的验证视角')
+    ratios = [results[name][f'b{percent}']['relative'] for name in train for percent in PERCENTS]
     if not np.isfinite(ratios).all() or min(ratios) <= 0:
         raise ValueError('验证集失真比无效')
     return sum(ratios)/len(ratios)
@@ -242,7 +266,8 @@ def run(args):
 
     def report(folder, test):
         result = {}
-        for name in ORDER if test else TRAINING:
+        names = [name for name in ORDER if name in records] if test else plan['train']
+        for name in names:
             scene = large.fetch(args, records, name, test=name in HELDOUT)
             result[name] = evaluate(args, plan, bundle, prior, net, scene, folder/name, test)
             del scene
@@ -279,7 +304,7 @@ def run(args):
                 raise ValueError('验证记录与模型不匹配')
         else:
             results = report(folder/'validation', False)
-            row = dict(round=i, score=validation_score(results), model=parent)
+            row = dict(round=i, score=validation_score(results, plan['train']), model=parent)
             write(marker, row)
         history.append(row)
         if row['score'] < best:

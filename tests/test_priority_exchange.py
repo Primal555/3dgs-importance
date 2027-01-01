@@ -10,10 +10,11 @@ from gaussian_jscc.context_keep import Inputs, blocks, original_order
 from gaussian_jscc.online_geometry_scene import decoded_scene
 from gaussian_jscc.priority_cache import SenderCache, add_noise
 from gaussian_jscc.priority_exchange import ExchangePolicy, decisions, describe, quote
-from gaussian_jscc.priority_exchange_experiment import validation_score, with_memory_retry
+from gaussian_jscc.priority_exchange_experiment import (scope, select_schedule, validation_score,
+                                                        with_memory_retry)
 from gaussian_jscc.priority_exchange_fit import (TrainingPool, audit, choice_loss, compact, losses,
                                                  portfolio_logit, portfolio_rows, update)
-from gaussian_jscc.priority_large import TRAINING, PERCENTS
+from gaussian_jscc.priority_large import HELDOUT, TRAINING, PERCENTS, assignment
 from gaussian_jscc.priority_portfolios import candidates, evidence, increments
 from gaussian_jscc.priority_protected import PacketProtection
 from gaussian_jscc.priority_reallocation import AllocationDelta
@@ -275,6 +276,25 @@ def test_selection_includes_all_budgets():
     rows['room']['b60']['relative'] = 1.4
     rows['drjohnson'] = {'b80': dict(relative=12.)}
     assert validation_score(rows) == pytest.approx(1.01)
+
+
+def test_four_scenes_reuses_original_assignments_and_excludes_heldout():
+    record = dict(train_view_names=list(range(300)), validation_view_names=[301], test_view_names=[302])
+    schedule = [[assignment(n, i, 42, record) for n in TRAINING] for i in range(1, 6)]
+    assert scope(False) == (TRAINING, HELDOUT)
+    assert select_schedule(schedule, TRAINING) == schedule
+    train, held = scope(True)
+    assert train == ('truck', 'playroom', 'bonsai') and held == ('drjohnson',)
+    small = select_schedule(schedule, train)
+    assert small == [tasks[:3] for tasks in schedule]
+    with pytest.raises(ValueError):
+        select_schedule(schedule[:-1], train)
+    rows = {name: {f'b{k}': dict(relative=1.) for k in PERCENTS} for name in train}
+    rows['bonsai']['b60']['relative'] = 1.15
+    rows['drjohnson'] = {'b80': dict(relative=10.)}
+    assert validation_score(rows, train) == pytest.approx(1.01)
+    with pytest.raises(ValueError):
+        validation_score(rows, train+held)
 
 
 @torch.no_grad()
