@@ -81,17 +81,38 @@ def upper_tiers(phase, visits):
     return result
 
 
-def restore_render_adam(out, phase, plan, optimizer):
-    """仅恢复当前层的 Adam 状态，保留其余各层随后已学到的权重。"""
-    tier = phase['stage']
-    path = out/'checkpoints'/f'initial_{tier:02d}.pt'
+def load_render_midpoint(directory, plan, tier):
+    path = directory/f'initial_{tier:02d}.pt'
     saved = torch.load(path, map_location='cpu', weights_only=True)
     progress = saved['progress']
     previous = plan['schedule'][progress['phase_index']]
-    if (saved['plan'] != plan or previous.get('render_pass') != 1 or previous['stage'] != tier
+    if (saved['family'] != plan['version'] or saved['plan'] != plan
+            or previous.get('render_pass') != 1 or previous['stage'] != tier
             or progress['phase_step'] != previous['steps'] or saved['optimizer'] is None):
         raise ValueError('渲染中点存档与训练计划不符')
-    optimizer.load_state_dict(saved['optimizer'])
+    return saved
+
+
+def restore_render_adam(out, phase, plan, optimizer, *, model=None):
+    """仅恢复当前层的 Adam 状态，保留其余各层随后已学到的权重。"""
+    tier = phase['stage']
+    if not plan['channel'].get('split_q1_prediction'):
+        state = load_render_midpoint(out/'checkpoints', plan, tier)['optimizer']
+    else:
+        saved = torch.load(out/'checkpoints'/'inherited_adam.pt', map_location='cpu', weights_only=True)
+        if saved['plan'] != plan:
+            raise ValueError('继承的 Adam 状态与本轮训练计划不符')
+        state = saved['optimizers'][tier]
+        if tier == 1:
+            # 原参数顺序不变。新预测层没有接收端的动量历史，由 Adam 首次更新时初始化。
+            old, = state['param_groups']
+            current, = optimizer.param_groups
+            new = list(model.attribute_context[0].predictor.parameters())
+            n = len(old['params'])
+            if old['params'] != list(range(n)) or list(map(id, current['params'][n:])) != list(map(id, new)):
+                raise ValueError('q1 独立预测层的 Adam 参数顺序与存档不符')
+            old['params'] = list(range(n + len(new)))
+    optimizer.load_state_dict(state)
 
 
 @contextmanager
@@ -177,7 +198,9 @@ class ChannelRuntime:
     def prepare(self, phase, cal):
         tier = phase['stage']
         prior = self.model.identity()
-        keys = [f'b{tier}', f'eval{tier}']
+        # 从三档中点接入时只实测剩余的渲染、反馈与验证路径。
+        keys = [f'b{tier}'] if phase['phase'] == 'bootstrap' else []
+        keys.append(f'eval{tier}')
         if phase['phase'] == 'render':
             keys += (['mask'] if tier == 1 else []) + [f'q{tier}', f'm{tier}']
             if phase['render_pass'] == 2:
@@ -199,7 +222,8 @@ class ChannelRuntime:
             raise RuntimeError('合批测速改变了模型权重')
         self.model.spatial_eval_groups = min(v for k,v in self.sizes.items() if k.startswith('eval'))
         self.args.spatial_eval_groups = self.model.spatial_eval_groups
-        self.args.gpu_samples = bool(self.sizes[f'b{tier}'])
+        if phase['phase'] == 'bootstrap':
+            self.args.gpu_samples = bool(self.sizes[f'b{tier}'])
         print('执行分片', self.sizes, flush=True)
 
     def profile(self, phase, cal, key):

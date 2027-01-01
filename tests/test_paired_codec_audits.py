@@ -14,7 +14,33 @@ from gaussian_jscc.progressive_attribute_channel import LayeredAttributeCodec
 from gaussian_jscc.progressive_attribute_experiment import cache_scene, fit_loss_scales
 from test_semantic_attribute_controls import Reference, cameras, synthetic_render
 from test_spatial_content import activate, content
-from test_wire_prefix_repair import pair
+from test_wire_prefix_repair import forward, pair
+
+
+@torch.no_grad()
+def test_split_q1_prediction_same_wire_and_independent_weights(content):
+    base, geom, f, q = content
+    old = LayeredAttributeCodec(base.semantic, replace(base.layer_config, spatial_variant='split')).eval()
+    activate(old)
+    old.set_scene_geometry(geom)
+    new = LayeredAttributeCodec(base.semantic, replace(old.layer_config, split_q1_prediction=True)).eval()
+    new.set_scene_geometry(geom)
+    new.load_shared_q1_state(old.state_dict())
+    assert 'split_q1_prediction' not in old.layer_config.to_dict()
+    assert old.layer_config.receiver_config() == new.layer_config.receiver_config()
+    for layout in [q, *(k*(q > 0) for k in (1, 2, 3))]:
+        for clean in (False, True):
+            a, b = forward(old, f, layout, clean), forward(new, f, layout, clean)
+            for x, y in zip(a[:2], b[:2]):
+                assert torch.equal(x, y)
+            for key in ('transmitted', 'received', 'scales'):
+                assert torch.equal(a[2][key], b[2][key])
+    ctx = new.attribute_context[0]
+    for x, y in zip(ctx.receiver.parameters(), ctx.predictor.parameters(), strict=True):
+        assert x.data_ptr() != y.data_ptr()
+        y.add_(.1)
+    assert torch.equal(forward(old, f, q.clamp_max(1))[0], forward(new, f, q.clamp_max(1))[0])
+    assert not torch.equal(forward(old, f, q)[2]['transmitted'], forward(new, f, q)[2]['transmitted'])
 
 
 @pytest.mark.parametrize('upper', [2,3])
@@ -52,6 +78,25 @@ def test_simulation_only_backprop(content, upper, finite):
     assert stats['receiver']['high'] > 0 and stats['sender']['direct'] > 0
     assert stats['context']['dot'] == pytest.approx(stats['receiver']['dot'] + stats['sender']['dot'])
     assert stats['all']['dot'] == pytest.approx(stats['context']['dot'] + stats['core']['dot'])
+
+    split = LayeredAttributeCodec(base.semantic, replace(model.layer_config, split_q1_prediction=True))
+    split.load_shared_q1_state(model.state_dict())
+    split.set_scene_geometry(geom)
+    select_parameters(split, 'q1', 1)
+    rt.model = split
+    with patch('gaussian_jscc.rendering.render', side_effect=synthetic_render):
+        low, _, _ = backward(*args, 0)
+        higher, new_loss, _ = backward(*args, upper)
+        actual, _, _ = backward(*args, upper, cut=True)
+    assert loss == new_loss
+    after = compare(low, higher, actual)
+    assert after['receiver']['high'] == after['predictor']['main'] == after['predictor']['direct'] == 0
+    assert after['predictor']['high'] == pytest.approx(stats['receiver']['high'])
+    assert after['context']['dot'] == pytest.approx(stats['sender']['dot'])
+    for k in main:
+        assert torch.equal(low[k], main[k]) and torch.equal(actual[k], direct[k])
+        target = k.replace('attribute_context.0.receiver.', 'attribute_context.0.predictor.')
+        assert torch.equal(higher[target], high[k])
 
 
 def test_rotation_and_reference():

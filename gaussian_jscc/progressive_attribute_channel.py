@@ -1,4 +1,5 @@
 """Independently trainable channel layers around a frozen semantic codec."""
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 import hashlib
 import json
@@ -68,9 +69,13 @@ class LayerConfig:
     q1_layout: str = 'plain'
     conditional_decoder: bool = False
     separate_geometry_tiers: bool = False
+    split_q1_prediction: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'rates', tuple(self.rates))
+        if type(self.split_q1_prediction) is not bool or (self.split_q1_prediction and (
+                self.rates != THREE_RATES or self.spatial_variant != 'split' or not self.attribute_context)):
+            raise ValueError('独立 q1 前缀预测需要双分支三档属性邻域模型')
         if type(self.separate_geometry_tiers) is not bool or (self.separate_geometry_tiers
                                                               and not self.conditional_decoder):
             raise ValueError('分档几何适配需要启用条件语义解码器')
@@ -202,6 +207,8 @@ class LayerConfig:
             del config['q1_layout']
         if not self.attribute_context:
             del config['attribute_context']
+        if not self.split_q1_prediction:
+            del config['split_q1_prediction']
         if not self.q2_sender_final_tiers:
             del config['q2_sender_final_tiers']
         if not self.cooperative_through:
@@ -210,6 +217,7 @@ class LayerConfig:
 
     def receiver_config(self):
         config = self.to_dict()
+        config.pop('split_q1_prediction', None)
         config.pop('q2_proxy_samples', None)
         config.pop('learned_q1_direction', None)
         config.pop('q1_render_sensitivity', None)
@@ -355,6 +363,9 @@ class LayeredAttributeCodec(nn.Module):
                     AttributeContextLayer(hidden=MESSAGE_WIDTHS[c.message_mode], vector=c.message_mode == 'vector12',
                                           planned_sender=c.q2_sender_final_tiers and j == 2)
                     for j in range(1, c.layer_count+1))
+                if c.split_q1_prediction:
+                    # 仅负责发送端模拟。与接收端等值初始化，保留通往 q1 主干的梯度。
+                    self.attribute_context[0].predictor = deepcopy(self.attribute_context[0].receiver)
                 if c.low_modulation:
                     from .attribute_neighborhood import LowTierModulation
                     for layer in self.attribute_context[1:]:
@@ -420,6 +431,15 @@ class LayeredAttributeCodec(nn.Module):
         self.neighbor.set_scene_geometry(geometry)
         if self.q1_receiver is not None:
             self.q1_receiver.set_scene_geometry(geometry)
+
+    def load_shared_q1_state(self, state):
+        """只在拆分时调用。常规续训直接恢复两套已独立优化的参数。"""
+        target = 'attribute_context.0.predictor.'
+        if not self.layer_config.split_q1_prediction or any(k.startswith(target) for k in state):
+            raise ValueError('需要共享 q1 邻域恢复参数的原始存档')
+        source = 'attribute_context.0.receiver.'
+        extra = {target + k[len(source):]: v for k, v in state.items() if k.startswith(source)}
+        self.load_state_dict({**state, **extra}, strict=True)
 
     def identity(self):
         spec = dict(semantic=self.cfg.to_dict(), arm=self.semantic.arm, channel=self.layer_config.to_dict())
@@ -593,7 +613,7 @@ class LayeredAttributeCodec(nn.Module):
                             clean = torch.cat(prefix, -1)
                             observations = (clean, clean, torch.stack(scales, 1))
                         proxy = received_context(self.attribute_context, states, q.clamp_max(j), graph, 0.,
-                                                 observations=observations)
+                                                 observations=observations, simulate=True)
         # 发送端在保护前的坐标系中模拟无噪声前缀。每个增量独立变换，零槽仍为零。
         if self.protection is not None:
             if encoding_details is not None:

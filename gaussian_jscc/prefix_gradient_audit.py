@@ -30,7 +30,10 @@ def compare(main, high, direct):
     result = {}
     if main.keys() != high.keys() or main.keys() != direct.keys():
         raise ValueError('参数集合不一致')
-    for name, prefixes in SCOPES.items():
+    scopes = dict(SCOPES)
+    if any(k.startswith('attribute_context.0.predictor.') for k in main):
+        scopes['predictor'] = ('attribute_context.0.predictor.',)
+    for name, prefixes in scopes.items():
         keys = [k for k in main if k.startswith(prefixes)]
         if not keys:
             raise ValueError(f'找不到参数组 {name}')
@@ -121,7 +124,8 @@ def run(cfg):
     from .context_alternation import select_parameters
     from .prefix_feedback import masked_inputs
     from .prefix_feedback_runtime import Runtime, SCENES
-    from .progressive_attribute_channel import state_digest
+    from .optimization import preserved_rng
+    from .progressive_attribute_channel import LayerConfig, LayeredAttributeCodec, state_digest
     from .progressive_attribute_evaluation import layout_for
     from .rendering import RenderReference
     cfg.out.mkdir(exist_ok=True, parents=True)
@@ -129,7 +133,9 @@ def run(cfg):
     ck = torch.load(cfg.frozen, weights_only=True, map_location='cpu')
     plan, progress = ck['plan'], ck['progress']
     phase = plan['schedule'][progress['phase_index']]
-    if (phase.get('render_pass') != 2 or phase['stage'] != 1 or plan['channel'] != rt.source['channel']
+    base = rt.source['channel']
+    if (phase.get('render_pass') != 2 or phase['stage'] != 1
+            or plan['channel'] not in (base, dict(base, split_q1_prediction=True))
             or plan['scene_records'] != rt.source['scene_records']
             or plan['semantic_slot']['state_sha256'] != rt.source['semantic_slot']['state_sha256']):
         raise ValueError('需要同一语义底座、数据和双分支 G2 的 q1 第二段存档')
@@ -137,6 +143,9 @@ def run(cfg):
         if key not in ('semantic_checkpoint','manifest','digital_python') and value != rt.source['settings'].get(key):
             raise ValueError(f'训练设置不匹配 {key}')
     rt.cal, rt.scales = progress['wire_calibration'], ck['loss_scales']
+    if plan['channel'] != base:
+        with preserved_rng(rt.device):
+            rt.model = LayeredAttributeCodec(rt.model.semantic, LayerConfig(**plan['channel'])).to(rt.device)
     rt.model.load_state_dict(ck['state'], strict=True)
     if state_digest(rt.model.semantic.state_dict()) != plan['semantic_slot']['state_sha256']:
         raise ValueError('语义权重已改变')

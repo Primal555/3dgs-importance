@@ -201,7 +201,7 @@ def spatial_increment(layer, completed, core, q, graph, sigma, *, mode='full', f
 
 
 def received_context(layers, states, q, graph, sigma, *, mode='full', focus=None, prefix_trace=None,
-                     observations=None, parts=None):
+                     observations=None, parts=None, simulate=False):
     """One synchronous read per arrival. Replace the old correction only where a prefix arrived."""
     correction = torch.zeros_like(states[0])
     result = states[0]
@@ -215,17 +215,18 @@ def received_context(layers, states, q, graph, sigma, *, mode='full', focus=None
         return states[-1] + layers[last-1].receiver(
             states, q.clamp_max(last), graph, sigma, donor_tiers=donor_q.clamp_max(last), parts=parts)
     for level, layer in enumerate(layers[:len(states)], 1):
+        receive = getattr(layer, 'predictor', layer.receiver) if simulate else layer.receiver
         tiers = q.clamp_max(level)
         donors = donor_q.clamp_max(level)
         valid = graph.valid
         if mode in ('low_off', 'low_base'):
             valid = valid & ~edge
         current_parts = [] if parts is not None else None
-        current = layer.receiver(states[:level], tiers, graph, sigma, valid=valid, donor_tiers=donors,
-                                 **({'parts': current_parts} if parts is not None else {}))
+        current = receive(states[:level], tiers, graph, sigma, valid=valid, donor_tiers=donors,
+                          **({'parts': current_parts} if parts is not None else {}))
         if mode == 'low_base':
             if level == 1:
-                base_difference = layer.receiver(states[:1], tiers, graph, sigma) - current
+                base_difference = receive(states[:1], tiers, graph, sigma) - current
             current = current + base_difference
         arrived = (q >= level) | (valid & (donors >= level)).any(-1)
         if parts is not None:

@@ -155,3 +155,24 @@ def test_staged_training_and_resume(tmp_path):
         assert len(rows) == 21 and sorted(x['source_step'] for x in rows) == list(range(1, 22))
         assert [x['step'] for x in rows if 'feedback' in x] == list(range(13, 19))
         assert rows[13]['spatial_only'] and rows[16]['layout'] == 'mixed_full_support'
+
+        def branch(name):
+            cfg = args(name)
+            cfg.split_q1_prediction_from = str(tmp_path/'whole/checkpoints/initial_03.pt')
+            return cfg
+
+        completed = train.main(branch('split'))
+        fork = branch('split_restart')
+        assert train.main(fork, max_updates=1)['step'] == 13
+        fork.resume = True
+        assert train.main(fork)['codec_id'] == completed['codec_id']
+        new = [json.loads(row) for row in (tmp_path/'split/metrics/loss.jsonl').read_text().splitlines()]
+        assert [x['step'] for x in new] == list(range(13, 22))
+        for a, b in zip(rows[12:], new, strict=True):
+            for key in ('views', 'source_step', 'path', 'layout', 'tier_counts'):
+                assert a.get(key) == b.get(key)
+        assert rows[12]['loss'] == new[0]['loss']
+        assert rows[12]['feedback']['loss'] == new[0]['feedback']['loss']
+        ck = torch.load(tmp_path/'split/checkpoints/layer_01.pt', weights_only=True, map_location='cpu')
+        assert any(not torch.equal(p, ck['state'][k.replace('.predictor.', '.receiver.')])
+                   for k, p in ck['state'].items() if k.startswith('attribute_context.0.predictor.'))

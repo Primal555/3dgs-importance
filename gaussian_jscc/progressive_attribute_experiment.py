@@ -117,6 +117,8 @@ def parser():
                    help='只在训练时监督源高斯的切向覆盖和局部法向厚度')
     p.add_argument('--channel-prefix-feedback', action='store_true',
                    help='将三档渲染周期一分为二，在三档建好后引入高档反馈，混档只更新当前层属性邻域')
+    p.add_argument('--split-q1-prediction-from', metavar='INITIAL_03',
+                   help='继承三档第一轮渲染存档，第二轮让发送端单独学习 q1 的邻域预测')
     p.add_argument('--wire-recalibrate-from', metavar='Q1_CHECKPOINT',
                    help='继承内部空间交互组 q1，q2、q3 分别在首次预训练验证步重新校准一次码字监督')
     p.add_argument('--low-modulation-from', metavar='Q1_CHECKPOINT',
@@ -202,6 +204,8 @@ def surface_protocol():
 
 
 def validate_settings(args):
+    if args.split_q1_prediction_from and not args.channel_prefix_feedback:
+        raise ValueError('独立 q1 前缀预测需要 --channel-prefix-feedback')
     if (args.profile_joint or args.joint_profile or args.stop_after_tier) and not args.joint_direction:
         raise ValueError('分阶段验收和吞吐测量需要 --joint-direction')
     if args.joint_direction and (not args.three_tier_scratch or args.through_tier or args.directional_protection
@@ -347,6 +351,7 @@ def prepare(args):
                       repaired_prefix=args.repaired_prefix, separate_repairs=bool(args.separate_repairs_from),
                       spatial_prefix=bool(args.spatial_prefix_from), spatial_content=args.spatial_content,
                       message_mode=args.message_mode, spatial_variant=args.spatial_variant,
+                      split_q1_prediction=bool(args.split_q1_prediction_from),
                       directional_protection=args.directional_protection,
                       joint_direction=args.joint_direction,
                       sensitive_subspace=args.sensitive_subspace,
@@ -373,7 +378,7 @@ def prepare(args):
                                'q1_render_groups', 'spatial_render_groups', 'spatial_eval_groups',
                                'dynamic_direction_from', 'sensitive_subspace', 'direction_head_only',
                                'joint_direction', 'profile_joint', 'joint_profile', 'stop_after_tier',
-                               'pause_after_q1_bootstrap', 'channel_prefix_feedback')},
+                               'pause_after_q1_bootstrap', 'channel_prefix_feedback', 'split_q1_prediction_from')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -596,6 +601,13 @@ def prepare(args):
     if args.channel_prefix_feedback:
         from .channel_prefix_training import describe
         describe(plan)
+        if args.split_q1_prediction_from:
+            path = Path(args.split_q1_prediction_from).resolve()
+            if path.name != 'initial_03.pt':
+                raise ValueError('需要第一轮结束的 initial_03.pt 及同目录前两档存档')
+            plan['initialization'] = dict(split_q1_prediction_from=str(path),
+                predictor='copy q1 receiver, fresh Adam state, trained by q2/q3 feedback to q1',
+                parent=plan['initialization'])
     if args.dry_run and not args.semantic_checkpoint:
         if not three:
             from .semantic_attribute_codec import SPLIT128_LAYOUTS
@@ -611,7 +623,7 @@ def prepare(args):
     old_plan = out/'plan.json'
     fork = (args.q2_sender_layout_from or args.cooperative_from or args.repaired_prefix_from
             or args.separate_repairs_from or args.spatial_prefix_from or args.wire_recalibrate_from
-            or args.low_modulation_from or args.dynamic_direction_from)
+            or args.low_modulation_from or args.dynamic_direction_from or args.split_q1_prediction_from)
     source_plan = Path(fork).resolve().parent.parent/'plan.json' if fork else None
     if (args.resume and old_plan.is_file()) or source_plan is not None:
         inherited_plan = old_plan if args.resume else source_plan
@@ -1136,6 +1148,37 @@ def _same_q1_inputs(parent, plan):
     return inputs(parent) == inputs(plan)
 
 
+def fork_q1_prediction(model, out, plan):
+    """从同一轮三档中点继续，复制发送端预测权重，保留原参数各自的 Adam 历史。"""
+    from .channel_prefix_training import load_render_midpoint
+    directory = Path(plan['initialization']['split_q1_prediction_from']).parent
+    parent = json.loads((directory.parent/'plan.json').read_text(encoding='utf8'))
+    channel = dict(plan['channel'])
+    del channel['split_q1_prediction']
+    expected = dict(plan, channel=channel, initialization=plan['initialization']['parent'])
+    for key in ('semantic_slot', 'selected_scenes', 'settings'):
+        expected[key] = parent[key]
+    if parent != expected or not _same_q1_inputs(parent, plan):
+        raise ValueError('独立预测组需要原双分支 G2 的相同语义权重、场景、训练设置和轮换')
+    optimizers = {}
+    for tier in (1, 2, 3):
+        saved = load_render_midpoint(directory, parent, tier)
+        optimizers[tier] = saved['optimizer']
+    progress = saved['progress']
+    start = progress['phase_index'] + 1
+    if (start != 6 or progress['step'] != sum(r['steps'] for r in plan['schedule'][:start])
+            or set(progress.get('wire_calibration', {})) != {'1', '2', '3'}):
+        raise ValueError('三档第一轮存档的步数或码字标定不完整')
+    model.load_shared_q1_state(saved['state'])
+    # 续训跨过档位边界时也只依赖本次实验目录。
+    path = out/'checkpoints'/'inherited_adam.pt'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(dict(plan=plan, optimizers=optimizers), path)
+    saved['progress'] = dict(progress, phase_index=start, phase_step=0, frozen=None, evaluated=[])
+    saved['optimizer'] = None
+    return saved
+
+
 def fork_q1(model, checkpoint, plan):
     saved = torch.load(checkpoint, map_location='cpu', weights_only=True)
     parent, progress = saved['plan'], saved['progress']
@@ -1360,6 +1403,10 @@ def run(args, max_updates, semantic, source, plan):
         if log.exists():
             lines = [line for line in log.read_text().splitlines() if json.loads(line)['step'] <= progress['step']]
             log.write_text(''.join(line+'\n' for line in lines), encoding='utf8')
+    elif args.split_q1_prediction_from:
+        saved = fork_q1_prediction(model, out, plan)
+        progress = saved['progress']
+        json_write(out/'wire_calibration.json', progress['wire_calibration'])
     elif args.dynamic_direction_from:
         saved = torch.load(plan['initialization']['direction_bootstrap'], map_location='cpu', weights_only=True)
         check_direction_bootstrap(saved, plan)
@@ -1560,7 +1607,7 @@ def run(args, max_updates, semantic, source, plan):
         if saved and saved['optimizer'] is not None and pi == progress['phase_index']:
             optimizer.load_state_dict(saved['optimizer'])
         elif staged and phase.get('render_pass') == 2:
-            restore_render_adam(out, phase, plan, optimizer)
+            restore_render_adam(out, phase, plan, optimizer, model=model)
         saved = None
         if progress['frozen'] is None:
             progress['frozen'] = frozen_digest(model)
