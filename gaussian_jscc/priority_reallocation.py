@@ -126,7 +126,7 @@ def shadow_pairs(base, valid, bids, shadow):
     return torch.stack((zero, mate, torch.zeros_like(zero)), 1), utility[zero]-utility[mate]
 
 
-def supervision(base, valid, bids, feedback, radius):
+def supervision(base, valid, bids, feedback, radius, *, return_groups=False):
     pair = feedback['pairs']
     a, b, k = pair.T
     if (not torch.equal(base.flatten()[a], k) or not torch.equal(base.flatten()[b], k+1)
@@ -168,7 +168,10 @@ def supervision(base, valid, bids, feedback, radius):
     stats = dict(real=torch.bincount(k, minlength=3).tolist(), shadow=len(recovery),
                  shadow_nonzero=int((avg != 0).sum()), active=int(active.sum()),
                  agreement=[float((u[k == t]*v[k == t] > 0).double().mean()) for t in range(3)])
-    return (pairs[active], gap[active].float(), target[active].float(), weight[active].float()), stats
+    labels = pairs[active], gap[active].float(), target[active].float(), weight[active].float()
+    if return_groups:
+        return labels, stats, group[active]
+    return labels, stats
 
 
 @torch.enable_grad()

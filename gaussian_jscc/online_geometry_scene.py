@@ -1,5 +1,5 @@
 """Live mixed-tier layouts, frozen attribute link and streamed render gradients."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -82,6 +82,8 @@ class Packet:
     tiers: torch.Tensor
     received: torch.Tensor | None
     attribute_uses: int
+    # 仅标记本地仿真路径。双方预装同一保护模型，包中没有方向参数。
+    protected: bool = False
 
     def gain_counts(self):
         """The public positive tier sequence determines which increments have donors."""
@@ -178,6 +180,12 @@ def receiver_batches(packet, rx, batch, unit):
 
 
 def _decode_batches(attr, packet, rx, batch, unit):
+    protection = getattr(attr, 'allocation_protection', None)
+    if bool(protection) != getattr(packet, 'protected', False):
+        raise ValueError('分配器的发包和解码保护模式不一致')
+    if protection:
+        z = protection(packet.received, packet.tiers, packet.counts, float(rx.power)*.5)
+        packet = replace(packet, received=z, protected=False)
     geom = Geometry(rx.frame[:3], rx.frame[3:], 16)
     attr.set_scene_geometry(geom)
     for rows, part, live, z, scales, q, xyz in receiver_batches(packet, rx, batch, unit):

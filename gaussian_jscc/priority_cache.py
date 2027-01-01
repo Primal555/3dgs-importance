@@ -1,5 +1,6 @@
 """冻住每份布局的发送信号，按原始高斯行生成独立噪声。验证仍走常规收发。"""
 from dataclasses import replace
+from contextlib import nullcontext
 import time
 
 import numpy as np
@@ -18,6 +19,7 @@ from .pair_frame import source_order
 from .priority_panels import DRAWS, camera_panels, consistency, expanded_candidates
 from .progressive_allocation_codec import allocated_packet
 from .value_experiment import save
+from .value_noise import Coupling, stream_slots
 
 
 # 限制主存回放时单次拷贝和噪声索引的大小。布局本身长期存放在普通主存。
@@ -54,15 +56,28 @@ class SenderCache:
         self.noise = attr.attr_mean.new_empty(self.shape)
         self.limit = memory
         self.packets = []
+        self.ledgers = []
+        self.slots = None
+        self.align = []
         self.host = 0
 
-    def append(self, q, *, clean=False):
+    def append(self, q, *, clean=False, fields=None):
         original = original_order(self.scene, q)
-        if AllocationUses(self.scene, original, 3).fields != self.fields:
+        expected = self.fields if fields is None else fields
+        if (AllocationUses(self.scene, original, 3).fields != expected
+                or sum(expected.values()) != sum(self.fields.values())):
             raise ValueError('采集候选的成本不匹配')
         packet, direct = allocated_packet(self.scene, self.attr, original, 3, 10., 0, self.chunk,
                                           encode_batch=self.batch, attribute_noiseless=True, clean=clean)
         ids = source_order(q.flatten().numpy())[0]
+        match = None
+        if getattr(self.attr, 'allocation_protection', None):
+            # 仅改变 q2/q3 也会改变块内配对顺序。坐标噪声按子树的原始首叶对齐。
+            slots = stream_slots(ids, packet.counts, q.numpy().max(1))
+            if self.slots is None:
+                self.slots = slots
+            else:
+                match = Coupling(self.slots, slots, q.numel())
         ids = torch.as_tensor(ids, device=self.device)
         if not torch.equal(q.flatten()[ids.cpu()].to(self.device), packet.tiers):
             raise ValueError('配对噪声的原始行与收包行不一致')
@@ -71,6 +86,8 @@ class SenderCache:
             packet = replace(packet, received=packet.received.cpu())
             self.host += 1
         self.packets.append((packet, ids, packet.gain_counts()))
+        self.ledgers.append(expected)
+        self.align.append(match)
         return direct
 
     def start_draw(self, draw):
@@ -82,9 +99,11 @@ class SenderCache:
     def receive(self, model, index):
         tx, ids, counts = self.packets[index]
         packet = add_noise(tx, ids, self.noise.view(-1, self.shape[-1]), self.attr)
-        rx = model(packet.points, packet.counts, self.scene.geom, packet.gains,
-                   10., self.draw, gain_counts=counts)
-        if real_cost(packet, rx) != self.fields:
+        align = self.align[index]
+        with align.draw(self.draw) if align is not None else nullcontext():
+            rx = model(packet.points, packet.counts, self.scene.geom, packet.gains,
+                       10., self.draw, gain_counts=counts)
+        if real_cost(packet, rx) != self.ledgers[index]:
             raise ValueError('实发开销与基础名单不符')
         return decoded_scene(self.attr, packet, rx, self.batch)
 

@@ -61,7 +61,7 @@ def fetch(args, records, name, *, test=False):
     return scene
 
 
-def setup(args):
+def setup(args, *, persist=True):
     args.phase = 'fit'
     model, attr, original, config, objective, identity = codec(args, TRAIN)
     old = read(args.center_run/'plan.json')
@@ -92,8 +92,9 @@ def setup(args):
                 ply={s: r['ply_sha256'] for s, r in records.items()}, entries=entries,
                 schedule=schedule, trials=3, epochs=5, lr=.0002,
                 selection='mean validation B80 distortion / initial two-pass B80 distortion')
-    start(args, plan)
-    write(args.out/'manifest.json', dict(scenes=list(entries.values())))
+    if persist:
+        start(args, plan)
+        write(args.out/'manifest.json', dict(scenes=list(entries.values())))
     return plan, records, (model, attr, config, objective, old, frozen, residual), net
 
 
@@ -277,7 +278,7 @@ def run(args):
     print('complete', selected, flush=True)
 
 
-def arguments():
+def arguments(*, configure=None):
     parser = argparse.ArgumentParser(description=__doc__)
     base_args(parser)
     for key in ('attribute', 'snapshot', 'center-run', 'gain-checkpoint', 'previous', 'old-budget',
@@ -286,6 +287,8 @@ def arguments():
     parser.add_argument('--mip-manifest', type=Path, default=Path('configs/mipnerf360_pruned_codec.json'))
     parser.add_argument('--memory-fraction', type=float, default=.6)
     parser.add_argument('--resume', action='store_true')
+    if configure is not None:
+        configure(parser)
     args = parser.parse_args()
     if args.device != 'cuda' or not 0 < args.memory_fraction <= 1:
         parser.error('整场渲染需要 CUDA 和有效显存比例')

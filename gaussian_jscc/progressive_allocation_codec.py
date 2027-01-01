@@ -98,7 +98,8 @@ def allocated_packet(scene, attr, original_q, through, db, draw, batch, *, clean
     device = attr.attr_mean.device
     attr.set_scene_geometry(scene.geom)
     generator = torch.Generator(device=device).manual_seed(draw+56)
-    waves, scales, direct = [], [], []
+    protection = getattr(attr, 'allocation_protection', None)
+    waves, scales, direct, noise = [], [], [], []
     uses = 0
     # 合并整批编码，按旧批次生成噪声，使每个高斯继续使用原始随机数槽。
     encode_batch = max(1, (encode_batch or batch)//batch)*batch
@@ -109,7 +110,7 @@ def allocated_packet(scene, attr, original_q, through, db, draw, batch, *, clean
         code, gain, y, exact = encode_block_batch(scene, attr, raw, plan, start)
         # Draw noise on fixed original slots before packing. A deletion cannot slide
         # all later attribute noise draws by 8, 24 or 48 complex symbols.
-        if attribute_noiseless:
+        if attribute_noiseless or protection:
             z = code
         elif encode_batch == batch:
             z = attr.transmit(code, db, generator=generator)
@@ -120,6 +121,10 @@ def allocated_packet(scene, attr, original_q, through, db, draw, batch, *, clean
         used = attr.symbol_mask(plan[live], z.shape[-1])
         uses += z[used].numel()//2
         waves.append(F.pad(z.masked_fill(~used, 0), (0, attr.prefix_widths[highest]-z.shape[-1])))
+        if protection and not attribute_noiseless:
+            # 先按原块抽完整噪声，保护后才叠加。整块无高档时仍保留所有随机槽。
+            eps = attr.transmit(torch.zeros_like(code), db, generator=generator, chunks=batch)
+            noise.append(F.pad(eps[live].masked_fill(~used, 0), (0, waves[-1].size(1)-z.size(1))))
         scales.append(F.pad(gain[live.any(1)], (0, highest-gain.shape[1]), value=1.))
         if clean and live.any():
             decoded = attr.semantic.decode(y, live, exact)
@@ -128,7 +133,12 @@ def allocated_packet(scene, attr, original_q, through, db, draw, batch, *, clean
     # Rank in the compact kept list, then order coordinates and attribute slots together.
     packed = ((labels > 0).cumsum(0)[ids]-1).to(device)
     received = torch.cat(waves)[packed]
-    result = Packet(scene.grid[ids]/65535., counts, torch.cat(scales), tiers, received, uses)
+    if protection:
+        received = protection(received, tiers, counts, None)
+        if noise:
+            received.add_(torch.cat(noise)[packed])
+    result = Packet(scene.grid[ids]/65535., counts, torch.cat(scales), tiers, received, uses,
+                    protected=bool(protection))
     return result, torch.cat(direct) if clean else None
 
 
