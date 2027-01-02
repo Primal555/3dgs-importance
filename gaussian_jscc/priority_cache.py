@@ -1,5 +1,6 @@
 """冻住每份布局的发送信号，按原始高斯行生成独立噪声。验证仍走常规收发。"""
 from dataclasses import replace
+from copy import copy
 from contextlib import nullcontext
 import time
 
@@ -139,6 +140,17 @@ class RenderTargets:
 
     def get(self, cam, device):
         return self.rows[id(cam)]
+
+    def to(self, device):
+        """复制已计算的 SSIM 统计，源图与统计通过新张量的身份关联。"""
+        result = copy(self)
+        result.rows, result.by_target = {}, {}
+        for key, old in self.rows.items():
+            new = old.to(device)
+            result.rows[key] = new
+            result.by_target[id(new)] = tuple(t.to(device) for t in self.by_target[id(old)])
+        result.host = sum(t.device.type == 'cpu' for t in result.rows.values())
+        return result
 
     def components(self, image, target):
         stats = tuple(z.to(image.device, non_blocking=True) for z in self.by_target[id(target)])
