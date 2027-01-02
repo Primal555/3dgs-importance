@@ -124,10 +124,11 @@ def allocate(policy, bundle, prior, net, cap, percent, args):
     return layouts['second']
 
 
-def record_point(args, scene, folder, key, bundle, specs, measure, prior, net, policy, cap, ref, pct):
+def record_point(args, scene, folder, key, bundle, specs, measure, prior, net, policy, cap, ref, pct,
+                 *, layout=None):
     started = time.monotonic()
     torch.cuda.reset_peak_memory_stats()
-    q, uses = allocate(policy, bundle, prior, net, cap, pct, args)
+    q, uses = allocate(policy, bundle, prior, net, cap, pct, args) if layout is None else layout
     rank_time = time.monotonic()-started
     folder.mkdir(parents=True, exist_ok=True)
     mask = q.flatten()[:len(scene.raw)] > 0
