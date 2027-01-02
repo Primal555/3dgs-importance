@@ -119,14 +119,14 @@ def image_task(scene, cameras, settings, device):
                                         PerceptualImageObjective('mse_ssim', settings.ssim_weight, device))
 
 
-def high_pass(model, scene, data, layouts, cameras, groups, settings, v):
+def high_pass(model, scene, data, layouts, cameras, groups, settings, v, *, final_prefix=None):
     """发送模拟前缀和真实接收前缀都参与求导。这里仅使用高档渲染损失。"""
     def forward(batch, q, chunks):
         f, y = batch[..., :59], batch[..., 59:59+model.cfg.latent_dim]
         pred, _, _ = model.forward_cached(f, y, q, settings.snr, noiseless=v.finite,
                                           render_chunks=chunks, prefix_feedback=True)
         return to_raw(pred[q > 0], scene.geometry, model), pred.new_zeros(()), {}
-    high = [extend(q, v.cap, v.upper) for q in layouts]
+    high = final_prefix if final_prefix is not None else [extend(q, v.cap, v.upper) for q in layouts]
     task = image_task(scene, cameras, settings, data[0].device)
     return scene_pass(model, scene, data, high, cameras, groups, forward, task)
 

@@ -254,7 +254,9 @@ def boundary_readout(model, scene, cameras, target, samples, full, own, quality)
 def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
            actual=False, core_comparison=False, detailed_attributes=False, condition_snr=None,
            paths=('finite_noiseless', 'awgn'), frozen_rows=None, q2_proxies=None,
-           paired_reconstruction=False, wire_ablation=False, mixed_cap=None):
+           paired_reconstruction=False, wire_ablation=False, mixed_cap=None, fixed_layout=None):
+    if fixed_layout is not None and (list(layers) != ['mixed'] or scope != 'validation' or actual):
+        raise ValueError('固定名单仅供混档配对验证')
     if frozen_rows and (scope != 'validation' or actual or core_comparison or detailed_attributes):
         raise ValueError('frozen-prefix reuse is only supported for staged validation')
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
@@ -295,7 +297,7 @@ def assess(model, scene, cached, args, out, *, scope, layers, perceptual=None,
         cached = full_cache
         if use_mixed:
             cap = mixed_cap or model.layer_config.layer_count
-            layouts = scene_layout(scene, cap, args.seed+700001)
+            layouts = scene_layout(scene, cap, args.seed+700001) if fixed_layout is None else fixed_layout
             original_q = torch.cat([q[ids >= 0] for q, ids in zip(layouts, scene.group_ids)])
             retained_q = original_q[original_q > 0]
             source_raw = scene.raw[original_q > 0]

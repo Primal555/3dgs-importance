@@ -119,6 +119,9 @@ def parser():
                    help='将三档渲染周期一分为二，在三档建好后引入高档反馈，混档只更新当前层属性邻域')
     p.add_argument('--split-q1-prediction-from', metavar='INITIAL_03',
                    help='继承三档第一轮渲染存档，第二轮让发送端单独学习 q1 的邻域预测')
+    p.add_argument('--nested-from', metavar='INITIAL_03', help='从三档中点继续嵌套混档反馈')
+    p.add_argument('--layout-archive', help='固定的分配训练记录目录')
+    p.add_argument('--nested-reference', help='同名单配对验证使用的共享组最终信道权重')
     p.add_argument('--wire-recalibrate-from', metavar='Q1_CHECKPOINT',
                    help='继承内部空间交互组 q1，q2、q3 分别在首次预训练验证步重新校准一次码字监督')
     p.add_argument('--low-modulation-from', metavar='Q1_CHECKPOINT',
@@ -204,6 +207,11 @@ def surface_protocol():
 
 
 def validate_settings(args):
+    if args.nested_reference and not args.nested_from:
+        raise ValueError('同名单对照需要嵌套训练')
+    if bool(args.nested_from) != bool(args.layout_archive) or (args.nested_from and
+            (not args.channel_prefix_feedback or args.split_q1_prediction_from or args.snr != 10)):
+        raise ValueError('嵌套训练需要共享参数、10 dB、高档反馈、三档中点和布局目录')
     if args.split_q1_prediction_from and not args.channel_prefix_feedback:
         raise ValueError('独立 q1 前缀预测需要 --channel-prefix-feedback')
     if (args.profile_joint or args.joint_profile or args.stop_after_tier) and not args.joint_direction:
@@ -378,7 +386,8 @@ def prepare(args):
                                'q1_render_groups', 'spatial_render_groups', 'spatial_eval_groups',
                                'dynamic_direction_from', 'sensitive_subspace', 'direction_head_only',
                                'joint_direction', 'profile_joint', 'joint_profile', 'stop_after_tier',
-                               'pause_after_q1_bootstrap', 'channel_prefix_feedback', 'split_q1_prediction_from')},
+                               'pause_after_q1_bootstrap', 'channel_prefix_feedback', 'split_q1_prediction_from',
+                               'nested_from', 'layout_archive', 'nested_reference')},
         initialization='fresh channel weights; frozen completed semantic checkpoint',
         objective='source RGB MSE + ssim_weight*(1-SSIM) + latent_weight*latent_MSE + attribute_weight*attribute_loss',
         bootstrap_objective='latent_weight*latent_MSE + attribute_weight*attribute_loss',
@@ -608,6 +617,11 @@ def prepare(args):
             plan['initialization'] = dict(split_q1_prediction_from=str(path),
                 predictor='copy q1 receiver, fresh Adam state, trained by q2/q3 feedback to q1',
                 parent=plan['initialization'])
+        if args.nested_from:
+            path = Path(args.nested_from).resolve()
+            if path.name != 'initial_03.pt':
+                raise ValueError('需要三档中点 initial_03.pt')
+            plan['initialization'] = dict(nested_from=str(path), parent=plan['initialization'])
     if args.dry_run and not args.semantic_checkpoint:
         if not three:
             from .semantic_attribute_codec import SPLIT128_LAYOUTS
@@ -623,7 +637,7 @@ def prepare(args):
     old_plan = out/'plan.json'
     fork = (args.q2_sender_layout_from or args.cooperative_from or args.repaired_prefix_from
             or args.separate_repairs_from or args.spatial_prefix_from or args.wire_recalibrate_from
-            or args.low_modulation_from or args.dynamic_direction_from or args.split_q1_prediction_from)
+            or args.low_modulation_from or args.dynamic_direction_from or args.split_q1_prediction_from or args.nested_from)
     source_plan = Path(fork).resolve().parent.parent/'plan.json' if fork else None
     if (args.resume and old_plan.is_file()) or source_plan is not None:
         inherited_plan = old_plan if args.resume else source_plan
@@ -666,6 +680,14 @@ def prepare(args):
             if not Path(spec[key]).exists():
                 raise FileNotFoundError(spec[key])
     plan['selected_scenes'] = specs
+    if args.nested_from:
+        from .nested_layouts import describe
+        plan['nested_layouts'] = describe(args.layout_archive, specs)
+        if args.nested_reference:
+            path = Path(args.nested_reference).resolve()
+            with path.open('rb') as f:
+                plan['nested_layouts']['reference'] = dict(path=str(path), sha256=hashlib.file_digest(f, 'sha256').hexdigest())
+        plan['channel_prefix_feedback']['render'] = 'pass 2 mixed: retained source at all tiers, nested feedback'
     plan['scene_records'] = saved['scene_records']
     plan['camera_policy'] = 'inherit semantic train/validation/test identities exactly; train rotates independently per phase'
     return semantic, saved, json.loads(json.dumps(plan))
@@ -1149,17 +1171,23 @@ def _same_q1_inputs(parent, plan):
 
 
 def fork_q1_prediction(model, out, plan):
-    """从同一轮三档中点继续，复制发送端预测权重，保留原参数各自的 Adam 历史。"""
+    """从三档中点继续，保留原参数各自的 Adam 历史。"""
     from .channel_prefix_training import load_render_midpoint
-    directory = Path(plan['initialization']['split_q1_prediction_from']).parent
+    nested = 'nested_layouts' in plan
+    directory = Path(plan['initialization']['nested_from' if nested else 'split_q1_prediction_from']).parent
     parent = json.loads((directory.parent/'plan.json').read_text(encoding='utf8'))
     channel = dict(plan['channel'])
-    del channel['split_q1_prediction']
+    if not nested:
+        del channel['split_q1_prediction']
     expected = dict(plan, channel=channel, initialization=plan['initialization']['parent'])
+    if nested:
+        del expected['nested_layouts']
+        expected['channel_prefix_feedback'] = dict(plan['channel_prefix_feedback'],
+            render='q1 sparse against retained source, q2/q3 mixed keep all points, original sparse evaluation')
     for key in ('semantic_slot', 'selected_scenes', 'settings'):
         expected[key] = parent[key]
     if parent != expected or not _same_q1_inputs(parent, plan):
-        raise ValueError('独立预测组需要原双分支 G2 的相同语义权重、场景、训练设置和轮换')
+        raise ValueError('继承三档中点需要相同的双分支 G2 权重、场景、训练设置和轮换')
     optimizers = {}
     for tier in (1, 2, 3):
         saved = load_render_midpoint(directory, parent, tier)
@@ -1169,7 +1197,10 @@ def fork_q1_prediction(model, out, plan):
     if (start != 6 or progress['step'] != sum(r['steps'] for r in plan['schedule'][:start])
             or set(progress.get('wire_calibration', {})) != {'1', '2', '3'}):
         raise ValueError('三档第一轮存档的步数或码字标定不完整')
-    model.load_shared_q1_state(saved['state'])
+    if nested:
+        model.load_state_dict(saved['state'], strict=True)
+    else:
+        model.load_shared_q1_state(saved['state'])
     # 续训跨过档位边界时也只依赖本次实验目录。
     path = out/'checkpoints'/'inherited_adam.pt'
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1403,7 +1434,7 @@ def run(args, max_updates, semantic, source, plan):
         if log.exists():
             lines = [line for line in log.read_text().splitlines() if json.loads(line)['step'] <= progress['step']]
             log.write_text(''.join(line+'\n' for line in lines), encoding='utf8')
-    elif args.split_q1_prediction_from:
+    elif args.split_q1_prediction_from or args.nested_from:
         saved = fork_q1_prediction(model, out, plan)
         progress = saved['progress']
         json_write(out/'wire_calibration.json', progress['wire_calibration'])
@@ -1502,6 +1533,9 @@ def run(args, max_updates, semantic, source, plan):
     if args.channel_prefix_feedback:
         from .channel_prefix_training import ChannelRuntime, restore_render_adam, rotation, upper_tiers
         staged = ChannelRuntime(model, train_scenes, caches, scales, args, out, train_update)
+        if args.nested_from:
+            from .nested_layouts import LayoutBank
+            staged.bank = LayoutBank(plan['nested_layouts'], train_scenes)
     if args.joint_direction and device.type == 'cuda':
         from .joint_direction_profile import prepare_runtime
         if args.profile_joint:
@@ -1793,6 +1827,8 @@ def run(args, max_updates, semantic, source, plan):
                 row['layout'] = ('retention' if phase['stage'] == 1 else 'mixed') if mixed else 'uniform'
                 if staged and mixed and phase['stage'] > 1 and phase['phase'] == 'render':
                     row['layout'] = 'mixed_full_support'
+                if args.nested_from and mixed:
+                    row['layout'] = 'nested_' + row['layout_kind']
             if power is not None and (step == 1 or step % 250 == 0):
                 row['symbol_gains'] = power.gains().detach()[::2].tolist()
                 if power.strength_logit is not None:
@@ -1849,6 +1885,10 @@ def run(args, max_updates, semantic, source, plan):
     if state_digest(model.semantic.state_dict()) != plan['semantic_slot']['state_sha256']:
         raise RuntimeError('semantic model changed')
     checkpoint('final')
+    if args.nested_reference:
+        from .nested_layouts import paired_validation
+        with host.validation('nested', progress['step'], train_scenes), preserved_rng(device):
+            paired_validation(model, train_scenes, caches, staged.bank, plan, args, out)
     with host.validation('final', progress['step'], train_scenes), preserved_rng(device):
         for spec in specs:
             if spec['role'] == 'train':

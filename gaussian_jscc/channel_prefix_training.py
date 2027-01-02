@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from copy import copy
 import gc
+import hashlib
 import json
 
 import torch
@@ -96,14 +97,14 @@ def load_render_midpoint(directory, plan, tier):
 def restore_render_adam(out, phase, plan, optimizer, *, model=None):
     """仅恢复当前层的 Adam 状态，保留其余各层随后已学到的权重。"""
     tier = phase['stage']
-    if not plan['channel'].get('split_q1_prediction'):
+    if not plan['channel'].get('split_q1_prediction') and 'nested_layouts' not in plan:
         state = load_render_midpoint(out/'checkpoints', plan, tier)['optimizer']
     else:
         saved = torch.load(out/'checkpoints'/'inherited_adam.pt', map_location='cpu', weights_only=True)
         if saved['plan'] != plan:
             raise ValueError('继承的 Adam 状态与本轮训练计划不符')
         state = saved['optimizers'][tier]
-        if tier == 1:
+        if tier == 1 and plan['channel'].get('split_q1_prediction'):
             # 原参数顺序不变。新预测层没有接收端的动量历史，由 Adam 首次更新时初始化。
             old, = state['param_groups']
             current, = optimizer.param_groups
@@ -135,7 +136,7 @@ def mixed_parameters(model, tier, mixed):
 
 
 def render_gradients(model, scene, cache, cameras, args, scales, cal, visit, upper, mixed, finite,
-                     index, source_step, sizes):
+                     index, source_step, sizes, nested=None):
     tier = model.active_stage
     model.train()
     model.set_scene_geometry(scene.geometry)
@@ -144,12 +145,22 @@ def render_gradients(model, scene, cache, cameras, args, scales, cal, visit, upp
     seed = args.seed+visit*1009+index
     v = Visit(f'q{tier}', 'mixed' if mixed else tier, finite, tier, upper, index)
     stats = {}
+    high_layout = None
     if mixed:
-        layouts = scene_layout(scene, tier, seed, retain_all=tier > 1)
+        if nested is None:
+            layouts = scene_layout(scene, tier, seed, retain_all=tier > 1)
+        else:
+            from .nested_layouts import prefixes
+            final, kind, budget = nested
+            layouts, high_layout = prefixes(final, tier, upper)
+            final_rows = torch.cat([q[ids >= 0] for q, ids in zip(final, scene.group_ids, strict=True)])
+            stats.update(layout_kind=kind, layout_budget=budget, final_counts=torch.bincount(
+                final_rows, minlength=4).tolist(), final_sha256=hashlib.sha256(
+                    final_rows.byte().numpy().tobytes()).hexdigest())
         counts = sum(torch.bincount(q[ids >= 0], minlength=4)
                      for q, ids in zip(layouts, scene.group_ids, strict=True))
         stats.update(tier_counts=counts.tolist())
-        if tier == 1:
+        if tier == 1 or nested is not None:
             # 先按原 PLY 的有效行筛出保留点，再分别重算编码特征与参考图。
             scene = copy(scene)
             raw = retained_source(scene, layouts, 'cpu')
@@ -160,13 +171,14 @@ def render_gradients(model, scene, cache, cameras, args, scales, cal, visit, upp
     if upper:
         with preserved_rng(device):
             high, report = high_pass(model, scene, batches, layouts, cameras,
-                                     sizes[f'h{tier}{upper}'], args, v)
+                                     sizes[f'h{tier}{upper}'], args, v, final_prefix=high_layout)
         params = [p for p in model.parameters() if p.requires_grad]
         extra = [p.grad for p in params]
         model.zero_grad(set_to_none=True)
     key = f'm{tier}' if mixed else f'q{tier}'
     loss, main = primary_pass(model, scene, batches, layouts, cameras, sizes[key], args,
-                              scales, v, source_step, cal, cache, full_support=mixed and tier > 1)
+                              scales, v, source_step, cal, cache,
+                              full_support=mixed and tier > 1 and nested is None)
     stats.update(main)
     if upper:
         original = [p.grad for p in params]
@@ -185,6 +197,7 @@ class ChannelRuntime:
         self.model, self.scenes, self.caches = model, scenes, caches
         self.device = next(model.parameters()).device
         self.args, self.scales, self.run = copy(args), scales, run
+        self.bank = None
         self.path = out/'channel_profile.json'
         gpu = torch.cuda.get_device_name(self.device) if self.device.type == 'cuda' else 'cpu'
         self.log = dict(gpu=gpu, sizes={}, timings={}, retries=[])
@@ -202,7 +215,7 @@ class ChannelRuntime:
         keys = [f'b{tier}'] if phase['phase'] == 'bootstrap' else []
         keys.append(f'eval{tier}')
         if phase['phase'] == 'render':
-            keys += (['mask'] if tier == 1 else []) + [f'q{tier}', f'm{tier}']
+            keys += (['mask'] if tier == 1 or self.bank else []) + [f'q{tier}', f'm{tier}']
             if phase['render_pass'] == 2:
                 keys += {1:['h12', 'h13'], 2:['h23'], 3:[]}[tier]
         for key in keys:
@@ -240,6 +253,9 @@ class ChannelRuntime:
         layouts = layout_for(sample, tier, 42, layers=3)
         if key == 'mask':
             layouts = scene_layout(sample, 1, 42)
+        nested = None
+        if self.bank and key.startswith('m'):
+            nested = self.bank.bank[scene.name][100][:n], 'policy', 100
 
         def execute(groups):
             if key.startswith('eval'):
@@ -261,7 +277,8 @@ class ChannelRuntime:
                 mixed = key.startswith('m')
                 with mixed_parameters(model, tier, mixed):
                     loss, _ = render_gradients(model, sample, dict(resident_batches=data), views,
-                        args, self.scales, cal, 2, 0, mixed, False, 0, 4, dict(self.sizes, **{key:groups}))
+                        args, self.scales, cal, 2, 0, mixed, False, 0, 4, dict(self.sizes, **{key:groups}),
+                        nested=nested)
             grads = torch.cat([p.grad.flatten() for p in model.parameters() if p.grad is not None])
             if not grads.norm() > 0:
                 raise RuntimeError('实测步骤没有收到梯度')
@@ -284,8 +301,14 @@ class ChannelRuntime:
         cache = self.caches[scene.name]
         bootstrap = phase['phase'] == 'bootstrap'
         keys = [f'b{tier}'] if bootstrap else [f'm{tier}' if mixed else f'q{tier}']
-        if not bootstrap and mixed and tier == 1:
+        nested = None
+        if not bootstrap and mixed and (tier == 1 or self.bank):
             keys.append('mask')
+            if self.bank:
+                # 使用段内原始顺序计算序号，重启、测速和 OOM 重试均不改变抽样。
+                turn = visit - phase['visit_offset'] - 1
+                position = rotation(phase, args)[:turn].count((finite, True))
+                nested = self.bank.draw(scene, args.seed+visit*1009+index, index, position)
         if upper:
             keys.append(f'h{tier}{upper}')
         before = window_splits.get()
@@ -298,7 +321,7 @@ class ChannelRuntime:
                             index, global_step=source_step, noiseless=finite, mixed=mixed)
                     else:
                         loss, stats = render_gradients(model, scene, cache, cameras, args, self.scales,
-                            cal, visit, upper, mixed, finite, index, source_step, self.sizes)
+                        cal, visit, upper, mixed, finite, index, source_step, self.sizes, nested=nested)
                 break
             except torch.cuda.OutOfMemoryError:
                 retry = {k:self.sizes[k] for k in keys if self.sizes[k] > 1}

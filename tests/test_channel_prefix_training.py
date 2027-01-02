@@ -1,11 +1,13 @@
 from contextlib import nullcontext
 from dataclasses import replace
+import hashlib
 import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import numpy as np
 import torch
 
 from gaussian_jscc import progressive_attribute_experiment as train, semantic_attribute_experiment as semantic
@@ -13,6 +15,7 @@ from gaussian_jscc.attribute_context_layout import context_visits
 from gaussian_jscc.channel_prefix_training import (ChannelRuntime, restore_render_adam, rotation,
                                                    upper_tiers)
 from gaussian_jscc.data import to_raw
+from gaussian_jscc.nested_layouts import LayoutBank, prefixes, read_layout, rotate_blocks
 from gaussian_jscc.progressive_attribute_channel import LayeredAttributeCodec, configure_stage, frozen_digest
 from gaussian_jscc.semantic_attribute_codec import PRIVATE_ONLY
 from test_semantic_attribute_controls import Reference, build_fixture, cameras, options, synthetic_render
@@ -57,6 +60,29 @@ def test_original_per_scene_sequence_and_budget():
                 assert seq == [2+i%2 for i in range(len(seq))]
         else:
             assert set(high) == ({3} if tier == 2 else {0})
+
+
+def test_nested_ply_order_empty_block_and_paired_prefixes(tmp_path):
+    q = np.array([3,0,0,0,2,1,1,2], dtype=np.uint8)
+    path = tmp_path/'tiers.npy'
+    np.save(path, q)
+    ids = torch.tensor([[2,1,3],[6,0,4],[5,7,-1]])
+    scene = SimpleNamespace(raw=q, group_ids=[ids], name='truck')
+    record = dict(path=path, sha256=hashlib.sha256(q.tobytes()).hexdigest())
+    bank = LayoutBank(dict(budgets=[80], layouts={'truck':{'80':record}}), [scene])
+    rows, kind, budget = bank.draw(scene, 42, 0, 2)
+    assert (kind,budget) == ('policy',80)
+    assert rows[0].tolist() == [[0,0,0],[1,3,2],[1,2,0]]
+    shifted = rotate_blocks(rows, [ids], torch.Generator().manual_seed(7))
+    assert shifted[0][-1,-1] == 0
+    assert torch.equal(rows[0].sort(1).values, shifted[0].sort(1).values)
+    main, high = prefixes(rows, 1, 2)
+    m2, final = prefixes(rows, 2, 3)
+    assert torch.equal(high[0], m2[0]) and torch.equal(final[0], rows[0])
+    assert torch.equal(main[0].bool(), high[0].bool())
+    assert high[0][1].tolist() == [1,2,2]
+    with pytest.raises(ValueError):
+        read_layout(scene, dict(record, sha256='bad'))
 
 
 @pytest.mark.parametrize('tier,upper', [(1,2), (1,3), (2,3), (3,0)])
@@ -176,3 +202,22 @@ def test_staged_training_and_resume(tmp_path):
         ck = torch.load(tmp_path/'split/checkpoints/layer_01.pt', weights_only=True, map_location='cpu')
         assert any(not torch.equal(p, ck['state'][k.replace('.predictor.', '.receiver.')])
                    for k, p in ck['state'].items() if k.startswith('attribute_context.0.predictor.'))
+
+        def replay(name):
+            cfg = args(name)
+            cfg.nested_from = str(tmp_path/'whole/checkpoints/initial_03.pt')
+            cfg.layout_archive = str(tmp_path)
+            return cfg
+
+        with patch('gaussian_jscc.nested_layouts.describe', return_value={'budgets': []}), \
+                patch.object(LayoutBank, '__init__', return_value=None):
+            expected = train.main(replay('nested'))
+            again = replay('nested_resume')
+            train.main(again, max_updates=2)
+            again.resume = True
+            assert train.main(again)['codec_id'] == expected['codec_id']
+        data = [json.loads(s) for s in (tmp_path/'nested/metrics/loss.jsonl').read_text().splitlines()]
+        mixed = [z for z in data if z['spatial_only']]
+        assert len(mixed) == 3 and len({z['final_sha256'] for z in mixed}) == 1
+        assert all(z['layout'] == 'nested_random' for z in mixed)
+        assert data[0]['loss'] == rows[12]['loss']
