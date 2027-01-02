@@ -1,5 +1,6 @@
 """冻结双分支 G2 和三档后训方向，训练跨档资源分配器。"""
 import gc
+import shutil
 import time
 from pathlib import Path
 
@@ -14,8 +15,9 @@ from .displacement_evaluation import reference_views
 from .mask_checks import check_mask_backend
 from .online_geometry_training import digest, load, read, write
 from .priority_cache import SenderCache, resident_limit
-from .priority_exchange import ExchangePolicy, decisions
+from .priority_exchange import ExchangePolicy, SeparatedExchange, decisions
 from .priority_exchange_fit import PAIR_BATCH, compact, update
+from .priority_exchange_replay import Replay, inspect_archive
 from .priority_exchange_render import render_proposals
 from .priority_interventions import collect
 from .priority_large import HELDOUT, ORDER, PERCENTS, TRAINING
@@ -37,6 +39,8 @@ def configure(parser):
     parser.add_argument('--blocks', type=int, default=192, help='整场收发的执行分片，噪声仍按原始批次抽取')
     parser.add_argument('--policy-blocks', type=int, help='单独保持分档评分的执行批量，默认跟随收发分片')
     parser.add_argument('--detail-nodes', type=int, default=512, help='坐标接收端单批处理的位移节点数')
+    parser.add_argument('--replay-archive', type=Path,
+                        help='启用独立的跨档预算控制，用相同协议的历史训练干预初始化各预算')
     parser.set_defaults(memory_fraction=1.)
 
 
@@ -80,10 +84,22 @@ def setup(args):
                 exchange='paired by original Gaussian, subtree first leaf and per-block gain',
                 selection='mean validation distortion ratio over all training scenes and budgets',
                 objective=legacy['identity']['objective'], cost=legacy['identity']['cost'])
+    cls = ExchangePolicy
+    if args.replay_archive:
+        if args.replay_archive.resolve() == args.out.resolve():
+            raise ValueError('训练输出不得覆盖历史记录')
+        # 旧版每轮三个场景各五遍，新版每轮三个场景各五个预算一遍。
+        if plan['epochs'] != len(plan['budgets']):
+            raise ValueError('旧计划每轮遍数与预算数量不一致')
+        replay = inspect_archive(args.replay_archive, plan)
+        plan.update(version='priority_cross_increment_g2_v2', replay=replay, epochs=1,
+                    exchange='independent cost-neutral keep and upgrade prices, centered local ranking',
+                    refresh='replay first zero-correction round, refresh one budget per scene in rounds 2-5')
+        cls = SeparatedExchange
     start(args, plan)
     write(args.out/'manifest.json', dict(scenes=list(plan['entries'].values())))
     torch.manual_seed(plan['seed'])
-    net = ExchangePolicy(len(prior.center), plan['radius']).to(args.device)
+    net = cls(len(prior.center), plan['radius']).to(args.device)
     return plan, records, bundle, prior, net
 
 
@@ -233,6 +249,11 @@ def evaluate(args, plan, bundle, prior, net, scene, folder, test):
         key, cap = f'b{percent}', ref*percent//100
         base, bids = anchor(policy, old, ref, residual, args.device, percent=percent)
         path = args.out/'prior'/split/scene.name/key
+        # 只复用对应 split 的不变先验。下方逐次核对原名单、相机、噪声和开销。
+        if 'replay' in plan and not path.exists():
+            old_path = args.replay_archive/'prior'/split/scene.name/key
+            if (old_path/'summary.json').is_file():
+                shutil.copytree(old_path, path)
         if not (path/'summary.json').is_file():
             q_prior, cost_prior, _ = two_passes(prior, policy.data, base, bids, cap,
                                                 old['gaps'], args.device)['second']
@@ -293,6 +314,8 @@ def run(args):
                                                detail_nodes=args.detail_nodes,
                                                noise_batch=plan['noise_batch']))
     opt = torch.optim.AdamW(net.parameters(), lr=plan['lr'])
+    bank = (Replay(args.replay_archive, args.out, plan, len(prior.center), net.radius.device)
+            if 'replay' in plan else None)
     parent = plan['protection']['prior']
     best, selected, history = float('inf'), None, []
 
@@ -307,12 +330,13 @@ def run(args):
 
     for i, tasks in enumerate(plan['schedule'], 1):
         folder = args.out/f'round_{i:02d}'
+        folder.mkdir(parents=True, exist_ok=True)
         path = folder/'model.pt'
         if path.is_file():
             large.restore(path, plan, parent, net, opt)
         else:
             samples = []
-            for task in tasks:
+            for task in ([] if bank and i == 1 else tasks):
                 start_time = time.monotonic()
                 torch.cuda.reset_peak_memory_stats()
                 scene = large.fetch(args, records, task['name'])
@@ -323,7 +347,18 @@ def run(args):
                 write(folder/scene.name/'execution.json', stats)
                 write(args.out/'progress.json', stats)
                 del scene
+            if bank:
+                samples.clear()
+                samples = bank.refresh(i)
+                write(folder/'feedback.json', {s['name']: s['feedback'] for s in samples})
+                print('replay', i, 'cells', len(samples), 'pairs', sum(len(s['pairs']) for s in samples),
+                      'historical', sum(s['feedback']['archived'] for s in samples), flush=True)
+            torch.cuda.reset_peak_memory_stats()
+            started = time.monotonic()
             info = update(net, opt, samples, plan['seed']+i, plan['epochs'])
+            info.update(seconds=time.monotonic()-started, peak_mib=torch.cuda.max_memory_allocated()//2**20)
+            print('fit', i, 'steps', info['steps'], 'seconds', round(info['seconds'], 2),
+                  'peak MiB', info['peak_mib'], 'gradients', info['gradients'][-1]['branch'], flush=True)
             del samples
             write(folder/'gradients.json', info)
             save(path, dict(plan=plan, parent=parent, state=net.state_dict(),

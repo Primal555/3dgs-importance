@@ -4,6 +4,7 @@ from itertools import combinations
 import torch
 from torch.nn import functional as F
 
+from .priority_exchange import SeparatedExchange
 from .sibling_geometry import BLOCK
 
 
@@ -78,6 +79,20 @@ def losses(net, sample):
     bce = F.binary_cross_entropy_with_logits(logits, sample['target'], reduction='none')
     parts = bce*sample['weight']
     tasks = {key: parts[sample['group'] == i].sum() for i, key in enumerate(PAIR_TASKS)}
+    if isinstance(net, SeparatedExchange):
+        # 训练时整表计算两个场景动作，不让某一预算独占整个更新。
+        # 诊断时分别计算每个单元的梯度，避免平均后相互抵消。
+        price = net.controls(sample['control_summary'])
+        error = F.smooth_l1_loss(price, sample['control_target'], reduction='none')
+        tasks['keep'], tasks['upgrade'] = error.mean(0).unbind()
+        item = sample['portfolios'][-1]
+        if item['task'] != 'linked':
+            raise ValueError('缺少同块重开和邻居升档的实测')
+        local = (score[item['rows'], item['k']]*item['coeff']).sum()
+        tasks['linked'] = F.smooth_l1_loss(local, sample['linked_target'])
+        # 局部锚点只约束同一增量内的排序分差。全场价不参与此项。
+        tasks['anchor'] = .025*(score[a, k]-score[b, k]).square().mean()
+        return tasks
     for task in GROUP_TASKS:
         tasks[task] = choice_loss(score, [p for p in sample['portfolios'] if p['task'] == task])
     tasks['anchor'] = .025*score.square().mean()
@@ -150,6 +165,11 @@ class TrainingPool:
         self.mass = torch.block_diag(*(m[None] for m in mass)).to(device)
         self.owner = torch.repeat_interleave(torch.arange(len(mass)), torch.tensor([len(m) for m in mass])).to(device)
         self.labels = {k: torch.cat([s[k] for s in samples]).to(device) for k in ('group', 'gap', 'target')}
+        self.feedback = None
+        if any('feedback' in s for s in samples):
+            self.feedback = torch.tensor([s['feedback']['target'] for s in samples], device=device)
+            if self.feedback.shape != (len(samples), 3) or not self.feedback.isfinite().all():
+                raise ValueError('缺失跨档或同块实测目标')
         # 恢复三类同档各 1，重开辅助 .25 的相对权重。场景不随点数加权。
         self.weight = torch.cat([s['weight']*(len(self.pairs)/len(samples)) for s in samples]).to(device)
         features = torch.cat([s['x'] for s in samples])
@@ -168,9 +188,14 @@ class TrainingPool:
         weights = self.weight[idx]/len(pair)
         if diagnostic:
             weights = weights*((self.starts[scene+1]-self.starts[scene])*len(self.names)/len(self.pairs))
-        return dict(x=x, block=self.block[ids], owner=self.owner, summary=self.summary, mass=self.mass,
-                    pairs=torch.cat((local, pair[:, 2:]), 1), weight=weights, portfolios=items,
-                    **{k: v[idx] for k, v in self.labels.items()})
+        batch = dict(x=x, block=self.block[ids], owner=self.owner, summary=self.summary, mass=self.mass,
+                     pairs=torch.cat((local, pair[:, 2:]), 1), weight=weights, portfolios=items,
+                     **{k: v[idx] for k, v in self.labels.items()})
+        if self.feedback is not None:
+            take = slice(scene, scene+1) if diagnostic else slice(None)
+            batch.update(control_summary=self.summary[-len(self.names):][take],
+                         control_target=self.feedback[take, :2], linked_target=self.feedback[scene, 2])
+        return batch
 
 
 def diagnostics(net, pool, seed):
@@ -183,6 +208,13 @@ def diagnostics(net, pool, seed):
         tasks = losses(net, pool.batch(idx, i, diagnostic=True))
         info, vectors[name] = audit(net, tasks)
         rows[name] = dict(info, pairs=len(idx), loss={k: float(v.detach()) for k, v in tasks.items()})
+        if isinstance(net, SeparatedExchange):
+            actual = net.controls(pool.summary[len(pool.owner)+i]).detach().tolist()
+            rows[name]['controls'] = actual
+            rows[name]['control_target'] = pool.feedback[i, :2].tolist()
+            if (any(info['heads'][t]['scene'] for t in (*PAIR_TASKS, 'linked', 'anchor')) or
+                    any(info['heads'][t][h] for t in ('keep', 'upgrade') for h in ('point', 'region', 'pool'))):
+                raise RuntimeError('全场预算梯度与局部排序梯度串扰')
         del tasks
     angles = {a+'__'+b: cosine(vectors[a], vectors[b]) for a, b in combinations(vectors, 2)}
     return dict(scene=rows, across_scenes=angles)
@@ -195,6 +227,12 @@ def update(net, optimizer, samples, seed, epochs):
     net.train()
     device = net.radius.device
     pool = TrainingPool(samples, device)
+    if isinstance(net, SeparatedExchange):
+        # 分开裁剪，避免高方差的点对梯度把两个全场头的更新一起缩小。
+        branches = dict(local=[p for n, p in net.named_parameters() if not n.startswith('scene.')],
+                        keep=list(net.scene[0].parameters()), upgrade=list(net.scene[1].parameters()))
+    else:
+        branches = dict(all=list(net.parameters()))
     rng = torch.Generator(device=device).manual_seed(seed)
     rotate = torch.Generator().manual_seed(seed)
     log, steps = [], 0
@@ -207,12 +245,16 @@ def update(net, optimizer, samples, seed, epochs):
             optimizer.zero_grad(set_to_none=True)
             tasks = losses(net, sample)
             sum(tasks.values()).backward()
-            norms.append(torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=True))
+            norms.append(torch.stack([torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
+                                      for params in branches.values()]))
             optimizer.step()
             steps += 1
         norms = torch.stack(norms)
-        log.append(dict(row, mean_norm=float(norms.mean()), peak_norm=float(norms.max()),
-                        clipped=int((norms > 1).sum()), steps=len(norms)))
+        total = norms.norm(dim=1)
+        log.append(dict(row, mean_norm=float(total.mean()), peak_norm=float(total.max()),
+                        clipped=int((norms > 1).any(1).sum()), steps=len(norms),
+                        branch={key: dict(mean=float(v.mean()), peak=float(v.max()), clipped=int((v > 1).sum()))
+                                for key, v in zip(branches, norms.T, strict=True)}))
     net.eval()
     return dict(steps=steps, pairs=len(pool.pairs), pair_batch=PAIR_BATCH, gradients=log,
                 final=diagnostics(net, pool, seed))

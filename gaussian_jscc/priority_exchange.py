@@ -47,6 +47,41 @@ class ExchangePolicy(nn.Module):
         return self.score(point, block, self.context(summary, mass, owner))
 
 
+class SeparatedExchange(ExchangePolicy):
+    """点与区域只学习增量内排序。两个独立的场景网络分别对应两种等成本交换。"""
+    def __init__(self, feature_dim, radius):
+        super().__init__(feature_dim, radius)
+        self.scene = nn.ModuleList([
+            nn.Sequential(nn.Linear(self.pool[0].in_features, 64), nn.LayerNorm(64), nn.SiLU(),
+                          nn.Linear(64, 1)) for _ in range(2)])
+        for head in self.scene:
+            nn.init.zeros_(head[-1].weight)
+            nn.init.zeros_(head[-1].bias)
+
+    def context(self, summary, mass, owner=None):
+        # 局部反馈只会比较同一增量的两侧，区域也只在本场景内竞争。
+        n = len(mass) if owner is None else len(owner)
+        regional = self.pool(summary[:n])
+        center = mass @ regional
+        return regional, self.region(regional-(center if owner is None else center[owner]))
+
+    def controls(self, summary):
+        return torch.cat([head(summary) for head in self.scene], -1).tanh()
+
+    @staticmethod
+    def prices(controls):
+        # 新保留 2 点花 40，降一次 q2 和一次 q3 省 16+24。
+        # 升 3 个 q2 与降 2 个 q3 各为 48。以保留价为零点，解两条独立方程。
+        keep, upgrade = controls.unbind(-1)
+        return torch.stack((torch.zeros_like(keep), -keep+.6*upgrade, -keep-.4*upgrade), -1)
+
+    def combine(self, local, valid, summary):
+        # 中心必须从整场有效点计算。按分片或抽样点估计会改变跨区域分配。
+        delta = local.double()-local[valid].double().mean(0)
+        price = self.prices(self.controls(summary[-1:])).cpu()
+        return (delta+price).masked_fill(~valid[..., None], 0.)
+
+
 @torch.no_grad()
 def describe(x, valid, context, frozen, prior, percent, snr):
     """整个场景只用一道共同的基准价，保留三种增量之间的分差。"""
@@ -83,7 +118,7 @@ def describe(x, valid, context, frozen, prior, percent, snr):
     mean = total(torch.cat(sums))/count
     std = (total(torch.cat(squares))/count-mean.square()).clamp_min(0.).sqrt()
     conditions = mean.new_tensor([percent/100., snr/10.]).expand(len(mean), 2)
-    return dict(x=torch.cat(rows), summary=torch.cat((mean, std, conditions), 1), mass=n/n.sum())
+    return dict(x=torch.cat(rows), summary=torch.cat((mean, std, conditions), 1), mass=n/n.sum(), valid=valid)
 
 
 @torch.no_grad()
@@ -98,7 +133,10 @@ def quote(net, features, chunk):
         block = torch.arange(start, start+len(part), device=device).repeat_interleave(x.size(1))
         out = net.score(part.flatten(0, 1).to(device), block, context)
         result.append(out.view(*part.shape[:2], 3).cpu())
-    return torch.cat(result)
+    local = torch.cat(result)
+    if isinstance(net, SeparatedExchange):
+        return net.combine(local, features['valid'], summary)
+    return local
 
 
 @torch.no_grad()

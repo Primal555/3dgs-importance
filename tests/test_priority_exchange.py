@@ -10,7 +10,8 @@ from gaussian_jscc.context_allocation_cost import AllocationUses
 from gaussian_jscc.context_keep import Inputs, blocks, original_order
 from gaussian_jscc.online_geometry_scene import decoded_scene
 from gaussian_jscc.priority_cache import SenderCache, add_noise
-from gaussian_jscc.priority_exchange import ExchangePolicy, decisions, describe, quote
+from gaussian_jscc.priority_exchange import ExchangePolicy, SeparatedExchange, decisions, describe, quote
+from gaussian_jscc.priority_exchange_replay import Replay, calibrate, effects
 from gaussian_jscc.priority_exchange_experiment import (scope, select_schedule, validation_score,
                                                         with_memory_retry)
 from gaussian_jscc.priority_exchange_fit import (TrainingPool, audit, choice_loss, compact, losses,
@@ -317,6 +318,101 @@ def test_selection_includes_all_budgets():
     rows['room']['b60']['relative'] = 1.4
     rows['drjohnson'] = {'b80': dict(relative=12.)}
     assert validation_score(rows) == pytest.approx(1.01)
+
+
+@torch.no_grad()
+def test_separated_quotes_center_only_valid_points_and_reproduce_measured_axes(case):
+    scene, data, q, bids, options = case
+    prior = AllocationDelta(199, .25)
+    net = SeparatedExchange(199, .25)
+    cap = sum(AllocationUses(scene, original_order(scene, q), 3).fields.values())
+    args = data, q, bids, cap, [.13, .1]
+    reference = two_passes(prior, *args, 'cpu')
+    layouts, x, _, _ = decisions(net, prior, *args, 80, 10., 19)
+    for k in layouts:
+        assert torch.equal(layouts[k][0], reference[k][0])
+        assert layouts[k][1] == reference[k][1]
+    net.point[-1].weight.normal_()
+    net.region.weight.normal_()
+    net.scene[0][-1].bias.fill_(.32)
+    net.scene[1][-1].bias.fill_(-.25)
+    a = quote(net, x, 19)
+    torch.testing.assert_close(a, quote(net, x, 64), rtol=2.e-5, atol=1.e-5)
+    assert not a[~data.valid].any()
+    price = a[data.valid].mean(0)
+    expected = net.controls(x['summary'][-1]).double()
+    torch.testing.assert_close(price, net.prices(expected))
+    for o, v in zip(options, [expected[0], -expected[0], expected[1], -expected[1], expected[0]*0], strict=True):
+        item = portfolio_rows(o.edits, torch.zeros_like(bids), 1.)
+        torch.testing.assert_close(portfolio_logit(price.expand(q.numel(), 3), item), v)
+    result = decisions(net, prior, *args, 80, 10., 19)[0]
+    for layout, spent in result.values():
+        assert spent == sum(AllocationUses(scene, original_order(scene, layout), 3).fields.values()) <= cap
+
+
+def replay_sample(case, changes):
+    scene, data, q, bids, options = case
+    x = describe(data.points, data.valid, q, bids, AllocationDelta(187, .5), 80, 10.)
+    labels = (torch.tensor([[220, 0, 0], [3, 1, 1], [1, 2, 2], [219, 0, 0]]),
+              torch.zeros(4), torch.ones(4), torch.tensor([1., 1., 1., .25]))
+    fields = AllocationUses(scene, original_order(scene, q), 3).fields
+    probes = []
+    for opt, benefit in zip(options, changes, strict=True):
+        a = torch.ones(3, 4, 3, dtype=torch.double)
+        b = a.clone()
+        b[..., 0] -= benefit
+        probes.append(dict(evidence(opt, a, b), groups=len(opt.edits), fields=opt.fields(scene, fields)))
+    sample = compact(x, data.valid, labels, torch.arange(4), options, probes, bids, .5, 'truck')
+    check = dict(task=dict(name='truck', percent=80), parent='prior', ply='ply', protection=dict(prior='prior'))
+    layout = dict(check, mean_price_change=[0.]*3, uses=sum(fields.values()), cap=sum(fields.values()),
+                  tiers=torch.bincount(q[data.valid]).tolist())
+    return dict(sample=sample, check=check), layout, probes
+
+
+def test_real_gain_magnitude_confidence_and_no_move(case):
+    def targets(change, confidence=1.):
+        raw, meta, probes = replay_sample(case, [-.1, -.2, change, change*.5, -change])
+        for item, row in zip(raw['sample']['portfolios'], probes, strict=True):
+            item['confidence'] = row['confidence'] = confidence
+        return calibrate(raw, meta, probes, [1.]*3, None)['feedback']['target']
+    a, b = targets(.001), targets(.01)
+    assert a[0] == b[0] == 0
+    assert 0 < a[1] < b[1] and b[2] < a[2] < 0
+    assert targets(.01, 0.) == [0., 0., 0.]
+    raw, meta, probes = replay_sample(case, [.01]*5)
+    probes[0]['gain'] *= -1
+    with pytest.raises(ValueError):
+        effects(probes, meta['uses'])
+    with pytest.raises(ValueError):
+        effects(probes, meta['uses']+1)
+
+
+def test_replay_isolation_and_gradients(case, tmp_path):
+    raw, meta, probes = replay_sample(case, [.01, -.02, .03, -.01, .01])
+    path = tmp_path/'round_01'/'truck'
+    path.mkdir(parents=True)
+    experiment.write(path/'layout.json', meta)
+    experiment.write(path/'probes.json', probes)
+    torch.save(raw, path/'samples.pt')
+    plan = dict(schedule=[[meta['task']]], protection=meta['protection'], ply=dict(truck='ply'),
+                train=['truck'], heldout=['drjohnson'], budgets=[80], replay=dict(scale=[1.]*3))
+    bank = Replay(tmp_path, None, plan, 187, 'cpu')
+    sample, = bank.refresh(1)
+    assert sample['name'] == 'truck_b80'
+    assert bank.refresh(1)[0] is sample
+    net = SeparatedExchange(187, .5)
+    samples = [sample, dict(sample, name='truck_b90')]
+    opt = torch.optim.AdamW(net.parameters(), lr=.0002)
+    info = update(net, opt, samples, 7, 1)
+    check = info['gradients'][0]
+    assert set(check['branch']) == {'local', 'keep', 'upgrade'}
+    for row in check['scene'].values():
+        assert row['cosines']['keep__upgrade'] == pytest.approx(0.)
+        assert row['heads']['linked']['point'] > 0.
+        for t in ('keep', 'upgrade'):
+            assert row['heads'][t]['scene'] > 0.
+            assert not any(row['heads'][t][h] for h in ('point', 'pool', 'region'))
+        assert not any(row['heads'][t]['scene'] for t in ('reopen', 'q2', 'q3', 'shadow', 'linked', 'anchor'))
 
 
 def test_four_scenes_reuses_original_assignments_and_excludes_heldout():
