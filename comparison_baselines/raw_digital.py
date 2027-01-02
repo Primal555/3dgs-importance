@@ -33,11 +33,11 @@ def source_dir(root, scene):
     return root / 'data/mipnerf360' / scene
 
 
-def plan_for(root, camera_plan, train_scene, links=FIXED):
+def plan_for(root, camera_plan, train_scene, links=FIXED, *, names=SCENES):
     records = _read(camera_plan)['scene_records']
     records['train'] = _read(train_scene)
     scenes = {}
-    for name in SCENES:
+    for name in names:
         rec = records[name]
         names = rec['test_view_names']
         if (not names or len(set(names)) != len(names) or rec['resolution'] != 2
@@ -59,6 +59,48 @@ def plan_for(root, camera_plan, train_scene, links=FIXED):
                 camera_plan=str(camera_plan), train_scene=str(train_scene))
 
 
+def vertex_count(ply):
+    with ply.open('rb') as stream:
+        for line in stream:
+            if line.startswith(b'element vertex '):
+                points = int(line.split()[-1])
+                if points > 0:
+                    return points
+                break
+            if line.strip() == b'end_header':
+                break
+    raise ValueError(f'PLY 缺少有效点数 {ply}')
+
+
+def matched_plan(args, links):
+    """复用分配器的剪枝输入和测试视角。CBR 分母始终取剪枝前的原始高斯数量。"""
+    archive = _read(args.matched_run / 'plan.json')
+    names = archive['train']
+    if not names or len(set(names)) != len(names) or not set(names) <= set(SCENES):
+        raise ValueError('分配器的场景名单无效')
+    plan = plan_for(args.root, args.camera_plan, args.train_scene, links, names=names)
+    methods = [m for m in METHODS if m.startswith(args.matched_method + '_')]
+    if not methods or 10 not in links:
+        raise ValueError('缺少指定的数字基线或 10 dB 配置')
+    plan.update(methods=methods, matched_run=str(args.matched_run),
+                cbr_definition='total_channel_uses / (59 * original_gaussians)')
+    for name, rec in plan['scenes'].items():
+        original = Path(rec['ply'])
+        entry = archive['entries'][name]
+        source, ply = (args.matched_root / entry[k] for k in ('source', 'ply'))
+        observed = _read(args.matched_run / 'test' / name / 'q2' / '0.json')
+        if (entry['name'] != name or [v['name'] for v in observed['received']['views']] != rec['camera_names']
+                or not (source / 'images').is_dir() or not (source / 'sparse').is_dir()):
+            raise ValueError(f'{name} 的测试相机或输入目录与分配器不符')
+        n = vertex_count(original)
+        if vertex_count(ply) >= n or sha256_file(ply) != archive['ply'][name]:
+            raise ValueError(f'{name} 剪枝点云与分配器不符')
+        rec.update(source=str(source), ply=str(ply), matched_sha256=archive['ply'][name],
+                   source_bytes=ply.stat().st_size, source_mtime_ns=ply.stat().st_mtime_ns,
+                   original_gaussians=n, original_ply_sha256=sha256_file(original))
+    return plan
+
+
 def prepare_scene(folder, record):
     path = folder / 'input.json'
     if path.exists():
@@ -67,13 +109,7 @@ def prepare_scene(folder, record):
             raise ValueError(f'场景记录变化，{folder}')
         return existing
     ply = Path(record['ply'])
-    with ply.open('rb') as stream:
-        for line in stream:
-            if line.startswith(b'element vertex '):
-                points = int(line.split()[-1])
-                break
-            if line.strip() == b'end_header':
-                raise ValueError('PLY 缺少点数')
+    points = vertex_count(ply)
     result = dict(record, source_sha256=sha256_file(ply), source_gaussians=points,
                   dataset_sha256=_dataset_identity(Path(record['source']), 'images'))
     _json(folder / 'cameras.json', record['camera_names'])
@@ -226,6 +262,8 @@ def export(out, groups, links=FIXED):
                 by_snr[snr] = dict(mode=mode, k=cfg.k, n=cfg.n, bits_per_symbol=cfg.bits_per_symbol,
                                    rate=cfg.k/cfg.n, codewords=cost['codewords'],
                                    total_channel_uses=cost['total_channel_uses'])
+                if 'original_gaussians' in common:
+                    by_snr[snr]['cbr'] = cost['total_channel_uses'] / (59 * common['original_gaussians'])
             if by_snr[snr]['total_channel_uses'] != item['total_channel_uses']:
                 raise ValueError(f'{name} {method} {snr} dB 实发成本与文件账本不一致')
             row = {**common, **by_snr[snr], **item}
@@ -249,7 +287,9 @@ def export(out, groups, links=FIXED):
                                 **paired, **metrics))
     write_csv(out / 'trials.csv', trials)
     write_csv(out / 'comparison.csv', summary)
-    status = dict(trials=len(trials), planned_trials=len(SCENES)*len(METHODS)*len(links)*len(SEEDS),
+    plan = _read(out / 'plan.json') if (out / 'plan.json').exists() else {}
+    jobs = len(plan.get('scenes', SCENES)) * len(plan.get('methods', METHODS))
+    status = dict(trials=len(trials), planned_trials=jobs*len(links)*len(SEEDS),
                   complete_rows=sum(r['complete'] for r in summary), payloads=len(groups),
                   successes=sum(r['status'] == 'success' for r in trials))
     if trials and 'first_status' in trials[0]:
@@ -321,7 +361,7 @@ def trial_row(link, report, out, method, snr, i, config, metrics):
                     'peak_mib', 'codewords_per_second')})
 
 
-def run_method(args, groups, scene, name, method, links, paired=None):
+def run_method(args, groups, scene, name, method, links, paired=None, *, first_snr=None):
     folder = args.out / 'results' / name / method
     folder.mkdir(parents=True, exist_ok=True)
     sender = payload_for(args, folder, method, scene, links)
@@ -330,6 +370,9 @@ def run_method(args, groups, scene, name, method, links, paired=None):
         sender = dict(sender, evaluation_key=dict(source_ply_sha256=scene['source_sha256'], camera_split='test',
                       test_views=len(scene['camera_names']), camera_names_sha256=hashlib.sha256(names).hexdigest(),
                       resolution=2))
+        if 'original_gaussians' in scene:
+            sender['evaluation_key'].update(original_gaussians=scene['original_gaussians'],
+                                            original_ply_sha256=scene['original_ply_sha256'])
     items = []
     groups[name, method] = (sender, items)
     if paired is not None:
@@ -338,6 +381,8 @@ def run_method(args, groups, scene, name, method, links, paired=None):
         revised_groups[name, method] = (sender, revised_items)
     metrics = None
     for snr, (mode, config) in links.items():
+        if first_snr is not None and snr != first_snr:
+            continue
         batch = getattr(args, 'ldpc_batches', {}).get(config.bits_per_symbol)
         for i, seed in enumerate(SEEDS):
             report = folder / 'links' / f'snr_{snr}' / f'trial_{i}.json'
@@ -383,7 +428,8 @@ def run_method(args, groups, scene, name, method, links, paired=None):
 
 def run(args):
     links = read_policy(args.mcs_policy) if args.mcs_policy else FIXED
-    plan = plan_for(args.root, args.camera_plan, args.train_scene, links)
+    matched = getattr(args, 'matched_run', None) is not None
+    plan = matched_plan(args, links) if matched else plan_for(args.root, args.camera_plan, args.train_scene, links)
     if args.mcs_policy:
         plan['policy_sha256'] = sha256_file(args.mcs_policy)
     path = args.out / 'plan.json'
@@ -403,10 +449,18 @@ def run(args):
             raise ValueError('接收复核计划变化')
         _json(revised / 'plan.json', policy)
         paired = (revised, {}, iterations)
-    pending = [(name, method) for name in SCENES for method in METHODS]
+    pending = [(name, method) for name in plan['scenes'] for method in plan['methods']]
     # 先核对已经产生的结果，再续跑尚未完成的档位。
     pending.sort(key=lambda pair: -len(list(
         (args.out / 'results' / pair[0] / pair[1] / 'links').glob('snr_*/trial_*.json'))))
+    # 先完成全部剪枝码流的 10 dB 交付，再复用码流和已校验的试次补齐其余 SNR。
+    if matched:
+        links = {10: links[10], **links}
+        for name, method in pending:
+            folder = args.out / 'results' / name / method
+            print(time.strftime('%F %T'), '10 dB', name, method, flush=True)
+            scene = prepare_scene(folder.parent, plan['scenes'][name])
+            run_method(args, groups, scene, name, method, links, paired, first_snr=10)
     for attempt in range(2):
         retry = []
         for name, method in pending:
@@ -439,12 +493,21 @@ def main():
     for key in ['root', 'camera-plan', 'train-scene', 'out', 'envs']:
         parser.add_argument('--' + key, type=lambda s: Path(s).resolve(), required=True)
     parser.add_argument('--eval-path', default='')
+    parser.add_argument('--matched-run', type=Path, help='已完成的分配器目录，读取剪枝输入和测试相机')
+    parser.add_argument('--matched-root', type=Path, help='分配器清单内的相对场景路径根目录')
+    parser.add_argument('--matched-method', choices=('fcgs', 'mesongs'))
     parser.add_argument('--ldpc-batches', nargs=3, type=int, metavar=('QPSK', '16QAM', '64QAM'),
                         help='设备实测的三个 LDPC 执行批量，保留标定配置和 AWGN 分组')
     parser.add_argument('--mcs-policy', type=Path, help='七个信噪比的实测配置。缺省保留旧五档固定链路')
     parser.add_argument('--crc-redecode-iterations', type=int,
                         help='仅对 CRC 错块使用相同软信息重新译码，保留首轮和复核两份记录')
     args = parser.parse_args()
+    options = (args.matched_run, args.matched_root, args.matched_method)
+    if any(options) and not all(options):
+        parser.error('剪枝对照需同时设置 --matched-run、--matched-root 和 --matched-method')
+    if args.matched_run:
+        args.matched_run = args.matched_run.resolve()
+        args.matched_root = args.matched_root.resolve()
     if args.ldpc_batches and any(n < 1 or n % NOISE_BATCH for n in args.ldpc_batches):
         parser.error(f'LDPC 执行批量须为 {NOISE_BATCH} 的正整数倍')
     args.ldpc_batches = dict(zip((2, 4, 6), args.ldpc_batches or ()))
